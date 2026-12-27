@@ -1,0 +1,135 @@
+---
+title: SLIs, SLOs, SLAs and error budgets
+summary: How good is good enough? One number that ends the quarrel between "faster" and "safer".
+goals: ["Write a useful SLI and SLO", "Work with an error budget", "Set alarms on how fast the budget burns"]
+needs: [reliability, observability]
+cover: { viz: flows/budget, step: 5 }
+checked: 2026-12-28
+takeaways: ["SLI: what you measure. SLO: what you aim for. SLA: what you've signed, with a penalty.", "100% is the wrong goal. The rest is a budget that you may spend.", "Alarm when the budget burns fast, not on every error."]
+related: [reliability, observability, zero-downtime, recovery-and-chaos]
+sources: [["Google SRE Book: Service Level Objectives", "https://sre.google/sre-book/service-level-objectives/"], ["Google SRE Workbook: Implementing SLOs", "https://sre.google/workbook/implementing-slos/"], ["Google SRE Workbook: Alerting on SLOs", "https://sre.google/workbook/alerting-on-slos/"], ["Google SRE Workbook: Example Error Budget Policy", "https://sre.google/workbook/error-budget-policy/"]]
+---
+The product team wants to release every day. The operations team wants nothing to change, because every change breaks something. Both are right, and they argue every week.
+
+What's missing is one number that both agreed on beforehand: **how much may go wrong?**
+
+<Note title="Think of it like this">
+Pocket money. If you've agreed on ₹500 a month, there's no discussion about each ice cream. If something's left, go ahead. If it's gone on the 12th, you wait. And someone who still has all of it at the end of every month could have had a bit more fun.
+</Note>
+
+## Three letters
+
+- **SLI**, indicator: a **measured** share. "99.94% of checkouts in the last 30 days were answered without an error and within 1 second."
+- **SLO**, objective: your **goal** for it. "At least 99.9%."
+- **SLA**, agreement: a **contract** with a customer. "Below 99.5% you get 10% back."
+
+The SLA is always looser than the SLO. You want to notice long before you have to pay.
+
+## A good indicator
+
+**Good events divided by all events.** From the view of the user, as close to him as possible:
+
+| | Not so good | Better |
+|---|---|---|
+| Shop | Server is up | Checkouts that work within 1 s |
+| Search | Processor below 70% | Searches with a result within 300 ms |
+| Upload | – | Files readable again after 24 hours |
+| Data pipeline | The job has run | Share of time in which the data is less than 10 minutes old |
+
+Two to four per product. With twenty, nobody looks at any.
+
+Do errors count that aren't yours? A `404` for a mistyped address: no. A `429` because someone overdoes it: no. A customer whose own network fails: you can't see it. A cloud provider that's down: **yes**. For the user it's all your shop.
+
+## The budget
+
+An SLO of 99.9% means: 0.1% **may** fail. That's your error budget.
+
+<Viz name="flows/budget" />
+
+```python
+def budget(slo, total, failed):
+    """How many may fail, and what share of that is left."""
+    allowed = total * (1 - slo)
+    return round(allowed), round(1 - failed / allowed, 2)
+
+def burn_rate(slo, total, failed):
+    """1 means: used up exactly at the end of the month. 10 means: after three days."""
+    return round((failed / total) / (1 - slo), 1)
+
+def days_left(share_left, rate, days=30):
+    return float("inf") if rate <= 0 else round(share_left * days / rate, 1)
+```
+
+With 10 million requests a month and 99.9%, 10,000 may fail. After 4,000, 60% of the budget is left.
+
+What do you do with it? Write it down **beforehand**, in a quiet hour:
+
+- **Plenty left**: release, try things, take risks. If there's always almost everything left, you're too careful, or the goal is too low.
+- **Nearly gone**: smaller steps, more tests.
+- **Gone**: no new features until it recovers. The team works on stability. Exceptions only for security, and someone with a name decides.
+
+The quarrel from the beginning is over. Nobody has to be convinced. You look at the number.
+
+## Which goal?
+
+Not "as high as possible". Each nine costs [about ten times as much](/learn/system-design/requirements). Look at what users notice: if their own mobile network fails 1% of the time, nobody sees the difference between 99.99 and 99.999.
+
+A practical start: measure for four weeks how it **is**, set the goal slightly below, and adjust after a quarter. And look at what you depend on. If your payment partner offers 99.9%, you can't promise 99.99%, unless you can go on without him.
+
+## Alarms on the burn rate
+
+"More than 1% errors for 5 minutes" is either too nervous or too slow. Better ask: **how fast** is the budget burning?
+
+| Burn rate | Over | Uses of the monthly budget | What to do |
+|---|---|---|---|
+| 14.4 | 1 hour | 2% | Wake somebody |
+| 6 | 6 hours | 5% | Wake somebody |
+| 1 | 3 days | 10% | A ticket for tomorrow |
+
+These values come from Google's SRE Workbook. Also look at a short window (say 5 minutes for the first line), so that the alarm goes off again quickly once it's repaired.
+
+```python
+def should_page(long_window, short_window, slo=0.999, limit=14.4):
+    """Each window: (total, failed). Both must burn fast: it's bad, and it's still going on."""
+    return all(total and burn_rate(slo, total, failed) >= limit for total, failed in (long_window, short_window))
+```
+
+```mermaid Two windows. The long one says it matters, the short one says it's still happening.
+flowchart TD
+  E[Errors] --> L{Last hour above 14.4?}
+  L -->|no| N[Nothing]
+  L -->|yes| S{Last 5 minutes too?}
+  S -->|no| N
+  S -->|yes| P[Wake someone]
+  class P clash
+  class N done
+```
+
+A short stumble at night doesn't wake anybody. A real failure does so within a few minutes.
+
+<Note kind="trap" title="Common mistake: SLOs that have no consequences">
+There's a nice chart, the budget is at minus 40%, and everything goes on as before. Then it's decoration. Before you introduce it, the bosses must agree to what happens when it's empty, and they must stick to it once, visibly.
+</Note>
+
+**One more trap**: averages over all customers. 99.95% in total, and customer 42 has had 60% for a week, because only his large file fails. For important customers, measure separately.
+
+<Trade gain={["An end to arguments about risk", "Alarms that mean something", "A clear moment when it's good enough"]} cost={["Measuring close to the user takes work", "Hard talks when the budget is gone", "It's easy to choose a number that only looks good"]} />
+
+<Fit yes={["Services with real users and regular releases", "Several teams that depend on each other"]} no={["A prototype", "Very little traffic: with 50 requests a day, one error is 2%. Look at every single one instead"]} />
+
+## Interview questions
+
+<Check q="What's the difference between SLO and SLA?">
+The SLO is an internal goal that guides your work. The SLA is a contract with consequences if you break it. The goal is stricter, so that you react before the contract is broken.
+</Check>
+<Check q="Why isn't 100% a good goal?">
+It's unreachable, it costs more and more, and it forbids every change. Users wouldn't notice the last bit anyway, since their own network and device fail more often.
+</Check>
+<Check q="The SLO is 99.9%, and in the last hour 2% of requests failed. How serious is it?">
+The burn rate is 20. Going on like this, the budget for the month is gone in a day and a half. Somebody should look now.
+</Check>
+
+## Try it yourself
+
+1. Work out `days_left` for 60% of the budget and burn rates of 1, 6 and 14.4.
+2. Write one SLI and one SLO for a product of yours, in one sentence each. Can you measure it today?

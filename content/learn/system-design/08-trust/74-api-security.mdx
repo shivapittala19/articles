@@ -1,0 +1,137 @@
+---
+title: API security, SQL injection and DDoS
+summary: The attacks that really happen, and the habits that make them boring.
+goals: ["Close the most common holes in an API", "Explain why SQL injection happens and why placeholders stop it", "Plan several lines of defence against floods"]
+needs: [authentication, rest-api-design, rate-limiting]
+icon: lock
+checked: 2026-12-28
+takeaways: ["Most holes aren't clever. Someone forgot to check who owns the object.", "Never build commands out of text from outside. Keep data and commands apart.", "Large floods must be stopped before they reach you. Prepare it beforehand."]
+related: [authentication, rate-limiting, encryption-and-secrets, backpressure]
+sources: [["OWASP: API Security Top 10 (2023)", "https://owasp.org/API-Security/editions/2023/en/0x11-t10/"], ["OWASP: SQL Injection Prevention", "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html"], ["OWASP: SSRF Prevention", "https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html"], ["Cloudflare: What is a DDoS attack?", "https://www.cloudflare.com/learning/ddos/what-is-a-ddos-attack/"], ["Django: Security overview", "https://docs.djangoproject.com/en/stable/topics/security/"]]
+---
+Think of an attacker, and you may see a genius in a dark room. In reality it's a program that tries the same thirty things on every address on the internet, all day. It has found your server before you've told your friends about it.
+
+The good news: against those thirty things, habits are enough.
+
+<Note title="Think of it like this">
+A thief in a car park doesn't pick locks. He walks along and tries every door handle. Whoever has locked, is safe from him. The expert with the special tool exists too, but he isn't after your old car.
+</Note>
+
+## What goes wrong most often
+
+The OWASP list for APIs, in plain words, with the cure:
+
+| Hole | Example | Cure |
+|---|---|---|
+| **Foreign objects** | `/orders/1002` belongs to someone else | Check the owner on [every access](/learn/system-design/authentication) |
+| Weak login | Endless guessing, tokens that never expire | Limits, second factor, short tokens |
+| Foreign fields | `PATCH /me {"is_admin": true}` works | Only accept fields that you name |
+| Too much | `?limit=1000000` | Upper limits for everything |
+| Foreign functions | A normal user calls `/admin/users` | Check rights for each function, no unless yes |
+| Automatic abuse | A bot buys all the tickets | Limits by person, not only by address |
+| Server fetches foreign addresses | "Load my picture from `http://10.0.0.5/`" | Only allowed targets, no private addresses |
+| Bad settings | Debug mode, open storage | The same setup everywhere, as code |
+| Forgotten versions | `/v1` without the new checks | Know what's running, and switch it off |
+| Blind trust in partners | Their answer goes straight into your database | Check it like any input |
+
+If you do only one thing this week, take the first line.
+
+**The third one** happens when a framework copies all fields from the request into the object. Name what's allowed:
+
+```python
+ALLOWED = {"name": str, "phone": str}
+
+def clean(data, allowed=ALLOWED, longest=200):
+    """Only known fields, of the right type, not endlessly long. Everything else is refused."""
+    unknown = data.keys() - allowed.keys()
+    if unknown:
+        raise ValueError(f"unknown fields: {sorted(unknown)}")
+    for k, v in data.items():
+        if not isinstance(v, allowed[k]) or len(v) > longest:
+            raise ValueError(f"bad value for {k}")
+    return data
+```
+
+## SQL injection
+
+It's been known since 1998 and still brings companies down. The cause is always the same: **data becomes part of the command.**
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE users (name TEXT, secret TEXT); INSERT INTO users VALUES ('asha','a1'),('ravi','r2');")
+
+def find_wrong(name):
+    return db.execute(f"SELECT name, secret FROM users WHERE name = '{name}'").fetchall()   # never do this
+
+def find_right(name):
+    return db.execute("SELECT name, secret FROM users WHERE name = ?", (name,)).fetchall()
+```
+
+For the name `x' OR '1'='1`, the first builds a sentence whose condition is always true, and hands out **all** users. The second looks for a person with this strange name, and finds nobody.
+
+The difference isn't that something gets cleaned. With a placeholder, the command is sent and understood **first**, and the value comes separately. It can't become a command any more, whatever's in it. So "I remove all quotation marks" isn't the solution.
+
+- ORMs like Django's do it right by themselves. The danger returns with `raw()`, `extra()`, and f-strings in reports.
+- **Column names** can't be placeholders. For `?sort=price` compare with a fixed list.
+- As a second line: the database user of the web app may only do what it needs. Not `DROP TABLE`.
+
+The same family: commands for the shell (`subprocess.run(["convert", name])` with a list, never `shell=True`), scripts in HTML (let the template escape), and instructions for a language model hidden in a document.
+
+## Floods
+
+DDoS means: so much comes that nobody else gets through. Three kinds:
+
+| Kind | How | Who helps |
+|---|---|---|
+| **Volume** | Hundreds of gigabits a second fill the line | Only a large network **in front of** you |
+| **Protocol** | Millions of half-open connections | The operating system, a load balancer |
+| **Application** | Few but expensive requests: search, login, reports | You: [limits](/learn/system-design/rate-limiting), cache, making it cheaper |
+
+Your own server can't do anything about the first. When the line is full, it's full. So a CDN or protection service with a large network goes in front.
+
+```mermaid Several lines. Each one stops what it can stop cheaply.
+flowchart TD
+  I[Internet] --> C[CDN and flood protection]
+  C --> W[Filter for known attack patterns]
+  W --> R[Rate limits by user and address]
+  R --> A[App: checks owner, fields, size]
+  A --> D[(Database: least rights)]
+  class A look
+```
+
+And do this **beforehand**: your server only accepts connections from the CDN. Otherwise attackers look up its real address in old DNS records and go around. Practise switching on the "under attack" mode, and know whom to call.
+
+A web application firewall (WAF) knows patterns of typical attacks. It buys time when a new hole becomes known on a Friday evening. It doesn't replace checks in the code.
+
+## Libraries
+
+Most of your program was written by others. Let a tool (Dependabot, `pip-audit`) report known holes every day, fix versions with a lock file, and remove what you no longer use.
+
+<Note kind="trap" title="Common mistake: helpful error messages">
+An error shows the file name, the SQL query and the version of the database. Wonderful for you, and just as wonderful for the attacker. Outside: "Something went wrong, number 8fK2". Inside, under this number: everything. In Django: `DEBUG = False`.
+</Note>
+
+**When it has happened:** have a plan on **one page**. Who decides? How do you exchange all secrets? Where are logs that the attacker can't delete? Whom must you inform, and by when? You don't want to work that out at night.
+
+<Trade gains="Being strict gives you" costs="And costs" gain={["The usual attacks fail", "Bugs show up earlier too"]} cost={["Sometimes a real customer is stopped", "A bit more work for each new address", "Updates, all the time"]} />
+
+<Fit yes={["Owner checks, placeholders, allowed fields, upper limits: always, from the first day", "Flood protection: everything public that must not go down"]} no={["Security by hiding. A secret address will be found", "An expensive tool instead of the basics"]} />
+
+## Interview questions
+
+<Check q="Why do placeholders stop SQL injection, and escaping only sometimes?">
+With placeholders, the database gets command and data separately, so data can't become a command. Escaping tries to make text harmless inside a command, and depends on the character set, the place in the query, and on nobody ever forgetting it.
+</Check>
+<Check q="What is SSRF?">
+The attacker makes **your server** fetch an address, for example an internal service or the cloud's metadata address that gives out credentials. Only allow known targets, check the resolved address, block private ranges, and don't follow redirects blindly.
+</Check>
+<Check q="You're hit by 500 Gbit/s. What can your nginx do?">
+Nothing. The line before it is full already. Only a provider with far more capacity can filter that, and it must have been set up before.
+</Check>
+
+## Try it yourself
+
+1. Try `find_wrong` and `find_right` with the name from the text.
+2. Go through the table with your own API in front of you. Write yes, no or "don't know" next to each line. The "don't know" lines are the interesting ones.

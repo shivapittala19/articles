@@ -1,0 +1,164 @@
+---
+title: OAuth 2.0, OpenID Connect and JWT
+summary: How to let another app do something for you without giving it your password, and what's really inside a token.
+goals: ["Follow the authorization code flow with PKCE", "Tell OAuth from OpenID Connect", "Check a JWT properly, and know what it can't do"]
+needs: [authentication, http-and-tls]
+icon: key
+checked: 2026-12-28
+takeaways: ["OAuth is about permission. OpenID Connect adds: who is it?", "A JWT is signed, not secret. Anyone can read it, nobody can change it.", "Short-lived access token, refresh token that's exchanged each time, and never a token in a URL."]
+related: [authentication, api-gateways, api-security]
+sources: [["RFC 6749: OAuth 2.0", "https://www.rfc-editor.org/rfc/rfc6749"], ["RFC 7636: PKCE", "https://www.rfc-editor.org/rfc/rfc7636"], ["RFC 9700: Best Current Practice for OAuth 2.0 Security", "https://www.rfc-editor.org/rfc/rfc9700"], ["RFC 7519: JSON Web Token", "https://www.rfc-editor.org/rfc/rfc7519"], ["RFC 8725: JWT Best Current Practices", "https://www.rfc-editor.org/rfc/rfc8725"], ["OpenID Connect Core", "https://openid.net/specs/openid-connect-core-1_0.html"]]
+---
+A new app promises to print photo books from your cloud photos. "Please enter your Google password." In the 2000s people really did that. The app could then read their mail, change the password and stay in for ever.
+
+What you want is: **this** app may see **my photos**, only see, until I say stop. That's OAuth.
+
+<Note title="Think of it like this">
+A hotel gives you a key card at the reception, after you've shown your passport. The card opens your room and the pool, until Sunday. It doesn't open the safe. The door doesn't know your name, it only checks the card. And the cleaning company gets its own card, not yours.
+</Note>
+
+## Four parties
+
+- **You**, who own the photos.
+- **The app** that wants something (client).
+- **The login server**, which knows you and asks you (authorization server).
+- **The API** with the photos (resource server).
+
+```mermaid The authorization code flow with PKCE. The app never sees the password.
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant L as Login server
+  participant P as Photo API
+  Note over A: makes a secret, keeps it
+  A->>B: go to the login, with hash(secret)
+  B->>L: log in, allow "see photos"
+  L->>B: back to the app, code 7x
+  B->>A: code 7x
+  A->>L: code 7x and the secret
+  Note over L: does hash(secret) fit?
+  L-->>A: access token, 10 min
+  A->>P: photos, with the token
+```
+
+**Why the detour with a code?** The way through the browser is public: it's in the address bar, the history, perhaps in logs. So only a code goes there. It's valid once, for a minute. The real token is fetched directly.
+
+**Why the secret (PKCE)?** Another app on your phone could catch the code. But it doesn't know the secret whose hash was sent at the beginning. Today it's recommended for **all** kinds of apps, not only on phones.
+
+```python
+import base64
+import hashlib
+import hmac
+import json
+import secrets
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+def start():
+    """The app keeps the first and sends the second."""
+    secret = b64(secrets.token_bytes(32))
+    return secret, b64(hashlib.sha256(secret.encode()).digest())
+
+def fits(secret, challenge):
+    return hmac.compare_digest(b64(hashlib.sha256(secret.encode()).digest()), challenge)
+```
+
+Two old ways are no longer recommended: the *implicit flow* (token directly in the address), and giving your password to the app. If a guide shows them, it's outdated. For two servers without a person there's *client credentials*, and for a TV without a keyboard the *device flow* ("go to example.com/tv and type WDJB").
+
+## "Log in with Google"
+
+OAuth only says: "whoever has this token may see the photos". It does **not** say who's sitting there. Many built a login on it anyway, and created holes.
+
+**OpenID Connect** adds what was missing: an **ID token** with your number, the issuer, for **which** app it is, and when you logged in. So:
+
+- **ID token**: for the app. "This is user 1138." Never send it to an API.
+- **Access token**: for the API. The app shouldn't look inside.
+
+Recognise people by `iss` plus `sub`, never by the e-mail address, which can change or be given to someone else.
+
+## What's in a JWT?
+
+Three parts with dots between them: head, content, signature. The first two are only encoded, **not encrypted**. Paste one into a decoder, and you can read everything. So no secrets in there.
+
+```python
+class BadToken(Exception):
+    pass
+
+def make_token(content, key):
+    head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    body = b64(json.dumps(content).encode())
+    sign = hmac.new(key, f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{b64(sign)}"
+
+def read_token(token, key, issuer, audience, now):
+    try:
+        head, body, sign = token.split(".")
+        method = json.loads(unb64(head))["alg"]
+        content = json.loads(unb64(body))
+        given = unb64(sign)
+    except (ValueError, KeyError):
+        raise BadToken("not a token")
+    if method != "HS256":                                # WE decide the method, not the token
+        raise BadToken("wrong method")
+    if not hmac.compare_digest(hmac.new(key, f"{head}.{body}".encode(), hashlib.sha256).digest(), given):
+        raise BadToken("signature")
+    if content.get("iss") != issuer or content.get("aud") != audience:
+        raise BadToken("not for us")
+    if content.get("exp", 0) <= now:
+        raise BadToken("expired")
+    return content
+```
+
+This is for understanding. In real life use a tested library (`PyJWT`, `authlib`), and check that it does all of these:
+
+- **The method is fixed by you.** The classic attack writes `"alg": "none"` into the head, and careless libraries believed it.
+- **Issuer and audience.** A real token from the same login server, but for another app, must not be accepted by you.
+- **Expiry.**
+
+Here sender and receiver share one key (HS256). Between different parties, use a key **pair** (RS256, ES256): the login server signs with the private one, and everybody can check with the public one, which it publishes at a fixed address (JWKS). Then no API can make tokens itself.
+
+## The price: you can't call it back
+
+A session you delete, and that's it. A JWT is valid until it expires, even if you've just locked the account.
+
+- So **short**: 5 to 15 minutes for the access token.
+- And a **refresh token**, long-lived, stored in the login server's database. The app uses it to fetch new access tokens. If you lock the account, that stops at once. So the damage lasts 15 minutes at most.
+- **Exchange it at each use.** If an old refresh token shows up a second time, somebody has stolen it: cancel the whole family.
+
+If you need "out, this second", check important actions against the database, or keep a small list of cancelled tokens. Then you're back at a lookup, and may ask whether an ordinary [session](/learn/system-design/authentication) wouldn't have been simpler.
+
+<Note kind="trap" title="Common mistake: tokens in localStorage">
+Any script on your page can read it, including the one from the advertising network that was hacked last night. For browser apps, the safest way is a small [backend for the frontend](/learn/system-design/api-gateways): it holds the tokens, and the browser only gets an `HttpOnly` cookie.
+</Note>
+
+| | Session cookie | JWT |
+|---|---|---|
+| One website with a server | **Take this** | More work for nothing |
+| 30 services that must know who's calling | Each has to ask a central place | **Each checks by itself** |
+| Partner apps | – | **OAuth** |
+| Out immediately | Yes | Only with extra work |
+
+<Trade gains="OAuth and OIDC give you" costs="And cost" gain={["No passwords given to other apps", "Limited, time-limited rights that can be taken back", "One login for many apps"]} cost={["A lot of rules, and mistakes are holes", "Another system that must always be there", "Redirects that are hard to test"]} />
+
+<Fit yes={["Other apps should get access to your users' data", "One login for several of your own apps", "\"Log in with …\""]} no={["One website with its own users", "Writing your own login server. Use Keycloak or a service"]} />
+
+## Interview questions
+
+<Check q="OAuth or OpenID Connect for logging in?">
+OpenID Connect. OAuth alone gives permission for an API and says nothing reliable about who the user is. OIDC adds the ID token, with user, issuer and audience.
+</Check>
+<Check q="Is a JWT encrypted?">
+Usually not. It's signed: everyone can read it, and any change is noticed. There's an encrypted form (JWE), which is rarely used. So nothing confidential belongs in it.
+</Check>
+<Check q="A user is fired at 14:00. When does their access end?">
+With sessions, as soon as you delete them. With JWTs, when the current access token expires, and the refresh token must be cancelled too. For critical actions, also check the account's state directly.
+</Check>
+
+## Try it yourself
+
+1. Make a token, change one letter in the middle, and read it. Then replace the head with `{"alg": "none"}`.
+2. In your browser, find a token of an app you use, and decode the middle part. Is there anything in it that doesn't belong there?

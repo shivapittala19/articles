@@ -1,0 +1,148 @@
+---
+title: Authentication and authorization
+summary: "Who are you? And what may you do? Two questions, often mixed up, with very different answers."
+goals: ["Store passwords so that a stolen database doesn't give them away", "Choose between sessions and tokens", "Design permissions that people still understand in a year"]
+needs: [http-and-tls]
+cover: { viz: guard/policy, step: 2 }
+checked: 2026-12-28
+takeaways: ["Authentication finds out who. Authorization decides what.", "Passwords are hashed with a slow method and a salt. Passkeys do away with them altogether.", "Check rights on the server, for each object, and say no unless something says yes."]
+related: [oauth-and-jwt, api-security, cloud/identity-and-access, multi-tenancy]
+sources: [["OWASP: Password Storage Cheat Sheet", "https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html"], ["OWASP: Authorization Cheat Sheet", "https://cheatsheetseries.owasp.org/cheatsheets/Authorization_Cheat_Sheet.html"], ["NIST SP 800-63B: Authentication", "https://pages.nist.gov/800-63-4/sp800-63b.html"], ["W3C: Web Authentication", "https://www.w3.org/TR/webauthn-3/"], ["Google: Zanzibar", "https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/"]]
+---
+Ravi logs in with his password. Correct. He opens `/invoices/1001`, his own. Then he changes the address to `/invoices/1002` and sees Asha's.
+
+The login worked perfectly. The system knew exactly **who** he was. It only forgot to ask whether he **may**.
+
+<Note title="Think of it like this">
+At the airport, your passport says who you are. That's **authentication**. Your boarding pass says which plane you may board. That's **authorization**. A real passport doesn't get you into the cockpit.
+</Note>
+
+## Who are you?
+
+Something you **know** (password), something you **have** (phone, key), something you **are** (fingerprint). Two of different kinds is much stronger than one.
+
+### If you store passwords
+
+One day your database will be stolen. Prepare for that day.
+
+- **As plain text**: everybody's accounts are open, here and wherever they use the same password.
+- **SHA-256**: made to be fast. One graphics card tries billions a second.
+- **A slow method with a salt**: Argon2id, scrypt or bcrypt. Each try costs tenths of a second and a lot of memory. The salt, random for each user, makes sure that equal passwords look different, and that nobody can work with prepared tables.
+
+```python
+import hashlib
+import hmac
+import os
+
+def hash_password(password, n=2**14, r=8, p=1):
+    salt = os.urandom(16)
+    key = hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p)
+    return f"scrypt${n}${r}${p}${salt.hex()}${key.hex()}"
+
+def check_password(password, stored):
+    _, n, r, p, salt, key = stored.split("$")
+    again = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p))
+    return hmac.compare_digest(again, bytes.fromhex(key))
+```
+
+The settings are stored along with it, so that you can make them stronger in five years and rehash at the next login. In real life use your framework's own functions: Django has all this built in.
+
+Current advice from NIST: length matters more than odd characters, at least 15 if the password is the only protection. Compare with lists of leaked ones. **Don't** force people to change it every few months, only when it has leaked.
+
+### Second factors, and passkeys
+
+| | Stops guessing | Stops a fake login page |
+|---|---|---|
+| Code by SMS | Yes | No, and numbers can be taken over |
+| App with 6 digits | Yes | No: people type it into the fake page |
+| Security key, **passkey** | Yes | **Yes** |
+
+A passkey is a pair of keys. The private one stays on your device. The site sends a random number, the device signs it, after your finger or face. The trick: the signature includes the **name of the site**. On `shop-examp1e.com` there's no fitting key, so nothing happens. And the server only stores public keys, which are worthless to a thief.
+
+## Staying logged in
+
+| | Session | Token (often [JWT](/learn/system-design/oauth-and-jwt)) |
+|---|---|---|
+| The browser keeps | A random number | A signed note: "Asha, until 10:15" |
+| The server | Looks it up | Checks the signature |
+| Log out at once | Delete the row | Not possible before it expires |
+| Good for | **Websites** | Many services, other companies' apps |
+
+For an ordinary website, sessions are simpler and safer. Put the number into a cookie with `HttpOnly` (scripts can't read it), `Secure` (only HTTPS) and `SameSite=Lax` (other sites can't send it along with their forms). And after login, always give a **new** session number.
+
+## What may you do?
+
+```mermaid Three ways to describe rights, from simple to fine.
+flowchart LR
+  A[Roles] --> A1[Asha is an editor]
+  B[Properties] --> B1[Same department]
+  C[Relations] --> C1[Asha owns folder 7]
+  class A1,B1,C1 range
+```
+
+**Roles (RBAC).** Asha is an "editor", editors may publish. Enough for most. The danger is that roles multiply: `editor-pune-readonly-temporary`.
+
+**Properties (ABAC).** "Managers may approve expenses of their own department, up to ₹50,000, on working days." Flexible, and harder to answer: *who* can do this at all?
+
+**Relations (ReBAC).** "You may see the document if you may see its folder." That's how Google Drive thinks. Google's Zanzibar describes a system that does this for all its products. OpenFGA and SpiceDB are open versions.
+
+```python
+class Rights:
+    """Relations: (object, relation, who). A folder passes its rights on to what's inside."""
+    INCLUDES = {"viewer": ("viewer", "editor", "owner"), "editor": ("editor", "owner"), "owner": ("owner",)}
+    def __init__(self):
+        self.facts, self.parent = set(), {}
+    def give(self, thing, relation, who):
+        self.facts.add((thing, relation, who))
+    def put_in(self, thing, folder):
+        self.parent[thing] = folder
+    def may(self, who, relation, thing):
+        while thing is not None:
+            if any((thing, r, who) in self.facts for r in self.INCLUDES[relation]):
+                return True
+            thing = self.parent.get(thing)
+        return False                                        # nothing said yes, so it's no
+```
+
+<Viz name="guard/policy" />
+
+## Four rules
+
+1. **No unless yes.** A forgotten rule must lock out, not let in.
+2. **On the server.** A hidden button protects nothing. Anyone can send the request by hand.
+3. **For each object.** Not only "is he logged in?" but "is invoice 1002 **his**?". The safest way is to make it part of the query:
+
+```py
+invoice = get_object_or_404(Invoice, id=id, customer=request.user.customer)
+```
+
+4. **In one place.** Not scattered over 200 views. A decorator, a base class or a policy function, and a test that goes through all addresses as a stranger.
+
+Answer `404` rather than `403` for things of others, or you confirm that invoice 1002 exists.
+
+<Note kind="trap" title="Common mistake: the login page that talks too much">
+"No account with this e-mail." Now an attacker can try a million addresses and learn who's your customer. Say "e-mail or password is wrong", also in "forgot password", and take the same time in both cases. Hash something even if the user doesn't exist.
+</Note>
+
+**Speed:** hashing is slow on purpose, about 0.1 to 0.5 seconds. So limit attempts for each account and each address, or your login becomes a way of keeping your processors busy. Rights are checked on **every** request. Keep them in memory for a few seconds, not for hours.
+
+<Trade gains="Building login yourself" costs="Using a provider (Keycloak, Auth0, Google)" gain={["Full control, no monthly bill", "But you're responsible for leaks, resets and second factors"]} cost={["Passkeys and second factors ready to use", "One login for many apps", "But you depend on someone else, and moving away is work"]} />
+
+<Fit yes={["Roles: internal tools, most products", "Relations: sharing, folders, teams within teams", "Passkeys: offer them everywhere"]} no={["Your own cryptography", "Properties and policies, when three roles would do"]} />
+
+## Interview questions
+
+<Check q="Why a salt? Isn't it stored next to the hash?">
+It needn't be secret. It makes each hash unique, so that an attacker must attack each user separately, can't use prepared tables, and can't see who has the same password.
+</Check>
+<Check q="What's the difference between RBAC and ReBAC?">
+RBAC asks what role you have in general. ReBAC asks how you're connected to **this** object: owner, member of the team that owns the folder. For sharing, relations fit much better.
+</Check>
+<Check q="A user reports that he can see a stranger's order by changing the number in the address. What's it called, and how do you prevent it for good?">
+Broken object level authorization, or IDOR. Bind every query to the present user, check it in one central place, and add an automatic test that logs in as two users and tries each other's things. Random ids help a bit, but they're no replacement.
+</Check>
+
+## Try it yourself
+
+1. Hash the same password twice and compare. Then measure how long it takes with `n=2**17`.
+2. Log in to your own app as two users in two browsers. Copy addresses from one to the other. Does each one refuse?

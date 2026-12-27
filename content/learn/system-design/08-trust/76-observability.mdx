@@ -1,0 +1,156 @@
+---
+title: "Observability: logs, metrics and traces"
+summary: Three ways to ask a running system how it's doing, and when to use which.
+goals: ["Choose between a log, a metric and a trace", "Set up OpenTelemetry, Prometheus and Grafana so that they fit together", "Write alarms that wake people only for good reasons"]
+needs: [latency-and-throughput, time-series]
+cover: { viz: operate/trace, step: 4 }
+checked: 2026-12-28
+takeaways: ["Metrics say that something is wrong. Traces say where. Logs say why.", "Give each request an id at the door and carry it everywhere.", "Alarm on what users feel, not on what machines do."]
+related: [cloud/observability, slos, time-series, logging-platform]
+sources: [["OpenTelemetry: Documentation", "https://opentelemetry.io/docs/concepts/signals/"], ["Prometheus: Metric types", "https://prometheus.io/docs/concepts/metric_types/"], ["Prometheus: Alerting practices", "https://prometheus.io/docs/practices/alerting/"], ["Google SRE Book: Monitoring Distributed Systems", "https://sre.google/sre-book/monitoring-distributed-systems/"], ["W3C: Trace Context", "https://www.w3.org/TR/trace-context/"]]
+---
+"The checkout is slow." It's 11 p.m. The click passes through nine services. Each has its own log files, on several machines. You open 14 terminals and search for the customer's e-mail address. After an hour you find the reason, in the ninth.
+
+It was there the whole time. You only had no way to **ask** for it.
+
+<Note title="Think of it like this">
+A doctor. The thermometer says "39.4": something's wrong (**metric**). The X-ray shows where it's broken (**trace**). And the patient tells how it happened (**log**). With only one of the three, you can guess. With all three, you know.
+</Note>
+
+## Three signals
+
+| | Answers | Looks like | Cost |
+|---|---|---|---|
+| **Metric** | How much, how often, how fast? | One number every 15 seconds | Tiny, whatever the traffic |
+| **Trace** | Where in the chain is the time lost? | A tree of steps for **one** request | Medium. Usually only a sample is kept |
+| **Log** | What exactly happened here? | One line with details | Grows with each request |
+
+```mermaid How an evening goes when the three are connected.
+flowchart TD
+  A[Alarm: 5 percent of checkouts fail] --> M[Metric: since 22:40, only in payments]
+  M --> T[Trace of a failed one: 3 s waiting for the bank]
+  T --> L[Log line of this step: certificate expired]
+  class A clash
+  class L done
+```
+
+Four minutes instead of an hour. What makes it possible isn't a product. It's the **same id** in all three.
+
+<Viz name="operate/trace" />
+
+## An id for each request
+
+At the door each request gets a trace id. Every service passes it on in the header `traceparent`, puts it into each log line, and sends it along with each message. The standard for this is W3C Trace Context.
+
+```python
+import contextvars
+import json
+import secrets
+import time
+
+current = contextvars.ContextVar("current", default=None)
+spans, lines = [], []
+
+class span:
+    """One step of a request. Steps inside it become its children by themselves."""
+    def __init__(self, name, clock=time.perf_counter):
+        self.name, self.clock = name, clock
+    def __enter__(self):
+        parent = current.get()
+        self.trace = parent.trace if parent else secrets.token_hex(16)
+        self.id, self.parent = secrets.token_hex(8), parent.id if parent else None
+        self.start, self.before = self.clock(), current.set(self)
+        return self
+    def __exit__(self, kind, *_):
+        current.reset(self.before)
+        spans.append({"trace": self.trace, "id": self.id, "parent": self.parent, "name": self.name,
+                      "ms": round((self.clock() - self.start) * 1000, 1), "error": bool(kind)})
+
+def log(message, **facts):
+    s = current.get()
+    lines.append(json.dumps({"message": message, "trace": s.trace if s else None, **facts}))
+```
+
+You don't write this yourself. **OpenTelemetry** does it: one standard for all three signals, libraries for every language, and the data can go to any backend. For Django, FastAPI, `requests`, Redis and databases, it works almost without code:
+
+```bash
+pip install opentelemetry-distro opentelemetry-exporter-otlp
+opentelemetry-bootstrap -a install
+OTEL_SERVICE_NAME=orders opentelemetry-instrument gunicorn shop.wsgi
+```
+
+## Logs worth searching
+
+`Payment failed for asha after 3 tries` is nice to read and impossible to count. Write **fields**:
+
+```json
+{"level": "error", "message": "payment failed", "trace": "9f2c…", "order": 981, "tries": 3, "reason": "timeout"}
+```
+
+Now "all timeouts by hour" is one query. Never log passwords, tokens or card numbers. And careful with whole requests: they contain them.
+
+## Metrics
+
+Three kinds are enough. A **counter** only goes up (requests, errors). A **gauge** goes up and down (queue length). A **histogram** counts in how many cases a value was below 0.1, 0.3, 1 second, and from that you can calculate [p95](/learn/system-design/latency-and-throughput) over all servers.
+
+**Prometheus** fetches the numbers from each service every 15 seconds or so (`GET /metrics`), and stores them as [time series](/learn/system-design/time-series). **Grafana** draws them. Four numbers for each service are a good start (the "golden signals"):
+
+```text
+Traffic    sum(rate(http_requests_total[5m]))
+Errors     sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
+Slowness   histogram_quantile(0.95, sum by (le) (rate(http_request_seconds_bucket[5m])))
+Fullness   pool_connections_in_use / pool_connections_max
+```
+
+Labels only with few values: method, status, path **without** ids. Never the user. That [kills Prometheus](/learn/system-design/time-series).
+
+## Not keeping every trace
+
+10,000 requests a second with 50 steps each: too much. So take a sample.
+
+- **At the start** (head sampling): 1% by chance. Simple, and the one broken request is usually not among them.
+- **At the end** (tail sampling): collect all steps for some seconds, then decide. Keep **all** errors, **all** slow ones, and 1% of the rest. That's what you want. It needs a collector in between.
+
+## Alarms
+
+Every alarm at night costs trust. After the tenth false one, nobody looks any more, and the eleventh is real. Three questions before you add one:
+
+1. Do **users** feel it?
+2. Can somebody **do** something, now?
+3. Does it need a **person**, or could a machine do it?
+
+| Bad alarm | Better |
+|---|---|
+| Processor at 90% | 95% of requests take longer than 1 second, for 10 minutes |
+| One server is down | Fewer than two servers are healthy |
+| The disk is 80% full | The disk will be full in 4 hours at this rate |
+| 10 errors in the log | More than 1% of checkouts fail |
+
+And to each alarm belongs a link to a short page: what it means, where to look, what usually helped. The best basis for alarms is an [error budget](/learn/system-design/slos).
+
+<Note kind="trap" title="Common mistake: the monitoring lives in the same house">
+Your Grafana runs in the same cluster as the shop. The cluster dies, and with it the only place that could tell you why. Watch from somewhere else, at least with one small outside check: "can a person buy something?"
+</Note>
+
+**Security:** logs and traces contain more secrets than you think, and half the company reads them. Mask them at the source, limit rights, delete after some weeks.
+
+<Trade gain={["Minutes instead of hours to find a fault", "Decisions with numbers", "Trust in releases"]} cost={["Storage. For large systems a visible part of the bill", "Work in every service", "Discipline with names and labels"]} />
+
+<Fit yes={["Structured logs with an id: from the first day", "Metrics and alarms: as soon as someone depends on you", "Traces: from the third service on"]} no={["100 dashboards that nobody opens", "Logging everything \"just in case\""]} />
+
+## Interview questions
+
+<Check q="Log, metric or trace: which one for 'how many orders per minute'?">
+A metric: a counter. You could count log lines, but that's a thousand times as expensive and slower. For "why did order 981 fail?" take the log, and for "why did it take 4 seconds?" the trace.
+</Check>
+<Check q="What's the difference between monitoring and observability?">
+Monitoring watches things you already know can go wrong. Observability means that you can ask **new** questions about a running system, without releasing new code first.
+</Check>
+<Check q="Your p95 alarm goes off, but the average is fine. Is it a false alarm?">
+No. One in twenty is suffering, and the average hides them. Look at which requests they are: a certain customer, region or address.
+</Check>
+
+## Try it yourself
+
+1. Put three `span`s inside each other, with one error and one `log`. Rebuild the tree from `spans`.
+2. Take your last incident. How long did it take from the first sign to the cause? Which signal was missing?

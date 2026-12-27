@@ -1,0 +1,145 @@
+---
+title: Disaster recovery and chaos engineering
+summary: A plan for the worst day, and the habit of breaking things on purpose while everyone's awake.
+goals: ["Turn RTO and RPO into a design", "Run a recovery exercise", "Plan a chaos experiment that can't get out of hand"]
+needs: [backup-and-recovery, reliability, multi-region]
+cover: { viz: zones/disaster, step: 3 }
+checked: 2026-12-28
+takeaways: ["RPO: how much data may be lost. RTO: how long may it take. Both have a price.", "A plan that nobody has practised doesn't work.", "Chaos engineering is an experiment with a hypothesis and a stop button, not vandalism."]
+related: [cloud/disaster-recovery, backup-and-recovery, high-availability, slos]
+sources: [["Principles of Chaos Engineering", "https://principlesofchaos.org/"], ["AWS: Disaster recovery options in the cloud", "https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html"], ["Google SRE Book: Postmortem Culture", "https://sre.google/sre-book/postmortem-culture/"], ["Netflix: The Netflix Simian Army", "https://netflixtechblog.com/the-netflix-simian-army-16e57fbab116"], ["GitLab: Postmortem of database outage of January 31, 2017", "https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/"]]
+---
+There's a folder called "Emergency plan". It says: "Start the replacement system (see Rajesh)." Rajesh left two years ago. The password in the plan is out of date. The replacement system has an old version, and its certificate has expired.
+
+You find out all of this at 3 a.m., while the building with your servers is under water.
+
+<Note title="Think of it like this">
+A fire drill. Everybody grumbles, stands in the rain and looks at the clock. And that's how you learn that the back door is locked, that nobody has the list of names, and that it takes nine minutes and not three. It's better to learn that without a fire.
+</Note>
+
+## Two numbers
+
+```mermaid RPO looks back, RTO looks forward.
+flowchart LR
+  A[Last safe copy] -->|RPO: lost data| B[Disaster]
+  B -->|RTO: no service| C[Running again]
+  class B clash
+  class C done
+```
+
+- **RPO** (recovery point): how much data may be gone? Decided by how often you copy.
+- **RTO** (recovery time): how long may it take? Decided by what's already standing ready.
+
+| Way | RPO | RTO | Costs |
+|---|---|---|---|
+| Backup in another region | Hours, or minutes with a [log archive](/learn/system-design/backup-and-recovery) | Hours to a day | Little |
+| Pilot light: database running along, the rest off | Seconds | An hour or less | Medium |
+| Warm standby: everything there, but small | Seconds | Minutes | More |
+| Two active regions | Near zero | Near zero | [Double, and hard](/learn/system-design/multi-region) |
+
+Do this for **each part** separately. The checkout needs minutes, the reports can wait until Thursday. A calculation helps in the discussion:
+
+```python
+def yearly_cost(running, hours_down_per_event, events_per_year, loss_per_hour):
+    """What a solution costs altogether: money for running it, plus what outages cost."""
+    return running + hours_down_per_event * events_per_year * loss_per_hour
+
+def best(options, events_per_year, loss_per_hour):
+    """options: name -> (yearly running cost, hours down per disaster)."""
+    return min(options, key=lambda n: yearly_cost(options[n][0], options[n][1], events_per_year, loss_per_hour))
+```
+
+If an hour costs ₹2 lakh, and you expect a disaster every ten years, a second active region doesn't pay. If it costs ₹5 crore, it does.
+
+## What belongs in the plan
+
+- **When** does it count as a disaster, and **who** decides? One name, one deputy.
+- The steps, in order, as commands to copy. Written so that someone who's new and tired can do it.
+- In which order things start: network, secrets, database, queues, apps. Draw what depends on what, and look for circles.
+- What do you tell customers, where, and who writes it?
+- How do you get **back** afterwards? It's usually forgotten, and often harder than going there.
+
+And the plan must be readable when everything's down. Not in the wiki that runs in the same data centre.
+
+## Practising
+
+Begin on paper: six people around a table, one plays fate. "It's 14:00, the region is gone. What do you do? Good, that page doesn't load either. What now?" An hour of this finds more than a week of writing.
+
+Then for real: restore a backup every week by machine. Switch to the second region twice a year, and stay there for a day.
+
+## Chaos engineering
+
+Netflix became known for a program that switched off random servers in **production** during working hours. It sounds crazy. The logic: servers die anyway. If it happens every day at 11 a.m., with everyone at their desks, all teams build their services so that it doesn't matter. And at 3 a.m. it doesn't matter either.
+
+It's not random destruction, but an experiment, in five steps:
+
+1. **What's normal?** A number that shows that users are fine: orders a minute.
+2. **A claim**: "If Redis is gone, pages get slower, but orders keep coming."
+3. **Small**: first in the test system, then for 1% of users.
+4. **A stop button**, automatic if the number from step 1 falls.
+5. **Learn.** If it held, you know something. If not, you found it at 11 a.m.
+
+```python
+import random
+
+class Stopped(Exception):
+    pass
+
+class Chaos:
+    """Lets some calls fail, only for a share of users, and stops itself if it hurts."""
+    def __init__(self, share, fail=0.5, limit=0.05, seed=1):
+        self.share, self.fail, self.limit = share, fail, limit
+        self.rng, self.on, self.good, self.bad = random.Random(seed), True, 0, 0
+    def call(self, user, work, fallback):
+        broken = self.on and user % 100 < self.share and self.rng.random() < self.fail
+        try:
+            if broken:
+                raise ConnectionError("chaos")
+            result = work()
+        except ConnectionError:
+            result = fallback()
+        self.note(result is not None)
+        return result
+    def note(self, ok):
+        self.good, self.bad = self.good + ok, self.bad + (not ok)
+        total = self.good + self.bad
+        if total >= 100 and self.bad / total > self.limit:
+            self.on = False                       # users feel it: enough
+```
+
+With a good fallback, the experiment runs until the end, and nobody notices. Without one, it switches itself off.
+
+**What do you break?** Not only servers. Switched-off servers are the easy case. Slow answers are more interesting (3 seconds more on every call to payment), a full disk, a wrong clock, an expired certificate, DNS that doesn't answer. Tools: Toxiproxy for the network, Chaos Mesh or LitmusChaos for Kubernetes, AWS Fault Injection Service.
+
+## Afterwards: learning without blame
+
+After every real incident, write down: what happened, minute by minute. What did people see, and why did their action seem right **at that moment**? What will we change?
+
+"Ravi made a mistake" isn't a cause. Why could a single wrong command delete the database? Why did the prompt look the same for test and production? If you punish people, next time you'll hear nothing. GitLab [published its own](https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/), with all the embarrassing details, and won respect with it.
+
+<Note kind="trap" title="Common mistake: chaos before the basics">
+You have one database without a standby, and want to switch off servers at random. You already know what will happen. First repair what you know is weak. Experiments are for finding what you **don't** know.
+</Note>
+
+**Security:** a tool that can break anything in production is itself a dangerous thing. Strict rights, everything logged. And your emergency plan needs a chapter for attackers: what do you do if the **backups** are encrypted too? For that you need a copy that nobody can delete.
+
+<Trade gain={["Surprises at 11 a.m. instead of 3 a.m.", "Plans that work, because they've been used", "Teams that stay calm"]} cost={["Time, regularly, without a visible result", "A small, controlled risk", "Uncomfortable discoveries"]} />
+
+<Fit yes={["Recovery exercise: everybody who'd have a problem without the system", "Chaos: when copies and fallbacks are there and need proof"]} no={["Chaos without monitoring. You wouldn't notice what you're doing", "On the last day before a long weekend"]} />
+
+## Interview questions
+
+<Check q="RPO 0 and RTO 0. What do you say to that wish?">
+What it costs: a synchronous copy in another region, so every write gets slower, and everything running twice. Then ask for which data it's really needed. Usually very little.
+</Check>
+<Check q="Why do chaos experiments in production and not only in the test system?">
+The test system has other data, other traffic and other settings. The surprises are in the differences. But start small, with a stop button, and only after it worked in the test system.
+</Check>
+<Check q="What makes a good postmortem?">
+It looks for causes in the system and not in people, has an exact timeline, says what went **well** too, and ends with few concrete tasks that have a name and a date.
+</Check>
+
+## Try it yourself
+
+1. Run `Chaos` with a fallback that returns something, and with one that returns `None`. When does it stop?
+2. Hold a drill at a table with your team: "The database is gone, and the backup from last night can't be read." Write down each sentence that starts with "That should…".
