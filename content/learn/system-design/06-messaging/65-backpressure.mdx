@@ -1,0 +1,154 @@
+---
+title: Backpressure and load shedding
+summary: More comes in than you can handle. Say so early, or drown slowly.
+goals: ["Explain why an endless queue is a bug", "Let slow receivers slow down fast senders", "Decide what to drop first"]
+needs: [latency-and-throughput, queues-or-streams, rate-limiting]
+cover: { viz: load/pressure, step: 3 }
+checked: 2026-12-28
+takeaways: ["Every queue needs a limit. Without one, the limit is your memory.", "Backpressure: the slow one tells the fast one to wait.", "If it's too much anyway, refuse some work quickly, and choose which."]
+related: [rate-limiting, circuit-breakers, high-availability, rabbitmq-and-celery]
+sources: [["Google SRE Book: Handling Overload", "https://sre.google/sre-book/handling-overload/"], ["AWS Builders' Library: Using load shedding to avoid overload", "https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/"], ["Reactive Streams", "https://www.reactive-streams.org/"], ["AWS Builders' Library: Avoiding insurmountable queue backlogs", "https://aws.amazon.com/builders-library/avoiding-insurmountable-queue-backlogs/"]]
+---
+Your service can handle 1,000 requests a second. Today 1,200 come. What do you expect? That 1,000 are answered and 200 aren't?
+
+What really happens: a queue grows, by 200 each second. After a minute there are 12,000 waiting. Each request now takes 12 seconds. Users give up after 5 and press reload, so there are 2,000 a second. The service works at full speed, on requests that **nobody is waiting for any more**. Useful answers: nearly zero.
+
+<Note title="Think of it like this">
+A small restaurant with ten tables, and thirty groups at the door. The kind host lets everyone in, puts chairs in the corridor and promises "soon". Two hours later nobody has eaten, and all are angry. The clever host says at the door: "We're full. Two streets on there's another good one." Ten tables eat well, and the others eat too.
+</Note>
+
+<Viz name="load/pressure" />
+
+## Every queue needs an end
+
+An endless queue doesn't solve overload. It only **hides** it, until memory runs out. And until then it makes each answer later and later.
+
+How long may it be? Ask how long someone would wait. If a request may wait 2 seconds and you do 1,000 a second, the limit is 2,000. More makes no sense: number 2,001 would be answered too late anyway.
+
+In Python: `queue.Queue(maxsize=2000)`. The default is endless. The same goes for thread pools, message brokers and buffers in libraries. It's worth looking for.
+
+## Backpressure
+
+When the queue is full, the sender must notice. There are only four things it can do:
+
+1. **Wait.** `queue.put()` blocks. The sender slows down to the speed of the receiver, and passes that on to whoever feeds it.
+2. **Throw away the new one.** For things that are worthless later.
+3. **Throw away the oldest.** For live values: the newest position counts.
+4. **Say no.** `503`, and let the caller decide.
+
+TCP has the first one built in: the receiver says how much room it has left, and if it says zero, the sender stops. That's why you can copy a large file to a slow disk without anything exploding.
+
+Between services, **pulling** has the same effect. A [Kafka](/learn/system-design/kafka) consumer fetches when it has time. It can't be drowned, it just lags behind. **Pushing** (webhooks, WebSockets, calls) needs a brake.
+
+```python
+import asyncio
+
+async def pipeline(items, slow, room=10):
+    """The reader can't run away: when 10 are waiting, put() waits too."""
+    q, most = asyncio.Queue(maxsize=room), 0
+
+    async def read():
+        nonlocal most
+        for i in items:
+            await q.put(i)
+            most = max(most, q.qsize())
+        await q.put(None)
+
+    async def work():
+        done = []
+        while (i := await q.get()) is not None:
+            await slow(i)
+            done.append(i)
+        return done
+
+    _, done = await asyncio.gather(read(), work())
+    return done, most
+```
+
+With a million rows to copy, never more than 10 are in memory. Without `maxsize`, it would be all of them.
+
+## Load shedding
+
+You can't slow down people. If more come than you can serve, some must be refused. Do it **early** and **cheaply**: a refusal should cost a hundredth of the work. And choose:
+
+| First to go | Because |
+|---|---|
+| Requests that have already waited too long | Nobody's there any more |
+| Crawlers, prefetching, background sync | They come back |
+| Recommendations, search suggestions | The page works without them |
+| Free users before paying ones | Say so in the terms |
+| Checkout, login | Last of all |
+
+```python
+from collections import deque
+
+class Shedder:
+    """Keeps a short queue. Important work can push out unimportant work, and old work is dropped."""
+    def __init__(self, room, patience):
+        self.room, self.patience, self.q, self.refused = room, patience, deque(), 0
+    def offer(self, now, priority, job):
+        """priority 0 is the most important."""
+        if len(self.q) >= self.room:
+            worst = max(self.q, key=lambda x: x[1])
+            self.refused += 1
+            if worst[1] <= priority:
+                return False
+            self.q.remove(worst)
+        self.q.append((now, priority, job))
+        return True
+    def take(self, now):
+        while self.q:
+            came, _, job = self.q.popleft()
+            if now - came <= self.patience:
+                return job
+            self.refused += 1                       # the caller has given up, so skip it
+        return None
+```
+
+A surprising trick: when it's overloaded, serve the **newest** first. In a long queue the oldest have been given up on already. With the newest you at least make some people happy, instead of none.
+
+## A limit that finds itself
+
+How many at once is right? It changes with each release. **Adaptive** limits work like TCP: slowly allow a bit more, and as soon as the answer time goes up, a good deal less. Netflix published a library for this (`concurrency-limits`), and Envoy has a filter for it.
+
+## Catching up
+
+The worker was down for three hours, and two million jobs are waiting. If you start at the front, today's customers wait until everything from the night is done. Often it's better to put the old ones into a **separate** queue, serve new ones at once, and work off the rest on the side. Some of it (old notifications) can simply be thrown away.
+
+And do the sum early: you handle 1,000 a second and 800 arrive. Then only 200 are left for catching up. Two million take almost **three hours**.
+
+```python
+def hours_to_catch_up(waiting, handled, arriving):
+    return float("inf") if handled <= arriving else round(waiting / (handled - arriving) / 3600, 1)
+```
+
+## The feedback loop
+
+Overload can keep itself alive. Even when the rush is over, repeats and full queues are enough to keep the service on its knees. That's called a **metastable failure**. Then only one thing helps: take away much of the load for a moment, empty the queues, and let traffic back in slowly. So have a switch for that, **before** you need it.
+
+<Note kind="trap" title="Common mistake: more workers against a slow database">
+The queue grows, so you double the workers. All of them ask the same database, which gets even slower. The queue grows faster. Find out where the brake is before you add engines.
+</Note>
+
+**Security:** overload looks the same whether it's a popular film or an [attack](/learn/system-design/api-security). A service that sheds load well survives both.
+
+<Trade gains="Saying no early gives you" costs="And costs" gain={["Full speed for those you accept", "Memory that doesn't run out", "Quick recovery"]} cost={["Some get an error although you \"could have tried\"", "Decisions about who matters more", "Tests under overload"]} />
+
+<Fit yes={["Everywhere something can arrive faster than it's handled", "Backpressure: between your own programs", "Shedding: at the edge, towards the outside"]} no={["As a replacement for enough capacity in normal times", "For events that must never be lost. Write those to a durable log first, and let consumers lag"]} />
+
+## Interview questions
+
+<Check q="Why is an unbounded queue dangerous?">
+It accepts work that can never be finished in time. Waiting times grow without end, callers give up and repeat, and in the end memory runs out and **everything** in the queue is lost.
+</Check>
+<Check q="What's the difference between backpressure and load shedding?">
+Backpressure slows down the sender, and nothing is lost. Load shedding throws work away. The first needs a sender that can wait. When it can't, as with people, you need the second.
+</Check>
+<Check q="Your WebSocket server sends live prices, and one client has a slow connection. What do you do?">
+Don't let its unsent messages pile up in memory. Keep only the newest price for each symbol, and replace what hasn't been sent. If it's still too slow, close the connection.
+</Check>
+
+## Try it yourself
+
+1. In the animation, make the worker as fast as the arrivals. Then one job slower. How long until the first refusal?
+2. Run `pipeline` with 1,000 items and `room` 10, and look at the second result. Then with `room=0`.

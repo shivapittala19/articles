@@ -1,0 +1,128 @@
+---
+title: Transactional outbox and change data capture
+summary: Save it and tell others. Two systems, no shared transaction, and still nothing may get lost.
+goals: ["Explain the dual-write problem", "Build an outbox with a relay", "Compare it with reading the database's log"]
+needs: [event-driven, transactions, idempotency]
+cover: { viz: flows/outbox, step: 2 }
+checked: 2026-12-28
+takeaways: ["Writing to two systems, one after the other, will one day write to only one.", "Outbox: store the message in the same transaction as the data, and send it afterwards.", "CDC: let the database's own log tell others what changed."]
+related: [event-driven, replication, search-indexes, distributed-transactions]
+sources: [["Chris Richardson: Transactional outbox", "https://microservices.io/patterns/data/transactional-outbox.html"], ["Debezium: Outbox event router", "https://debezium.io/documentation/reference/stable/transformations/outbox-event-router.html"], ["PostgreSQL: Logical decoding", "https://www.postgresql.org/docs/current/logicaldecoding.html"], ["PostgreSQL: Logical replication slots", "https://www.postgresql.org/docs/current/logicaldecoding-explanation.html"]]
+---
+```py
+order.save()
+kafka.send("OrderPlaced", order.id)
+```
+
+Two lines. They work ten thousand times. Then a deploy stops the program exactly between them. The order is there, the customer has paid, and the warehouse has never heard of it.
+
+You swap them. Now the event goes out, the save fails, and the warehouse packs an order that doesn't exist.
+
+This is the **dual-write problem**, and no order of the lines solves it.
+
+<Note title="Think of it like this">
+You promise your grandmother on the phone to visit, and want to write it into your diary. If you're interrupted between the two, one of them is missing. So change the way: write "visit on Sunday, **tell grandma**" into the diary, in one go. Later you go through the open notes, call her, and tick it off. If you're interrupted now, the note is still there.
+</Note>
+
+<Viz name="flows/outbox" />
+
+## The outbox
+
+An ordinary table in the same database:
+
+```python
+import json
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT);
+CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, key TEXT, body TEXT, sent INT DEFAULT 0);
+""")
+
+def place_order(id, item):
+    with db:                                            # one transaction: both or neither
+        db.execute("INSERT INTO orders VALUES (?, ?)", (id, item))
+        db.execute("INSERT INTO outbox (topic, key, body) VALUES ('orders', ?, ?)",
+                   (str(id), json.dumps({"type": "OrderPlaced", "order": id, "item": item})))
+
+def relay(send, most=100):
+    """Runs all the time. If it dies after sending and before marking, it sends again."""
+    rows = db.execute("SELECT id, topic, key, body FROM outbox WHERE sent = 0 ORDER BY id LIMIT ?", (most,)).fetchall()
+    for id, topic, key, body in rows:
+        send(topic, key, body)                          # raises if the broker doesn't confirm
+        with db:
+            db.execute("UPDATE outbox SET sent = 1 WHERE id = ?", (id,))
+    return len(rows)
+```
+
+The promise you get: **at least once**, and in order for each key if there's only one relay. So the listeners must [ignore repeats](/learn/system-design/idempotency). Send the outbox id along, and it's easy for them.
+
+Practical points:
+
+- **Clean up.** Delete sent rows after some days, or in PostgreSQL make [daily partitions](/learn/system-design/sharding) and drop them.
+- **Gaps in the numbers.** In PostgreSQL, transaction 11 can commit before 10. A relay that only remembers "I'm at 11" skips 10 for ever. So use a `sent` mark, as here, and not only the highest number.
+- **Several relays**: `FOR UPDATE SKIP LOCKED` lets them share the work, but then the order is lost.
+- **Speed**: asking every second is fine for most. With `LISTEN`/`NOTIFY` it reacts at once.
+
+## Change data capture
+
+The database writes every change to its [log](/learn/system-design/inside-a-database) anyway. So why not read that?
+
+```mermaid Debezium pretends to be a replica, and turns the log into events.
+flowchart TD
+  A[App] --> D[(PostgreSQL)]
+  D -->|log| C[Debezium]
+  C --> K[Kafka]
+  K --> S[Search index]
+  K --> W[Data warehouse]
+  K --> R[Cache cleaner]
+  class C look
+```
+
+It catches **everything**, including the script that somebody runs by hand at night. No code has to change, and it hardly burdens the database.
+
+But you get **rows**, not meaning: "in table `ord_hdr`, column `st` changed from 3 to 4". Whoever reads that depends on your tables. So a proven combination is: **CDC on the outbox table**. Your code writes real events into the outbox, in the same transaction, and Debezium carries them to Kafka. No relay of your own, and clean events.
+
+| | Outbox with a relay | CDC on all tables | CDC on the outbox |
+|---|---|---|---|
+| Changes in the code | Yes | None | Yes |
+| Meaning of the events | Clear | Raw rows | Clear |
+| Catches manual changes | No | Yes | No |
+| Extra parts | A small job | Debezium, Kafka Connect | Debezium, Kafka Connect |
+| Good for | Most apps | Search, warehouse, caches | Many services |
+
+## The slot that fills the disk
+
+Debezium holds a **replication slot** in PostgreSQL: "please keep the log until I've read it". If Debezium is down over the weekend, PostgreSQL keeps everything. On Monday the disk is full, and the **main database** stops. Set a limit (`max_slot_wal_keep_size`) and an alarm on the size of the slot. Then in the worst case you lose the CDC, not the shop.
+
+## Starting from the beginning
+
+A new search index needs all products, not just the changes from now on. CDC tools do a **snapshot** first: they read the whole table, and then go on with the log from exactly that point. With your own outbox you must do this yourself, for example by writing one "ProductExists" event for each product.
+
+<Note kind="trap" title="Common mistake: sending in on_commit and feeling safe">
+`transaction.on_commit(lambda: send(...))` in Django makes sure that nothing is sent for a transaction that was cancelled. That solves **half** of the problem. If the process dies right after the commit, the message is lost. For a mail that may be all right. For an order it isn't.
+</Note>
+
+**Security:** a CDC connection sees every row of the tables it's allowed to read, including password hashes. Name the tables and columns explicitly, and leave out what nobody needs.
+
+<Trade gain={["No event gets lost, none is made up", "The broker may be down for an hour", "No distributed transaction"]} cost={["Another table, or another system, to run", "Repeats that listeners must handle", "Events arrive a little later"]} />
+
+<Fit yes={["Something has to be saved **and** told to others", "Search index, cache or warehouse must follow the database"]} no={["Everything is in one database. Then it's just a transaction", "Losing one message in a hundred thousand doesn't matter"]} />
+
+## Interview questions
+
+<Check q="Why not put the Kafka call inside the database transaction?">
+If you send and then the commit fails, the event is out in the world for something that never happened. And while you wait for Kafka, the transaction holds locks and a connection. The database can't take part in Kafka's world, nor the other way round.
+</Check>
+<Check q="Does the outbox give you exactly-once?">
+No, at least once. The relay may crash between sending and marking. Together with listeners that recognise the event id, the effect happens once.
+</Check>
+<Check q="Your search index sometimes misses products. The code writes to both. How do you fix it for good?">
+Stop writing twice. Write only to the database, and let the index follow through an outbox or CDC. Then rebuild it once from scratch, and compare the two regularly.
+</Check>
+
+## Try it yourself
+
+1. Let `send` fail on the second of three messages. What does the outbox look like, and what happens on the next run?
+2. Search your code for a save that's followed by a call to another system. What happens if the program dies in between?

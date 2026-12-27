@@ -1,0 +1,140 @@
+---
+title: Inside Kafka
+summary: "A log cut into partitions. Producers write at the end, groups of consumers read at their own speed."
+goals: ["Explain topics, partitions, offsets and consumer groups", "Choose a key and a number of partitions", "Say why Kafka is so fast"]
+needs: [queues-or-streams, sharding]
+cover: { viz: flows/groups, step: 3 }
+checked: 2026-12-28
+takeaways: ["A topic is cut into partitions. Order holds only inside a partition.", "The key decides the partition, so it decides what stays in order.", "Within a group, one partition belongs to one consumer. So partitions limit how many can work."]
+related: [kafka-replication, ordering-and-retries, stream-processing, cloud/events-and-streams]
+sources: [["Apache Kafka: Design", "https://kafka.apache.org/documentation/#design"], ["Apache Kafka: Introduction", "https://kafka.apache.org/intro"], ["Kreps, Narkhede and Rao: Kafka, a Distributed Messaging System for Log Processing", "https://notes.stephenholiday.com/Kafka.pdf"], ["Apache Kafka 4.0 release announcement", "https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/"]]
+---
+LinkedIn had a problem around 2010: dozens of systems that all needed data from each other. Every pair had its own pipe, each a bit different, each breaking in its own way.
+
+Their answer was almost silly in its simplicity: one big **log**. Everybody writes at the end, everybody reads from wherever they like. That became Kafka.
+
+<Note title="Think of it like this">
+A long roll of paper on which everything that happens is written, line by line. Readers put a bookmark where they stopped. Now imagine four rolls next to each other, so that four writers don't get in each other's way. Everything about one customer always goes onto the **same** roll. So for each customer the order is right, and between two rolls nobody knows it.
+</Note>
+
+## The words
+
+- **Topic**: a named stream, like `orders`.
+- **Partition**: a topic is cut into pieces. Each is a log of its own.
+- **Offset**: the position in a partition: 0, 1, 2, …
+- **Broker**: a server. It holds some of the partitions.
+- **Consumer group**: a team that shares the work. Each partition belongs to exactly one member.
+
+<Viz name="flows/groups" />
+
+## Producers choose the partition
+
+`partition = hash(key) % number of partitions`. Without a key, messages are spread in groups.
+
+```python
+import zlib
+from collections import defaultdict
+
+class Topic:
+    def __init__(self, partitions):
+        self.logs = [[] for _ in range(partitions)]
+    def send(self, key, value):
+        p = zlib.crc32(key.encode()) % len(self.logs)       # the real one uses murmur2
+        self.logs[p].append((key, value))
+        return p, len(self.logs[p]) - 1                     # partition and offset
+
+class Group:
+    def __init__(self, topic, members):
+        self.topic, self.offsets = topic, defaultdict(int)
+        self.rebalance(members)
+    def rebalance(self, members):
+        """Shares the partitions out again. Offsets stay, because they belong to the group."""
+        self.owns = {m: [p for p in range(len(self.topic.logs)) if p % len(members) == i] for i, m in enumerate(members)}
+    def poll(self, member):
+        return [(p, o, *self.topic.logs[p][o]) for p in self.owns[member] for o in range(self.offsets[p], len(self.topic.logs[p]))]
+    def commit(self, partition, offset):
+        self.offsets[partition] = offset + 1
+```
+
+So the key is the most important decision:
+
+- `customer_id`: all events of a customer in order. Usually right.
+- `country`: 70% of everything lands in one partition. See [hot partitions](/learn/system-design/hot-partitions).
+- No key: evenly spread, and no order at all.
+
+## How many partitions?
+
+Take the larger of two: what you need for writing, and what you need for **processing**. If one consumer handles 500 events a second and 10,000 arrive, you need at least 20. Add some room, say 30.
+
+More isn't free: each partition means files, memory, and more work when a broker fails. And you can't **reduce** them. If you add some later, `hash % n` changes and a customer's new events land in another partition than the old ones, so order breaks at that moment. So start with enough: 12, 24 or 48 can be divided nicely among many consumers.
+
+## Consumers
+
+```py
+# needs a Kafka server and: pip install confluent-kafka
+from confluent_kafka import Consumer
+
+c = Consumer({
+    "bootstrap.servers": "localhost:9092",
+    "group.id": "warehouse",
+    "enable.auto.commit": False,          # I say when it's done
+    "auto.offset.reset": "earliest",      # a new group starts at the beginning
+})
+c.subscribe(["orders"])
+while True:
+    msg = c.poll(1.0)
+    if msg is None:
+        continue
+    if msg.error():
+        raise RuntimeError(msg.error())
+    handle(msg.key(), msg.value())        # first the work
+    c.commit(msg, asynchronous=False)     # then the bookmark
+```
+
+Work first, then commit: a crash in between means the event comes again. The other way round it would be **lost**. In practice you commit once for each group of messages, not for every single one.
+
+The number to watch is **lag**: how many events lie between the end of the log and the group's bookmark. If it keeps growing, your consumers are too slow. If it's older than the storage time, you **lose data**.
+
+## Rebalancing
+
+When a consumer joins or leaves, the partitions are shared out again. In older versions, everybody stopped while this happened. The newer protocol, generally available since [Kafka 4.0](https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/), moves only what has to move.
+
+A common trap: your work on one batch takes longer than `max.poll.interval.ms` (5 minutes by default). Kafka thinks you're dead and gives your partitions away. Then you commit, and get an error. The next one does the same work, takes as long, and is thrown out as well. Fetch fewer messages at a time.
+
+## Why so fast?
+
+- It only **appends**. Disks love that, even old ones with moving parts.
+- Everything in **batches**: collected, compressed and stored together.
+- It hands files straight from the operating system's memory to the network card, without copying them through the program ("zero copy").
+- Brokers don't track single messages. A group's progress is one number for each partition.
+
+## How long is it kept?
+
+By time (7 days is the default) or by size. Or with **compaction**: Kafka keeps at least the newest value for each key. A topic `customer-address` then always holds everybody's current address, however old it is, like a table that you can replay.
+
+<Note kind="trap" title="Common mistake: one topic for everything, or one for each customer">
+One giant topic forces each reader to look at everything to find its tenth. Ten thousand topics overload the brokers with partitions. A good middle: one topic for each kind of thing that has an owner: `orders`, `payments`, `shipments`.
+</Note>
+
+**Security:** anyone who may read a topic can read **all** of it, including the past. Set rights for each topic, encrypt the traffic, and keep personal data out, or encrypt it with a key for each person. Then "delete this customer" means: throw away the key.
+
+<Trade gain={["Hundreds of thousands of events a second on a few machines", "Many readers, each at its own speed", "History that you can read again"]} cost={["Order only within a partition", "Partitions, keys and lag to understand", "A cluster that needs care, or a managed service"]} />
+
+<Fit yes={["Events that several systems need", "Large amounts: clicks, logs, changes from databases", "You want to be able to replay"]} no={["A handful of background jobs", "Messages that need an answer", "Nobody has time to learn it"]} />
+
+## Interview questions
+
+<Check q="A topic has 6 partitions and the group has 8 consumers. What happens?">
+Six work, two are idle. They'd take over if one of the six fails. For more speed you need more partitions.
+</Check>
+<Check q="How do you make sure that all events of one order are handled in sequence?">
+Use the order id (or the customer id) as the key. They all go to one partition, and one consumer reads them in order. Don't hand them to several threads after that, or you lose it again.
+</Check>
+<Check q="Lag grows every day from 6 to 9 p.m. and then goes back. Is that bad?">
+It depends on what was promised. If the data may be an hour old, no. If the lag comes near the storage time, or people wait for results, add partitions and consumers, or make the work faster.
+</Check>
+
+## Try it yourself
+
+1. Use `Topic` and `Group`: two members, one crashes before its commit. Which events come twice after `rebalance`?
+2. Start Kafka in Docker, make a topic with 3 partitions, and watch with `kafka-consumer-groups.sh --describe` while you start and stop consumers.

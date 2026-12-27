@@ -1,0 +1,161 @@
+---
+title: Order, retries and dead letters
+summary: One message fails. Do the others wait, overtake it, or get blocked for ever?
+goals: ["Say where order is really needed", "Build retry steps that don't block everyone", "Handle a dead-letter queue as a process, not a bin"]
+needs: [kafka, idempotency, retries]
+cover: { viz: events/queue, step: 5 }
+checked: 2026-12-28
+takeaways: ["You need order per customer or per order, almost never for everything.", "In a queue, retrying loses the order. In a partition, keeping the order blocks. Choose.", "Messages that will never work go aside, with the reason, and somebody looks at them."]
+related: [rabbitmq-and-celery, kafka, idempotency, webhooks]
+sources: [["Confluent: Error handling patterns in Kafka", "https://www.confluent.io/blog/error-handling-patterns-in-kafka/"], ["RabbitMQ: Dead letter exchanges", "https://www.rabbitmq.com/docs/dlx"], ["Uber: Building reliable reprocessing and dead letter queues with Kafka", "https://www.uber.com/blog/reliable-reprocessing/"], ["Apache Kafka: Message delivery semantics", "https://kafka.apache.org/documentation/#semantics"]]
+---
+Three events for one order: **created**, **paid**, **cancelled**. "Paid" fails, because the accounting service is away for a moment, and is tried again a minute later. By then "cancelled" has gone through.
+
+Result: a cancelled order that's marked as paid. Every single step worked.
+
+<Note title="Think of it like this">
+Letters from a friend on a journey, numbered. Number 4 is lost in the post and sent again. If you read 5 before it, you're confused. If you refuse to read 5 until 4 is there, you may wait for weeks. And letters from **another** friend have nothing to do with it. Why should they wait?
+</Note>
+
+## How much order do you need?
+
+- **For everything**: one line, one worker. Very slow. Hardly ever necessary.
+- **For each thing** (order, customer, account): what people mean when they say "in order". Different customers run in parallel.
+- **None**: resizing pictures. Don't pay for what you don't need.
+
+In [Kafka](/learn/system-design/kafka) the key gives you the second one. In SQS it's a FIFO queue with a group id. In RabbitMQ, a consistent-hash exchange or a single active consumer.
+
+But even perfect transport doesn't help if you then hand the messages to ten threads, or put failed ones at the back.
+
+### Often better: don't depend on it
+
+Give each event a **version** and ignore whatever is older than what you know:
+
+```python
+class Orders:
+    def __init__(self):
+        self.state = {}
+    def apply(self, event):
+        id, version, status = event
+        known = self.state.get(id, (0, None))
+        if version <= known[0]:
+            return "old or seen already"
+        self.state[id] = (version, status)
+        return "applied"
+```
+
+Now "paid (2)" may come after "cancelled (3)", or twice, and nothing goes wrong. That works if each event describes the **whole state**. If it only says "add 5", you need every single one, in order.
+
+## A message fails
+
+First ask: **why?**
+
+| | Example | What helps |
+|---|---|---|
+| For the moment | Service away, timeout, lock | Try again, with [growing pauses](/learn/system-design/retries) |
+| For ever | Broken format, unknown product | Never try again. Put it aside |
+
+Then, in a stream, you have three choices:
+
+**Stop.** Try the same message until it works. Order is kept, and everything behind it waits. Right if the service behind is down for **everybody** anyway.
+
+**Put it aside and go on.** Quick, and the order of this customer is broken.
+
+**Put it aside, and everything else with the same key too.** Correct and quick, and the most work.
+
+```mermaid Retry topics. Each step waits longer, and the main road stays free.
+flowchart TD
+  M[orders] --> W[Worker]
+  W -->|fails| R1[retry in 1 min]
+  R1 --> W1[Worker]
+  W1 -->|fails| R2[retry in 30 min]
+  R2 --> W2[Worker]
+  W2 -->|fails| D[(Dead letters)]
+  W -->|broken format| D
+  class D clash
+  class M done
+```
+
+Kafka can't delay a single message. So you make a topic for each waiting time. The worker of "retry in 1 min" looks at the first message, waits until its minute is over, and handles it. Since all messages in there wait equally long, no one waits behind a later one. Uber [described this pattern](https://www.uber.com/blog/reliable-reprocessing/). RabbitMQ and SQS can do delays by themselves.
+
+And the third choice, in code. It remembers which keys are waiting:
+
+```python
+from collections import defaultdict, deque
+
+class KeepOrder:
+    """If one message of a customer fails, only that customer's messages wait."""
+    def __init__(self, handle, tries=3):
+        self.handle, self.tries = handle, tries
+        self.waiting, self.failed, self.dead = defaultdict(deque), defaultdict(int), []
+
+    def receive(self, key, message):
+        if self.waiting[key]:
+            self.waiting[key].append(message)             # stand behind the one that failed
+            return
+        if not self._try(key, message):
+            self.waiting[key].append(message)
+
+    def _try(self, key, message):
+        try:
+            self.handle(message)
+            self.failed[key] = 0
+            return True
+        except Exception as problem:
+            self.failed[key] += 1
+            if self.failed[key] >= self.tries:
+                self.dead.append((key, message, repr(problem)))
+                self.failed[key] = 0
+                return True                               # set aside, so the next may go on
+            return False
+
+    def retry(self):
+        """Called now and then by a timer."""
+        for key, line in self.waiting.items():
+            while line and self._try(key, line[0]):
+                line.popleft()
+```
+
+(In real life, `waiting` must be stored somewhere safe, or a crash loses it.)
+
+## Dead letters aren't rubbish
+
+Each one is a customer whose order didn't go through. For it to be worth anything, you need:
+
+- **The reason**: error, time, number of tries, version of your program, and where it came from.
+- **An alarm** on the first message, not on the thousandth.
+- **A way back**: after the bug is fixed, one command puts them all back. That's why everything must be [safe to repeat](/learn/system-design/idempotency).
+- **Somebody responsible**, with a name.
+
+And before you put them back, ask whether they're still **right**. A "low stock" warning from Tuesday helps nobody on Friday. Sometimes the correct answer is to delete them.
+
+## Exactly once, inside Kafka
+
+If you read from one topic and write to another, Kafka can tie the results and the bookmark together in one **transaction**: both or neither. Readers with `isolation.level=read_committed` never see anything half-finished. It's the basis of [stream processing](/learn/system-design/stream-processing). As soon as something outside takes part (a database, an e-mail, a bank), it no longer covers you, and you need idempotent effects.
+
+<Note kind="trap" title="Common mistake: catching the error and moving on">
+`except Exception: log.error(…)` and then the bookmark is moved. The message is gone, and the log line sits between ten million others. Either it's worked off, or it's in the dead letters. There should be no third way out of your worker.
+</Note>
+
+**Security:** dead letters often contain complete customer data and lie around for months in a place that nobody watches. Same rights, same storage limit as the original.
+
+<Trade gains="Strict order per key" costs="No order" gain={["Easy to think about", "Right for steps that build on each other", "But one failure holds up a customer"]} cost={["Any number of workers, no blocking", "But each message must stand on its own", "And you need versions, or operations that don't mind"]} />
+
+<Fit yes={["Order by key: accounts, orders, chats", "Retry topics: many independent customers, faults that pass", "Stopping: everyone depends on the same service that's down"]} no={["Order over everything", "Endless retries without a last station"]} />
+
+## Interview questions
+
+<Check q="A single broken message stops your Kafka partition. What do you do?">
+Now: skip it by hand, after saving it. Then: tell passing and lasting errors apart in the worker, send lasting ones to a dead-letter topic at once, and passing ones there after a few tries. And raise an alarm.
+</Check>
+<Check q="How do you keep the order and still retry?">
+Hold back only the messages with the same key, and let the others through. Or give events a version, so that a late one can't overwrite newer data.
+</Check>
+<Check q="Why isn't a global order useful in practice?">
+It forces everything through one place at a time, so speed is limited to that of one worker. And hardly any business rule links the events of customers who don't know each other.
+</Check>
+
+## Try it yourself
+
+1. In `KeepOrder`, let customer A's messages fail twice. In what order are the messages of A and B handled?
+2. Look for `except` in your workers. Where does a message go after it?

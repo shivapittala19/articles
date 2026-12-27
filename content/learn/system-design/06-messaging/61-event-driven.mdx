@@ -1,0 +1,136 @@
+---
+title: Event-driven architecture
+summary: Say what happened, and let others decide what to do about it.
+goals: ["Tell events from commands", "Choose between thin and fat events", "Keep an overview when nobody is in charge"]
+needs: [queues-or-streams, monolith-or-microservices]
+cover: { viz: events/fanout, step: 2 }
+checked: 2026-12-28
+takeaways: ["A command tells one service what to do. An event tells the world what happened.", "The sender doesn't know who listens. That's the strength and the danger.", "Events are a public contract. Treat them like an API."]
+related: [event-sourcing-and-cqrs, outbox-and-cdc, domain-driven-design, distributed-transactions]
+sources: [["Martin Fowler: What do you mean by \"Event-Driven\"?", "https://martinfowler.com/articles/201701-event-driven.html"], ["CloudEvents specification", "https://cloudevents.io/"], ["AsyncAPI", "https://www.asyncapi.com/docs"], ["Gregor Hohpe: Enterprise Integration Patterns", "https://www.enterpriseintegrationpatterns.com/"]]
+---
+Your order service calls stock, then mail, then loyalty points, then the reports. Each new idea of the marketing team means another call in the order service. It now depends on nine others, and if the points service is down, nobody can order.
+
+Turn it around. The order service says one sentence: **"Order 7 was placed."** Whoever cares can listen.
+
+<Note title="Think of it like this">
+A wedding invitation by phone: you ring 80 people, and each may ask questions. Or an announcement in the newspaper: you write it once, and whoever is interested reads it. The second is far less work. But you don't know who has read it, and if you've printed the wrong date, you can't take it back.
+</Note>
+
+## Command or event
+
+| | Command | Event |
+|---|---|---|
+| Grammar | "Reserve stock" | "Order was placed" |
+| Addressed to | One, known | Anyone |
+| Can be refused | Yes | No, it's already true |
+| Who depends on whom | The sender knows the receiver | The listener knows the sender |
+
+A good test is the name. `SendWelcomeMail` in an event stream is a command in disguise: the sender has decided what the other should do. `CustomerRegistered` leaves that to the listeners.
+
+```mermaid Before, the order service knew everybody. After, everybody knows the event.
+flowchart TD
+  subgraph A [Calls]
+    O1[Orders] --> S1[Stock]
+    O1 --> M1[Mail]
+    O1 --> L1[Points]
+  end
+  subgraph B [Events]
+    O2[Orders] --> E[Order placed]
+    E --> S2[Stock]
+    E --> M2[Mail]
+    E --> L2[Points]
+  end
+  class O1 clash
+  class E look
+```
+
+On the left, a tenth service means changing Orders. On the right, it doesn't even notice.
+
+```python
+from collections import defaultdict
+
+class Bus:
+    """In one process. The real one is a broker, but the shape of the code is the same."""
+    def __init__(self):
+        self.listeners, self.log, self.broken = defaultdict(list), [], []
+    def on(self, name):
+        def add(function):
+            self.listeners[name].append(function)
+            return function
+        return add
+    def tell(self, name, **facts):
+        self.log.append((name, facts))
+        for f in self.listeners[name]:
+            try:
+                f(**facts)
+            except Exception as problem:
+                self.broken.append((name, f.__name__, repr(problem)))      # one bad listener doesn't stop the rest
+```
+
+A [modular monolith](/learn/system-design/modular-monolith) can start with just this, and move to Kafka later.
+
+## Thin or fat?
+
+**Thin**: `{"type": "OrderPlaced", "order": 7}`. The listener asks back for details. Small, and always fresh. But 9 listeners make 9 calls back, and need the order service to be up.
+
+**Fat**: everything a listener usually needs is inside. Nobody has to ask, and it works while the order service is down. But it's bigger, the data can be old, and everyone now depends on that format.
+
+| | Thin | Fat |
+|---|---|---|
+| Load on the sender | High | None |
+| Works when the sender is down | No | Yes |
+| Shows the state **at that moment** | No | Yes |
+| Personal data travels around | Little | A lot |
+
+A good middle: the id, what changed, the few facts nearly everybody needs, and a **version**. For replaying old events, fat is much better. A thin event from last year asks for an order that looks different today.
+
+## A copy of your own
+
+With fat events, each service can keep its **own small copy** of what it needs. The delivery service keeps names and addresses from `CustomerMoved` events. Then it answers without asking anybody, as fast as its own database. The price is that the copy may be a second old, and that you can rebuild it. See [CQRS](/learn/system-design/event-sourcing-and-cqrs).
+
+## Contracts
+
+Somebody you don't know builds on your event. So:
+
+- Every event has an envelope: id, type, time, source, version, and an id that links it to its cause. [CloudEvents](https://cloudevents.io/) is a standard for it.
+- **Add** fields, never remove or rename. The same [rules as for APIs](/learn/system-design/rest-api-design).
+- Keep the formats in a **schema registry**, which refuses a change that would break readers, before it's released.
+- Write down who sends what, and who listens. A list in the repository is better than nothing.
+
+## The dark side
+
+"What happens when someone places an order?" With calls, you read one function. With events, you search 40 repositories for `OrderPlaced`. Nobody sees the whole any more. What helps:
+
+- A **correlation id** that every event passes on, so that [tracing](/learn/system-design/observability) shows the whole chain.
+- For processes with a goal ("order must be paid within 30 minutes, or cancelled"), take a [conductor](/learn/system-design/distributed-transactions) that has it in one place.
+- Watch out for **loops**: A tells B, B changes something and tells A, A changes something…
+
+And tests: you can check each service by itself, but the chain only as a whole. A few tests from end to end remain necessary.
+
+<Note kind="trap" title="Common mistake: every table change is an event">
+`OrderRowUpdated {column: status, old: 3, new: 4}`. Now all listeners must know what 4 means, and that's your inner life. An event should say something a person from the business understands: "order was shipped". Keep raw [change streams](/learn/system-design/outbox-and-cdc) for yourself, and publish real events made from them.
+</Note>
+
+**Security:** an event goes to everyone who may read the topic, today and later. Don't put in what only one of them may know. And listeners should check where an event comes from, before they pay out money because of it.
+
+<Trade gain={["Services that don't know each other", "New features without touching old ones", "Survives listeners that are down"]} cost={["Nobody sees the whole process in one place", "Results come a moment later", "Formats that you can hardly change any more"]} />
+
+<Fit yes={["Several teams react to the same things", "The sender doesn't need the result", "Parts may be down at different times"]} no={["The caller needs an answer: use a call", "A small app with one team", "A strict process with many steps: use a conductor"]} />
+
+## Interview questions
+
+<Check q="What's the difference between an event and a command?">
+A command is a request to one receiver, which may refuse it. An event states a fact from the past, addressed to nobody in particular. Mixing them up brings back the tight coupling that you wanted to lose.
+</Check>
+<Check q="How does the user learn that something failed, if everything happens by events?">
+The sender must listen too: "payment failed" comes back as an event, changes the order's state, and the page shows it. For the user the state is "being processed" until then.
+</Check>
+<Check q="A new service needs last year's orders. How?">
+If the stream keeps them, it reads from the beginning. If not, give it a one-time export first, and then the live stream from exactly that point on.
+</Check>
+
+## Try it yourself
+
+1. Use `Bus`: three listeners for "order placed", one of which crashes. Do the other two get it?
+2. Rename these: `UpdateStock`, `EmailEvent`, `OrderStatusChanged`, `UserData`. What **happened** in each case?

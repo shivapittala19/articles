@@ -1,0 +1,137 @@
+---
+title: Kafka replication and durability
+summary: When may Kafka say "I have it"? Three settings decide whether an event can be lost.
+goals: ["Explain leaders, followers and the in-sync set", "Choose `acks` and `min.insync.replicas` for a purpose", "Say what happens when a broker dies"]
+needs: [kafka, quorums]
+cover: { viz: flows/isr, step: 3 }
+checked: 2026-12-28
+takeaways: ["Each partition has one leader and some followers that copy from it.", "`acks=all` with `min.insync.replicas=2` and 3 copies: one broker may die, and nothing is lost.", "Safety and availability pull in opposite directions. These settings are where you choose."]
+related: [kafka, raft, replication, cap-and-pacelc]
+sources: [["Apache Kafka: Replication", "https://kafka.apache.org/documentation/#replication"], ["Apache Kafka: Producer configs", "https://kafka.apache.org/documentation/#producerconfigs"], ["KIP-500: Replace ZooKeeper with a self-managed metadata quorum", "https://cwiki.apache.org/confluence/display/KAFKA/KIP-500"], ["KIP-966: Eligible Leader Replicas", "https://cwiki.apache.org/confluence/display/KAFKA/KIP-966"]]
+---
+Your order service sends "order 7 paid" to Kafka, gets "OK", and tells the customer "thank you". Two seconds later the broker's disk dies.
+
+Is the event still there? That depends on three settings that you, or someone before you, chose without much thought.
+
+<Note title="Think of it like this">
+You dictate a telephone number to a colleague. "Got it?" - "Got it." If he alone wrote it down and then loses the paper, it's gone. If you wait until **two** people have written it down, one of them may go home. If you insist on all five, you can't go on whenever one of them is at lunch.
+</Note>
+
+## Leader and followers
+
+With `replication.factor=3`, each partition lives on three brokers. One is the **leader**, and all writing goes there. The others are followers. They do what consumers do: fetch and fetch and append.
+
+The leader keeps a list of those who are keeping up: the **in-sync replicas**, or ISR. Whoever falls more than 30 seconds behind is taken off (`replica.lag.time.max.ms`), and put back once it has caught up.
+
+<Viz name="flows/isr" />
+
+## Three settings
+
+| Setting | Who decides | Means |
+|---|---|---|
+| `acks` | Producer | When is it "OK"? `0`: never ask. `1`: the leader has it. `all`: the whole ISR has it |
+| `min.insync.replicas` | Topic | With fewer than this in sync, refuse writes with `acks=all` |
+| `unclean.leader.election.enable` | Topic | May someone who **isn't** in sync become leader? Default: no |
+
+And what they make of it, with three copies:
+
+| `acks` | `min.insync` | Broker dies | Good for |
+|---|---|---|---|
+| 0 | – | Some lost, even without a failure | Metrics nobody would miss |
+| 1 | – | The last moments may be lost | Clicks, logs |
+| all | 1 | Safe, as long as the ISR had more than one | A false friend, see below |
+| **all** | **2** | **Nothing lost, writing goes on** | Orders, payments, most things |
+| all | 3 | Nothing lost, but **writing stops** | Rarely useful |
+
+The third row is the trap. "All" means "all that are in sync **now**". If two followers have dropped out, "all" is the leader alone, and then it's the same as `acks=1`. That's why `min.insync.replicas=2` belongs with it.
+
+```python
+class NotEnough(Exception):
+    pass
+
+class Partition:
+    def __init__(self, brokers=3, min_insync=2):
+        self.logs = {b: [] for b in range(brokers)}
+        self.isr, self.leader, self.min = set(self.logs), 0, min_insync
+    def send(self, event, acks):
+        if acks == "all" and len(self.isr) < self.min:
+            raise NotEnough(f"{len(self.isr)} in sync, {self.min} needed")
+        self.logs[self.leader].append(event)
+        if acks == "all":
+            for b in self.isr:                                  # wait for everyone in sync
+                self.logs[b] = list(self.logs[self.leader])
+        return "ok"                                             # with acks=1 the others copy later
+    def lose(self, broker, unclean=False):
+        self.isr.discard(broker)
+        self.logs.pop(broker)
+        if broker == self.leader:
+            choice = self.isr or (set(self.logs) if unclean else set())
+            self.leader = min(choice) if choice else None       # None: nobody may lead, partition is offline
+```
+
+## Who may see what?
+
+Consumers only see events that the **whole ISR** has. The border is called the *high watermark*. Without it, a consumer could read an event that disappears a moment later, because the leader died before anybody copied it.
+
+## The leader dies
+
+```mermaid What happens in the first seconds after a broker is gone.
+sequenceDiagram
+  participant P as Producer
+  participant B1 as Broker 1
+  participant K as Controller
+  participant B2 as Broker 2
+  B1--xK: no more heartbeats
+  K->>B2: you lead partition 4 now
+  P->>B1: send
+  Note over P: no answer
+  P->>K: who leads partition 4?
+  K-->>P: broker 2
+  P->>B2: send again
+```
+
+The controller picks a new leader from the ISR. The producer notices, asks, and sends again. Usually that takes a few seconds, and your code sees nothing of it, as the client retries by itself.
+
+Those retries would create doubles: broker 1 had stored the event, and only its answer was lost. So producers get a number, and each event gets a sequence number. The broker drops what it already has. This is the **idempotent producer**, on by default since version 3.0. It also keeps the order when several batches are on their way.
+
+**Who's the controller?** Until version 3, a separate system called ZooKeeper kept this information. Since [4.0](https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/), Kafka does it itself with a [Raft](/learn/system-design/raft) variant called KRaft. If you find an old guide that starts with "first install ZooKeeper", look for a newer one.
+
+## The worst case
+
+All in-sync brokers are gone. One follower that was behind is still alive. Two ways:
+
+- **Wait** until a broker with the full data is back. The partition is down until then. That's the default.
+- **Go on** with the one that's behind, and lose what it didn't have (unclean election).
+
+It's [CAP](/learn/system-design/cap-and-pacelc) again, as a checkbox. For payments wait. For live temperature values, go on.
+
+## What it costs
+
+`acks=all` waits for the slowest in-sync follower: a few ms within one region. Producers send in batches, so the number of events per second hardly changes, only the time for each. Three copies mean three times the disk, and traffic between zones, which clouds charge for.
+
+Kafka doesn't force each event to disk before confirming. It trusts that not all copies lose power at the same moment. So put the brokers into **different zones** (`broker.rack`), or that trust isn't justified.
+
+<Note kind="trap" title="Common mistake: ignoring the producer's error">
+`producer.produce(…)` only puts the event into a buffer in your program. If it can't be delivered after two minutes, you hear about it in a **callback**, or never, if you haven't given one. And if the program ends without `flush()`, everything in the buffer is lost, whatever `acks` says.
+</Note>
+
+<Trade gains="acks=all and two in sync gives you" costs="And costs" gain={["No confirmed event is lost when one broker dies", "Safe rolling updates, one broker at a time"]} cost={["A few milliseconds for each batch", "Writing stops when two of three are gone", "Three times the storage"]} />
+
+<Fit yes={["3 copies, `acks=all`, `min.insync.replicas=2`: your default for everything that matters", "`acks=1`: large, cheap data where a small gap is fine"]} no={["2 copies with min 2: any broker restart stops writing", "Unclean election for money"]} />
+
+## Interview questions
+
+<Check q="With acks=all, can data still be lost?">
+Yes: if `min.insync.replicas` is 1 and only the leader is left when it dies. If all copies lose power at once. If the topic allows unclean elections. Or if the producer never notices that sending failed.
+</Check>
+<Check q="Why is the ISR better than a fixed majority?">
+With three copies, a majority system survives one failure. Kafka's ISR can shrink to what's alive, so with three copies and min 1 it could survive two, at higher risk. The price: a slow follower holds up writes until it's dropped from the list.
+</Check>
+<Check q="You must update all brokers without downtime. How?">
+One after another. Take one down, its partitions move to other leaders, writing goes on because two are in sync. Wait until it has caught up and is back in the ISR. Then the next. With replication factor 3 and min 2, that's exactly possible.
+</Check>
+
+## Try it yourself
+
+1. In `Partition`: send with `acks=1`, lose broker 0, look at the new leader's log. Then the same with `all`.
+2. Lose two brokers with `min_insync=2` and try to write. Which error does your own producer code show in this case?

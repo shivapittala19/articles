@@ -1,0 +1,162 @@
+---
+title: RabbitMQ and Celery
+summary: How a message finds its queue, what happens when a worker dies, and the settings that keep your jobs.
+goals: ["Explain exchanges, bindings and queues", "Set up Celery so that a crash loses nothing", "Send hopeless jobs aside instead of trying for ever"]
+needs: [queues-or-streams, retries, idempotency]
+cover: { viz: events/queue, step: 3 }
+checked: 2026-12-28
+takeaways: ["Producers send to an exchange. Its rules decide which queues get a copy.", "Confirm after the work, not before. Then a crash gives the job to someone else.", "Long jobs and quick jobs need separate queues and separate workers."]
+related: [ordering-and-retries, kafka, backpressure, notifications]
+sources: [["RabbitMQ: AMQP 0-9-1 concepts", "https://www.rabbitmq.com/tutorials/amqp-concepts"], ["RabbitMQ: Quorum queues", "https://www.rabbitmq.com/docs/quorum-queues"], ["RabbitMQ: Consumer acknowledgements and publisher confirms", "https://www.rabbitmq.com/docs/confirms"], ["Celery: Tasks", "https://docs.celeryq.dev/en/stable/userguide/tasks.html"], ["Celery: Optimizing", "https://docs.celeryq.dev/en/stable/userguide/optimizing.html"]]
+---
+`send_receipt.delay(7)`. One line, and the mail goes out in the background. Wonderful, until you find out that during the last release 300 receipts vanished, and nobody knows which.
+
+Between `.delay()` and the mail there are five places where a job can get lost. All five have a switch. By default, some of them are off.
+
+<Note title="Think of it like this">
+A post office. You don't put your letter into someone's box yourself. You hand it in at the counter (the **exchange**), and the clerk reads the address and puts it into the right boxes (the **queues**). The postman crosses a letter off his list only when it has been **delivered**. If he falls ill on the way, somebody else goes.
+</Note>
+
+## The way of a message
+
+```mermaid One event, three queues with different rules.
+flowchart TD
+  A[Shop] -->|order.paid.in| X{Exchange: orders}
+  X -->|order.paid.*| M[Queue: mail]
+  X -->|order.#| R[Queue: reports]
+  X -->|order.*.in| T[Queue: tax India]
+  M --> W1[Worker]
+  M --> W2[Worker]
+  class X look
+```
+
+The sender only knows the exchange and gives a **routing key**. Each queue is tied to it by a pattern. `*` stands for one word, `#` for any number. This message goes into all three.
+
+```python
+def matches(pattern, key):
+    """RabbitMQ's topic rules: * is exactly one word, # is zero or more."""
+    p, k = pattern.split("."), key.split(".")
+    if p[0] == "#":
+        rest = ".".join(p[1:])
+        return not rest or any(matches(rest, ".".join(k[i:])) for i in range(len(k)))
+    if k[0] and p[0] in ("*", k[0]):
+        if len(p) == 1 or len(k) == 1:
+            return len(p) == len(k) or p[1:] == ["#"]
+        return matches(".".join(p[1:]), ".".join(k[1:]))
+    return False
+```
+
+| Exchange | Sends to | For |
+|---|---|---|
+| Direct | Queues with exactly this key | "Do this job" |
+| Topic | Queues whose pattern fits | Events with several properties |
+| Fanout | All | "Everybody must know" |
+
+## Five places to lose a job
+
+| Where | The switch |
+|---|---|
+| On the way to the broker | **Publisher confirms**: the broker says "I have it" |
+| No queue fits | `mandatory=True`, or a catch-all queue |
+| Broker restarts | Durable queue and persistent messages |
+| A broker machine dies | **Quorum queues**: copies on 3 machines, using [Raft](/learn/system-design/raft) |
+| The worker dies in the middle | Confirm (**ack**) after the work |
+
+The last one is the classic. If the worker confirms on arrival and then crashes, the job is gone. If it confirms at the end, RabbitMQ notices the broken connection and gives the job to another. The other side of the coin: the job may be done **twice**. So make it [idempotent](/learn/system-design/idempotency).
+
+## Celery, set up carefully
+
+This is the version I ran against RabbitMQ 3.12, with a mail server that fails twice:
+
+```py
+from celery import Celery
+
+app = Celery("shop", broker="amqp://guest:guest@localhost//")
+app.conf.update(
+    task_acks_late=True,                  # confirm after the work
+    task_reject_on_worker_lost=True,      # and give it back if the process is killed
+    worker_prefetch_multiplier=1,         # don't hoard jobs
+    broker_transport_options={"confirm_publish": True},
+    task_routes={"jobs.make_pdf": {"queue": "slow"}},
+)
+
+@app.task(bind=True, autoretry_for=(ConnectionError,), retry_backoff=1, retry_backoff_max=600,
+          retry_jitter=True, max_retries=5, time_limit=60)
+def send_receipt(self, order_id):         # only the id, never the whole order
+    ...
+```
+
+```text
+7 try 0
+7 try 1
+7 try 2
+```
+
+Why each line:
+
+- **Only the id.** The job may run an hour later. The object inside the message would be an hour old, and its class may have changed with a release.
+- **`worker_prefetch_multiplier=1`**. A worker fetches jobs in advance, by default four for each process. With short jobs that's quicker. With long ones, four jobs sit behind a slow one while another worker is idle.
+- **`time_limit`.** Without it, a hanging job takes a worker away for ever.
+- **Two queues, two groups of workers.** `celery -A jobs worker -Q celery` and another one with `-Q slow`. Otherwise 5,000 PDFs hold up the password mails.
+
+In Django, start the job **after** the transaction has been committed, or the worker may look for an order that isn't there yet:
+
+```py
+transaction.on_commit(lambda: send_receipt.delay(order.id))
+```
+
+A small gap remains: the app can die between commit and send. If that matters, use an [outbox](/learn/system-design/outbox-and-cdc).
+
+## Jobs that never work
+
+A job with broken data fails, goes back, fails again, thousands of times. This is a **poison message**. So limit the attempts and move it aside, into a **dead-letter queue**:
+
+```py
+channel.queue_declare("mail.dead", durable=True)
+channel.queue_declare("mail", durable=True, arguments={
+    "x-queue-type": "quorum",
+    "x-delivery-limit": 5,
+    "x-dead-letter-exchange": "",
+    "x-dead-letter-routing-key": "mail.dead",
+})
+```
+
+In my test, a message that was always refused was delivered 6 times (once, plus five repeats) and then lay in `mail.dead`. An alarm on that queue belongs to it. More in [ordering and retries](/learn/system-design/ordering-and-retries).
+
+## RabbitMQ or Redis behind Celery?
+
+| | RabbitMQ | Redis |
+|---|---|---|
+| Losing jobs | Very unlikely, if set up as above | Possible in a crash or failover |
+| A worker dies | Job comes back at once | Only after the "visibility timeout", one hour by default |
+| Jobs longer than that hour | Fine | **Run twice** at the same time |
+| Running it | One more system | You probably have it already |
+
+For mails and thumbnails, Redis is fine. For money, take RabbitMQ or a table in your database.
+
+<Note kind="trap" title="Common mistake: waiting for the result">
+`make_pdf.delay(7).get()` inside a web request blocks until the worker is done. You have all the cost of a queue and none of its use. And if a task waits for another task, all workers can end up waiting for jobs that no free worker is left to do. Use chains, or let the page [ask later](/learn/system-design/sync-and-async).
+</Note>
+
+**Security:** never use the `pickle` format for messages (`task_serializer="json"` is the default today, keep it). With pickle, anyone who can write into the queue can run any code on your workers.
+
+<Trade gain={["Flexible routing without changing the sender", "Retries, delays and priorities for each job", "Easy to scale: start more workers"]} cost={["A broker to run, watch and upgrade", "Many settings with risky defaults", "No history: done is done"]} />
+
+<Fit yes={["Background jobs in Python web apps", "Different work for different workers"]} no={["Several teams want to read the same events again and again. Use [Kafka](/learn/system-design/kafka)", "Queues with millions of waiting messages for days"]} />
+
+## Interview questions
+
+<Check q="A worker crashes halfway through a job. What happens?">
+With a confirmation at the end, the broker sees the connection close and gives the job to another worker. With a confirmation on arrival, the job is lost. In both cases, half of the work may have been done already, so it must be safe to repeat.
+</Check>
+<Check q="Why limit prefetch?">
+So that one worker doesn't collect jobs it can't get to, while others have nothing to do. For very short jobs, a higher number saves waiting for the network.
+</Check>
+<Check q="How do you notice that your workers are too slow?">
+By the **age** of the oldest waiting job, not by the length of the queue. A thousand jobs of 1 ms are nothing. One that has been waiting for ten minutes is a problem.
+</Check>
+
+## Try it yourself
+
+1. Which queues in the diagram get `order.refunded.de`? Check with `matches`.
+2. Start a worker, give it a job that sleeps for 30 seconds, and kill it with `kill -9`. Do it with and without `task_acks_late`.

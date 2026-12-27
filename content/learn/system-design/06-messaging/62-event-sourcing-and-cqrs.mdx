@@ -1,0 +1,149 @@
+---
+title: Event sourcing and CQRS
+summary: Store what happened instead of what is. And use one model for writing, another for reading.
+goals: ["Rebuild a state from events", "Explain CQRS without event sourcing, and the other way round", "Say when both are too much"]
+needs: [event-driven, data-modelling]
+icon: queue
+checked: 2026-12-28
+takeaways: ["Event sourcing: the list of events is the truth, and the state is calculated from it.", "CQRS: separate models for changing and for looking. It can be as small as one extra table.", "They're two ideas. You can use either alone, and usually need neither."]
+related: [event-driven, outbox-and-cdc, data-modelling, payment-gateway]
+sources: [["Martin Fowler: Event Sourcing", "https://martinfowler.com/eaaDev/EventSourcing.html"], ["Martin Fowler: CQRS", "https://martinfowler.com/bliki/CQRS.html"], ["Greg Young: CQRS Documents", "https://cqrs.files.wordpress.com/2010/11/cqrs_documents.pdf"], ["Azure Architecture: Event Sourcing pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/event-sourcing"]]
+---
+A customer calls: "My balance is ₹300. It should be ₹500." You look at the table. It says 300. That's all it knows. How did it get there? The table has forgotten.
+
+A bank would never work like this. A bank keeps **each movement**, and the balance is only the sum.
+
+<Note title="Think of it like this">
+Chess. You can photograph the board after every move and throw the old picture away: then you know how it stands. Or you write down the moves: then you know how it stands **and** how it came to that, and you can go back to move 17 and look at it again. From the moves you can always make the picture. Never the other way round.
+</Note>
+
+## Event sourcing
+
+Don't store the state. Store the events, and only ever add.
+
+```python
+class Overdrawn(Exception):
+    pass
+
+class Conflict(Exception):
+    pass
+
+class Store:
+    def __init__(self):
+        self.events = {}
+    def load(self, id):
+        return list(self.events.get(id, []))
+    def append(self, id, expected, new):
+        """Fails if someone else has added something since we looked."""
+        have = self.events.setdefault(id, [])
+        if len(have) != expected:
+            raise Conflict(id)
+        have.extend(new)
+
+def apply(balance, event):
+    """How each event changes the state. No checks here: it has already happened."""
+    kind, amount = event
+    return balance + amount if kind == "paid in" else balance - amount
+
+def balance_at(events, how_many=None):
+    total = 0
+    for e in events[:how_many]:
+        total = apply(total, e)
+    return total
+
+def withdraw(store, id, amount):
+    """Load, decide, append. The rules are checked here."""
+    events = store.load(id)
+    if balance_at(events) < amount:
+        raise Overdrawn(id)
+    store.append(id, len(events), [("taken out", amount)])
+```
+
+Three steps, always the same: rebuild the state from the events, decide whether the wish is allowed, append what happened. `expected` is [optimistic locking](/learn/system-design/transactions): if two withdraw at the same moment, one gets a conflict and tries again.
+
+`balance_at(events, 3)` shows the balance after the third movement. No other design gives you a journey through time for free.
+
+**It gets long.** An account with 100,000 movements takes a while to add up. So store a **snapshot** every 1,000 events, and begin from there. The snapshot is only a shortcut, and you may delete it at any time.
+
+## CQRS
+
+It stands for *command query responsibility segregation*: use one model for **changing** and another for **looking**. The simplest form has nothing to do with events:
+
+```mermaid Writing goes to the strict tables. Reading comes from tables shaped like the screens.
+flowchart TD
+  U[User] -->|change| W[Write side, checks the rules]
+  W --> D[(Orders, items, customers)]
+  D -.->|a moment later| V[(View: order list)]
+  D -.->|a moment later| S[(Search index)]
+  V --> Q[Read side]
+  S --> Q
+  Q -->|look| U
+  class D look
+```
+
+The write side has [clean tables](/learn/system-design/data-modelling) with all the rules. The read side has a table for each screen, ready-made, without joins. A search index is a kind of CQRS too. Perhaps you've been doing it for years without the name.
+
+The price is the dashed line. The view is **a moment behind**. The user presses "save", and the list still shows the old name. Ways out: show the change on the user's own screen at once, or read the first time from the write side.
+
+## Together
+
+With event sourcing, you practically need CQRS. "All accounts over ₹10,000" can't be asked of a list of events. So a **projection** reads the events and builds a table for it:
+
+```python
+class RichList:
+    """A read model. Can be thrown away and rebuilt from the events at any time."""
+    def __init__(self, over):
+        self.over, self.balance, self.position = over, {}, 0
+    def catch_up(self, log):
+        for id, event in log[self.position:]:
+            self.balance[id] = apply(self.balance.get(id, 0), event)
+            self.position += 1
+    def rich(self):
+        return sorted(i for i, b in self.balance.items() if b > self.over)
+```
+
+Tomorrow someone wants a report by weekday? Write a new projection, let it run over **all events since the beginning**, and it's there, with history. In an ordinary system you'd have to say: "We can start collecting that from today."
+
+## What makes it hard
+
+- **Events live for ever.** In five years your code must still understand `OrderPlaced` version 1. You can't "migrate the table". You translate old events while loading.
+- **Mistakes stay.** You don't delete a wrong booking, you add a correction. For accountants that's normal, for developers it needs practice.
+- **"Delete all my data."** An event log that never forgets meets the right to be forgotten. Common way out: personal data is encrypted with a key for each person, and you delete the key.
+- **Replaying mustn't do anything.** If you rebuild a projection, no mails may go out again. Keep calculations and effects apart.
+- **Everybody has to learn it.** Simple things like "correct the typo in the name" need an event, a handler and a projection.
+
+| | Ordinary table | With a history table | Event sourcing |
+|---|---|---|---|
+| Present state | Read it | Read it | Calculate it |
+| "Who changed it, when?" | Unknown | Yes | Yes, and **why** |
+| New reports about the past | No | Partly | Yes |
+| Effort | Small | Small | Large |
+
+The middle column is underrated. A trigger or a library that writes every change into a history table answers 80% of the questions, for 5% of the work.
+
+<Note kind="trap" title="Common mistake: event sourcing for the whole system">
+It's exciting, so everything gets built that way: users, settings, the menu. Then changing a phone number takes three classes. Use it for the **one part** where history is the point: accounts, claims, contracts, stock. The rest stays with ordinary tables.
+</Note>
+
+**Security:** the log is an excellent audit trail, **if** nobody can change it. So give the application no right to update or delete, and keep a checksum chain or an outside copy if you ever need to prove it.
+
+<Trade gains="Event sourcing gives you" costs="And costs" gain={["A complete history, with reasons", "Any past state, any new report", "A natural fit for events to other services"]} cost={["Old formats for ever", "Read models that lag behind", "A steep learning curve for the team"]} />
+
+<Fit yes={["Event sourcing: money, stock, contracts, anything auditors look at", "CQRS: reading and writing have very different loads or shapes"]} no={["Forms that save and show data (most software)", "A team that has never done it, on a critical project", "\"Because we have Kafka.\" Kafka is a poor event store: you can't ask it for one account's events, or check a version when writing"]} />
+
+## Interview questions
+
+<Check q="Do you need event sourcing to do CQRS?">
+No. A separate read table that's updated after each change is CQRS already. The other way round, event sourcing without separate read models is hardly usable.
+</Check>
+<Check q="How do you fix a bug that wrote wrong events for a week?">
+Not by changing them. Add correcting events, or teach the loading code to interpret the wrong ones properly. Then rebuild the projections.
+</Check>
+<Check q="Rebuilding a projection takes 8 hours. How do you do it without a break?">
+Build the new one next to the old one, let it catch up to the present, switch reading over, and delete the old one. The same way as with a [search index](/learn/system-design/search-indexes).
+</Check>
+
+## Try it yourself
+
+1. Pay in 500, take out 200, and show the balance after each step. Then let two people withdraw 200 at once, both with the same `expected`.
+2. Write a projection "number of withdrawals per account", and run it over old events.

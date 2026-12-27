@@ -1,0 +1,129 @@
+---
+title: Stream processing
+summary: Answers that are always up to date, calculated while the data flows past.
+goals: ["Tell event time from processing time", "Choose a window and decide about late data", "Explain how a stream job survives a crash"]
+needs: [kafka, ordering-and-retries]
+cover: { viz: flows/watermark, step: 4 }
+checked: 2026-12-28
+takeaways: ["Batch: ask a question of data that's finished. Stream: keep a question open, and let data come to it.", "Count by when it happened, not by when it arrived.", "The hard part is the memory of the job: it must survive crashes and match the position in the stream."]
+related: [analytics, kafka, time-series, cloud/events-and-streams]
+sources: [["Akidau and others: The Dataflow Model", "https://research.google/pubs/the-dataflow-model-a-practical-approach-to-balancing-correctness-latency-and-cost-in-massive-scale-unbounded-out-of-order-data-processing/"], ["Apache Flink: Timely stream processing", "https://nightlies.apache.org/flink/flink-docs-stable/docs/concepts/time/"], ["Kafka Streams: Core concepts", "https://kafka.apache.org/documentation/streams/core-concepts"], ["Jay Kreps: Questioning the Lambda Architecture", "https://www.oreilly.com/radar/questioning-the-lambda-architecture/"]]
+---
+Every night at 2:00, a job counts yesterday's card payments and looks for fraud. It finds a stolen card: 40 payments in an hour, yesterday at 10 in the morning.
+
+Right answer, 16 hours too late. The same sum, done **while** the payments flow past, would have stopped it at the fifth.
+
+<Note title="Think of it like this">
+Counting cars on a road. **Batch**: you film the whole day and count in the evening. **Stream**: you stand there with a clicker. You always know the number, but you have to decide some things on the spot. Do you count the car that broke down and passes at 12:03 as "before noon"? And if you faint, somebody must know what the clicker showed.
+</Note>
+
+## Which time?
+
+An event happened at 10:00:55, on a phone in a tunnel. It reaches you at 10:03:20.
+
+- **Event time**: when it happened. Right for "sales between 10 and 11".
+- **Processing time**: when you see it. Simple, and different each time you run it. If your job was down for an hour, all the events of that hour seem to happen in one minute, and your fraud alarm goes off for everybody.
+
+Use event time. Then you have to answer the next question: **when is a minute finished?**
+
+<Viz name="flows/watermark" />
+
+A **watermark** says: "I don't expect anything older than this." It's a guess, and you set how careful it is. Waiting 30 seconds longer catches more late events, and makes every result 30 seconds later.
+
+## Windows
+
+"The number of clicks" of an endless stream is endless. So cut it:
+
+| Window | Example | For |
+|---|---|---|
+| Tumbling | 10:00–10:05, 10:05–10:10 | Reports |
+| Sliding | The last 5 minutes, renewed every 10 s | Alarms: "more than 5 in 10 minutes" |
+| Session | Until there's a break of 30 minutes | Visits to a site |
+
+```python
+class Tumbling:
+    """Counts events for each key and window, by event time, and tolerates some lateness."""
+    def __init__(self, size, wait):
+        self.size, self.wait = size, wait
+        self.open, self.newest, self.late = {}, 0, []
+
+    def add(self, at, key):
+        """Returns the windows that are finished now: (start, key, count)."""
+        start = at - at % self.size
+        if start + self.size <= self.newest - self.wait:
+            self.late.append((at, key))                     # its window has been published already
+            return []
+        self.open[start, key] = self.open.get((start, key), 0) + 1
+        self.newest = max(self.newest, at)
+        ready = sorted(k for k in self.open if k[0] + self.size <= self.newest - self.wait)
+        return [(s, k, self.open.pop((s, k))) for s, k in ready]
+```
+
+Look at `late`. What you do with it is a business decision: throw it away, publish a corrected number, or collect it and add it at night. "Never happens" isn't an option.
+
+## The memory of the job
+
+Counting needs memory: which windows are open, what's in them. With a million customers and windows of an hour, that's many GB. And it must survive a crash **together with** the position in the stream:
+
+- Memory saved, position not: events are read again and counted twice.
+- Position saved, memory not: events are missing.
+
+So frameworks take a **checkpoint** of both at the same moment, every minute or so. After a crash, the job goes back to the last one and reads on from there.
+
+```mermaid State and position belong together. After a crash, both go back to the same point.
+flowchart TD
+  K[Kafka, offset 4711] --> J[Job with counts in memory]
+  J --> O[Results]
+  J -->|every minute| C[(Checkpoint: counts and offset)]
+  C -->|after a crash| J
+  class C look
+```
+
+The results between checkpoint and crash go out twice. So the target must be able to take that: "**set** minute 10:00 to 340" can be repeated, "**add** 5" can't.
+
+## Joining
+
+"Show each click with the customer's country." Where does the country come from? Asking a database for each of 50,000 clicks a second won't work. So the job keeps the customers table **in its own memory**, fed by a [change stream](/learn/system-design/outbox-and-cdc). A stream meets a table.
+
+"Which ads led to a purchase?" joins two streams. The purchase may come 20 minutes after the click, so the job remembers all clicks for 20 minutes. Joining streams always means: **how long do I wait?**
+
+## Which tool?
+
+| | |
+|---|---|
+| A consumer you wrote yourself, with a table | One simple sum. Often enough! |
+| Kafka Streams | A Java library inside your own service |
+| Apache Flink | Large jobs, exact handling of time, big memory, also with SQL |
+| Spark Structured Streaming | You have Spark already, and seconds are fast enough |
+| ClickHouse, Materialize and similar | You'd like to write SQL, and get tables that stay up to date |
+
+## One way or two?
+
+Some years ago people built everything twice: a fast, rough stream and an exact batch job at night that corrects it ("Lambda architecture"). Two programs that should calculate the same, and never quite do. Today you usually have one: the stream, with a long history behind it. If you find a mistake, you fix the code and let it run over the old events again, next to the old version, and then switch ("Kappa").
+
+<Note kind="trap" title="Common mistake: real time that nobody looks at">
+"The dashboard must be live!" It's opened once a day, at nine. A job every hour would be a tenth of the work. Ask: **who does what** when the number changes? If a machine reacts within seconds (blocking a card), stream. If a person decides tomorrow, batch.
+</Note>
+
+**Security:** the job's memory and checkpoints contain customer data, sometimes for weeks. They need the same protection as your database, and deletion must reach them too.
+
+<Trade gains="Streaming gives you" costs="And costs" gain={["Results within seconds", "Steady load instead of a nightly mountain", "No \"the night job failed\""]} cost={["Late data, windows, watermarks to think about", "Jobs that must run all the time", "Harder to test and to correct"]} />
+
+<Fit yes={["Fraud, alarms, live prices, delivery times", "Keeping other systems up to date"]} no={["Monthly invoices", "Questions that change every day. Use a [warehouse](/learn/cloud/data-warehouses)", "Small amounts. A query every minute does it"]} />
+
+## Interview questions
+
+<Check q="What is a watermark?">
+A moving statement of the job: "all events up to this time have probably arrived". When it passes the end of a window, the window is closed and its result published.
+</Check>
+<Check q="Your count is too high after every restart. Why?">
+The memory and the position aren't saved together, or the results are added instead of set. After the restart, some events are read a second time.
+</Check>
+<Check q="How would you count unique visitors in a sliding hour?">
+Exactly, you must remember every visitor of the last hour. If 1% error is fine, keep a [HyperLogLog](/learn/system-design/redis-inside) for each minute and merge 60 of them. That's a few KB instead of GB.
+</Check>
+
+## Try it yourself
+
+1. Feed `Tumbling(60, 30)` with the events from the animation. Is the result the same? Then set `wait` to 0.
+2. Take a report of yours that's made every night. Who'd act differently if it came every minute?

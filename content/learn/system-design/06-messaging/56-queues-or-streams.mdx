@@ -1,0 +1,150 @@
+---
+title: Queues or streams
+summary: A to-do list that gets shorter, or a diary that only grows. Two tools that look alike and aren't.
+goals: ["Explain the difference in one sentence", "Choose between a task queue and an event stream", "Name what each costs you later"]
+needs: [sync-and-async]
+cover: { viz: events/stream, step: 4 }
+checked: 2026-12-28
+takeaways: ["Queue: a job for one worker, gone when it's done.", "Stream: a fact for anyone, kept for a while, readable again.", "Queues are about work. Streams are about what happened."]
+related: [rabbitmq-and-celery, kafka, event-driven, cloud/queues, cloud/events-and-streams]
+sources: [["RabbitMQ: Queues", "https://www.rabbitmq.com/docs/queues"], ["Apache Kafka: Introduction", "https://kafka.apache.org/intro"], ["Jay Kreps: The Log", "https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying"], ["Apache Kafka 4.2 release announcement", "https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/"]]
+---
+Two requests land on your desk in the same week.
+
+**One:** "After each order, send a receipt by e-mail." **Two:** "The warehouse, the reports, the fraud check and the new recommendation team all want to know about each order. The last one would also like all orders since January."
+
+Both sound like "messages". Someone says Kafka, someone says RabbitMQ. They're different things.
+
+<Note title="Think of it like this">
+A **queue** is the row of order slips in a restaurant kitchen. A cook takes one, cooks it and throws it away. Two cooks never cook the same slip. A **stream** is a newspaper archive. You read it, I read it, each at our own speed, and nobody tears out pages. Whoever starts today can begin with January.
+</Note>
+
+## Side by side
+
+```mermaid In a queue each message goes to one worker. In a stream every group reads everything.
+flowchart TD
+  subgraph Q [Queue]
+    P1[Shop] --> K1[Receipts]
+    K1 --> W1[Worker]
+    K1 --> W2[Worker]
+  end
+  subgraph S [Stream]
+    P2[Shop] --> K2[Orders]
+    K2 --> G1[Warehouse]
+    K2 --> G2[Reports]
+  end
+  class K1,K2 look
+```
+
+| | Queue (RabbitMQ, SQS, Celery) | Stream (Kafka, Kinesis, Redis Streams) |
+|---|---|---|
+| A message is | A job: "send receipt 7" | A fact: "order 7 was paid" |
+| After reading | Gone | Still there |
+| Who gets it | One worker | Each group, all of it |
+| Progress is | Kept for each message | One number: "I'm at 4711" |
+| Read again | No | Yes, from any point |
+| Order | Roughly, lost with several workers | Strict within a partition |
+| More speed | Add workers, as many as you like | Up to the number of partitions |
+| One bad message | Goes aside, the rest goes on | Blocks its partition until you [deal with it](/learn/system-design/ordering-and-retries) |
+| Delay, priority | Often built in | Do it yourself |
+
+The two in code. Notice what each has to remember:
+
+```python
+from collections import defaultdict, deque
+
+class Queue:
+    """Remembers which jobs are left and which are being worked on."""
+    def __init__(self):
+        self.waiting, self.busy, self.n = deque(), {}, 0
+    def put(self, job):
+        self.waiting.append(job)
+    def take(self):
+        if not self.waiting:
+            return None
+        self.n += 1
+        self.busy[self.n] = self.waiting.popleft()
+        return self.n, self.busy[self.n]
+    def done(self, ticket):
+        del self.busy[ticket]                          # gone for good
+    def failed(self, ticket):
+        self.waiting.append(self.busy.pop(ticket))
+
+class Stream:
+    """Remembers everything, and for each group only a position."""
+    def __init__(self):
+        self.log, self.at = [], defaultdict(int)
+    def put(self, event):
+        self.log.append(event)
+    def read(self, group, most=10):
+        start = self.at[group]
+        return self.log[start:start + most]
+    def commit(self, group, count):
+        self.at[group] += count
+    def rewind(self, group, to=0):
+        self.at[group] = to                            # read it all again
+```
+
+`rewind` is one line in a stream and impossible in a queue. On the other hand, a queue can finish message 5 before message 3, and a stream can't really say that: its position is a single number.
+
+## Which one?
+
+Ask this: **if a new team arrives next year, will they want today's messages?** If yes, it's a stream. If the question makes no sense ("do they want the old receipt jobs?"), it's a queue.
+
+| Situation | Take | Why |
+|---|---|---|
+| Send mails, make PDFs, resize pictures | Queue | Each once, in any order, with retries |
+| Job takes minutes and may fail | Queue | One slow job doesn't hold up others |
+| Several systems follow what happens | Stream | Everyone at their own speed |
+| Rebuild a search index from history | Stream | Read again from the start |
+| 500,000 events a second | Stream | Built for it |
+| Order matters for each customer | Stream | Partition by customer |
+| 200 jobs an hour in one Django app | A table in the database | See below |
+
+Many companies have both: events flow through a stream, and one of the listeners puts jobs into a queue.
+
+## The borders are moving
+
+RabbitMQ now has streams too. And Kafka got queues: with **share groups**, declared [ready for production in version 4.2](https://kafka.apache.org/blog/2026/02/17/apache-kafka-4.2.0-release-announcement/) in February 2026, many consumers share a partition and confirm each record on its own. So "we have Kafka already" can be a good reason for not adding a second system. But the way of thinking stays: is it a job or a fact?
+
+## The smallest solution
+
+If you have PostgreSQL and a modest number of jobs, you may need neither:
+
+```sql
+WITH next AS (
+  SELECT id FROM jobs WHERE state = 'waiting' AND run_at <= now()
+  ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED
+)
+UPDATE jobs SET state = 'working', started_at = now()
+FROM next WHERE jobs.id = next.id RETURNING jobs.*;
+```
+
+`SKIP LOCKED` lets ten workers fetch ten different jobs without waiting for each other. The great advantage: the job is written in the **same transaction** as the order, so the [outbox problem](/learn/system-design/outbox-and-cdc) doesn't exist. It's good for hundreds of jobs a second.
+
+<Note kind="trap" title="Common mistake: Kafka as a to-do list">
+Someone puts "resize picture 7" into Kafka, with 3 partitions. So at most 3 workers can help. One picture takes 10 minutes, and 5,000 small ones behind it wait. A queue would have given them to other workers. (With share groups, this has got better.)
+</Note>
+
+**Security:** a stream keeps data for a long time and lets many read it. Think before you put personal details in. Often the id is enough, and whoever may see more asks the service that owns it.
+
+<Trade gains="A queue gives you" costs="A stream gives you" gain={["Simple workers, as many as you like", "Retry, delay and priority for each job", "Nothing left over when it's done", "But no history"]} cost={["History that can be read again", "New readers without changing the sender", "Order, and enormous speed", "But partitions, positions and storage to look after"]} />
+
+<Fit yes={["Queue: work that has to be done", "Stream: news that others build on"]} no={["Either one, when a direct call would do", "Kafka for 10 messages a minute, with nobody who knows how to run it"]} />
+
+## Interview questions
+
+<Check q="What's the main difference between RabbitMQ and Kafka?">
+RabbitMQ hands each message to a worker, tracks it, and forgets it when it's done. Kafka appends messages to a log and lets each group keep its own position. The first is about dividing up work, the second about sharing and keeping events.
+</Check>
+<Check q="Can three services each get a copy of a message in RabbitMQ?">
+Yes. An exchange copies it into three queues. But each queue must exist **before** the message is sent. A service that arrives later gets nothing from the past.
+</Check>
+<Check q="You need 100 parallel workers for slow jobs, and have a Kafka topic with 10 partitions. Problem?">
+With an ordinary consumer group only 10 can work. Options: a queue, a share group, more partitions, or letting each consumer pass jobs to several threads, and then you must be careful when saving the position.
+</Check>
+
+## Try it yourself
+
+1. Put five messages in both classes. Let the second one fail. What happens to the third in each case?
+2. List the messages in a system you know. Mark each as "job" or "fact". Any that are in the wrong tool?
