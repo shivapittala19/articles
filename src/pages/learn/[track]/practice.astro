@@ -1,0 +1,43 @@
+---
+import Base from "@/layouts/Base.astro";
+import Problems from "@/components/Problems.astro";
+import { getTracks, type Track } from "@/content";
+export const getStaticPaths = async () =>
+  (await getTracks()).filter((t) => t.lessons.some((l) => l.entry.data.problems.length)).map((track) => ({ params: { track: track.id }, props: { track } }));
+const { track } = Astro.props as { track: Track };
+const total = new Set(track.lessons.flatMap((l) => l.entry.data.problems.map((p) => p.url))).size;
+---
+<Base title={`${track.title}: practice problems`} description={`${total} practice problems, grouped by technique and ordered from easy to hard.`}>
+  <div class="wrap narrow">
+    <header class="page-head">
+      <p class="crumbs"><a href="/learn">Learn</a><span aria-hidden="true">/</span><a href={track.url}>{track.title}</a></p>
+      <h1>Practice problems</h1>
+      <p class="summary">Grouped by technique, and ordered so that each one builds on the last. <span data-solved-count>{total} to go.</span></p>
+    </header>
+    <div class="filters" role="group" aria-label="Filter problems">
+      {["All", "Easy", "Medium", "Hard", "Not solved"].map((f, i) => <button type="button" data-filter={f} aria-pressed={i === 0 ? "true" : "false"}>{f}</button>)}
+    </div>
+    {track.lessons.filter((l) => l.entry.data.problems.length).map((l) => (
+      <section class="group"><h2><a href={l.url}>{l.title}</a></h2><Problems items={l.entry.data.problems} /></section>
+    ))}
+    <p class="none" hidden>Nothing left in this filter. Nice work.</p>
+  </div>
+</Base>
+<script>
+  const buttons = [...document.querySelectorAll<HTMLButtonElement>("[data-filter]")], items = [...document.querySelectorAll<HTMLElement>(".problems li")];
+  const box = (li: HTMLElement) => li.querySelector<HTMLInputElement>("[data-solved]")!;
+  const count = () => {
+    const urls = new Set(items.map((i) => box(i).dataset.solved)), done = new Set(items.filter((i) => box(i).checked).map((i) => box(i).dataset.solved)).size;
+    document.querySelector("[data-solved-count]")!.textContent = done ? `${done} of ${urls.size} solved.` : `${urls.size} to go.`;
+  };
+  const apply = (f: string) => {
+    for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.filter === f));
+    for (const li of items) li.hidden = f === "All" ? false : f === "Not solved" ? box(li).checked : li.dataset.level !== f;
+    let any = false;
+    document.querySelectorAll<HTMLElement>(".group").forEach((g) => ((g.hidden = !g.querySelector("li:not([hidden])")), (any ||= !g.hidden)));
+    document.querySelector<HTMLElement>(".none")!.hidden = any;
+  };
+  for (const b of buttons) b.addEventListener("click", () => apply(b.dataset.filter!));
+  document.addEventListener("solved", count);
+  requestAnimationFrame(count);
+</script>

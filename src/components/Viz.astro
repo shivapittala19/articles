@@ -1,0 +1,45 @@
+---
+import { Code } from "astro:components";
+import { shoot } from "@/viz/server.ts";
+import { draw, drawVars, lanesOf, rich } from "@/viz/draw.ts";
+import Icon from "./Icon.astro";
+interface Props { name: string; title?: string; code?: boolean; autoplay?: boolean }
+const { name, title, code = true, autoplay = false } = Astro.props;
+const { viz, frames } = shoot(name);
+const first = frames[0];
+const id = `v-${name.replace("/", "-")}`;
+---
+<figure class:list={["viz", { bare: !code }]} data-viz={name} data-autoplay={autoplay ? "" : undefined} data-pagefind-ignore>
+  <figcaption id={id}>{title ?? viz.title}</figcaption>
+  <div class="v-body">
+    <div class="v-main">
+      <div class="v-stage" set:html={draw(first.scene, lanesOf(frames))} />
+      <p class="v-say" aria-live="polite" set:html={rich(first.say)} />
+      <div class:list={["v-vars", { none: !frames.some((x) => x.vars) }]} set:html={drawVars(first.vars)} />
+    </div>
+    {code && <div class="v-code" tabindex="0" role="region" aria-label="Code for this animation"><Code code={viz.code} lang="python" theme="css-variables" /></div>}
+  </div>
+  <div class="v-bar" role="group" aria-labelledby={id}>
+    <button type="button" data-do="play" aria-label="Play" class="v-play"><Icon name="play" /><Icon name="pause" /></button>
+    <button type="button" data-do="back" aria-label="Previous step"><Icon name="back" /></button>
+    <button type="button" data-do="next" aria-label="Next step"><Icon name="next" /></button>
+    <input type="range" min="0" max={frames.length - 1} value="0" aria-label="Step" />
+    <span class="v-count">1 / {frames.length}</span>
+  </div>
+  {viz.inputs && code && (
+    <details class="v-input">
+      <summary>Try your own input</summary>
+      <form>
+        {viz.inputs.map((i) => (
+          <label>
+            <span>{i.name}</span>
+            {i.kind === "pick" ? <select name={i.name}>{i.options!.map((o) => <option selected={o === i.value}>{o}</option>)}</select> : <input name={i.name} value={i.value} autocomplete="off" autocapitalize="off" spellcheck="false" inputmode={i.kind === "int" && (i.min ?? -99) >= 0 ? "numeric" : undefined} class:list={{ small: i.kind === "int" }} />}
+          </label>
+        ))}
+        <button class="btn">Run</button>
+      </form>
+      <p class="v-error" role="alert"></p>
+    </details>
+  )}
+</figure>
+<script>import "@/viz/player.ts";</script>

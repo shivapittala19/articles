@@ -1,0 +1,102 @@
+# Articles
+
+My notes, lessons and cheatsheets on software engineering, published at [articles.shivapittala.com](https://articles.shivapittala.com).
+
+Everything I write is a file in `content/`. Push to `main` and it goes live by itself.
+
+## Write something
+
+```bash
+npm install                                                     # once
+npm run new blog "How we cut our log costs"
+npm run new problem "Two Sum"
+npm run new cheatsheet "Docker"
+npm run new lesson system-design/01-basics "Load balancing"
+npm run dev                                                     # http://localhost:4321
+```
+
+A new file starts as a draft. Drafts show up in `npm run dev` and never on the live site. Delete the `draft: true` line when it's ready, then commit and push.
+
+You can also write on your phone: open the folder on GitHub, choose **Add file**, and paste in a file from `templates/`.
+
+## Where things go
+
+| Folder | What it holds | Address |
+|---|---|---|
+| `content/blog` | Tech posts | `/blog/...` |
+| `content/problems` | Single problems, worked through | `/problems/...` |
+| `content/cheatsheets` | Quick references | `/cheatsheets/...` |
+| `content/learn/dsa` | Data structures and algorithms | `/learn/dsa/...` |
+| `content/learn/system-design` | System design, ready for its first lesson | `/learn/system-design/...` |
+| `content/learn/hld` | High-level design, ready for its first lesson | `/learn/hld/...` |
+| `content/learn/lld` | Low-level design, ready for its first lesson | `/learn/lld/...` |
+
+Empty sections stay out of the menu. A section or course appears as soon as its first piece is published.
+
+### Courses
+
+```
+content/learn/dsa/
+  track.yaml                    title, summary and the name of each part
+  01-foundations/
+    01-complexity.mdx           becomes /learn/dsa/complexity
+    02-recursion.mdx
+  02-lines/
+    04-arrays.mdx
+```
+
+The numbers set the reading order and never appear in the address, so you can reorder lessons without breaking links. To start a new course, add a folder with a `track.yaml`.
+
+## Things you can use in any page
+
+Pages are Markdown, plus these. Nothing needs importing.
+
+```mdx
+<Viz name="search/binary" />                          an animation from src/viz/algos
+
+<Note>Something useful to know.</Note>
+<Note kind="trap">A mistake people make.</Note>
+
+<Check q="A question?">The answer, hidden until it is opened.</Check>
+
+<Figure scene={[{ type: "row", values: [3, 1, 4], tones: { 1: "look" }, ptr: { i: 1 } }]} caption="A still picture." />
+```
+
+Practice problems go at the top of a lesson. See `templates/lesson.mdx`.
+
+### Colours
+
+They mean the same thing in every picture.
+
+| Tone | Meaning |
+|---|---|
+| `look` | Looking at this now |
+| `range` | Still in play |
+| `done` | Settled, or the answer |
+| `clash` | Conflict, or on its way out |
+| `extra` | A second group |
+| `out` | Ruled out |
+
+### Add an animation
+
+An animation is a small function in `src/viz/algos` that runs the algorithm and takes a "shot" at each step. Copy a short one, such as `binary` in `search.ts`, and change it. `src/viz/types.ts` lists everything you can draw: rows, grids, graphs, stacks, chips and time spans.
+
+## Check your work
+
+```bash
+npm run check
+```
+
+This runs every Python sample on every page along with its test in `tests/`, plays every animation, and makes sure links between pages lead somewhere.
+
+## How it's built
+
+[Astro](https://astro.build) turns the files into plain pages, and [Pagefind](https://pagefind.app) builds the search. There is no server code. Cloudflare Workers hosts it.
+
+| Setting | Value |
+|---|---|
+| Project name | `articles`, the same as `name` in `wrangler.jsonc` |
+| Build command | `npm run build` |
+| Deploy command | `npx wrangler deploy` |
+
+Fonts are Geist and Geist Mono, both under the SIL Open Font License.

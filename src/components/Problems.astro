@@ -1,0 +1,20 @@
+---
+import Icon from "./Icon.astro";
+type P = { title: string; url: string; level: string; note?: string; lesson?: { title: string; url: string } };
+interface Props { items: P[] }
+const host = (u: string) => ({ "leetcode.com": "LeetCode", "cses.fi": "CSES" })[new URL(u).host] ?? new URL(u).host.replace("www.", "");
+---
+<ul class="problems">
+  {Astro.props.items.map((p) => (
+    <li data-level={p.level}>
+      <input type="checkbox" data-solved={p.url} aria-label={`Solved ${p.title}`} />
+      <div>
+        <a href={p.url} target="_blank" rel="noopener">{p.title}<Icon name="out" size={15} /></a>
+        {p.note && <p>{p.note}</p>}
+        {p.lesson && <p><a class="quiet" href={p.lesson.url}>{p.lesson.title}</a></p>}
+      </div>
+      <span class="level">{p.level}</span>
+      <span class="host">{host(p.url)}</span>
+    </li>
+  ))}
+</ul>

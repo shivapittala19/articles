@@ -1,0 +1,11 @@
+---
+/** A still drawing that uses the same shapes and colours as the animations. */
+import { draw, rich } from "@/viz/draw.ts";
+import type { Block } from "@/viz/types.ts";
+interface Props { scene: Block[]; caption?: string }
+const { scene, caption } = Astro.props;
+---
+<figure class="fig" data-pagefind-ignore>
+  <div class="v-stage" role="img" aria-label={caption} set:html={draw(scene)} />
+  {caption && <figcaption set:html={rich(caption)} />}
+</figure>

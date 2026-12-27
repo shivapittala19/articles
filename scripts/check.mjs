@@ -1,0 +1,38 @@
+// Runs every animation, and checks that links between pages lead somewhere.
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { draw, lanesOf } from "../src/viz/draw.ts";
+import { parse } from "../src/viz/types.ts";
+
+let bad = 0;
+const fail = (msg) => (bad++, console.error(msg));
+const names = new Set();
+for (const f of readdirSync("src/viz/algos")) {
+  for (const [key, viz] of Object.entries(await import(`../src/viz/algos/${f}`))) {
+    const name = `${f.replace(".ts", "")}/${key}`, lines = viz.code.split("\n").length;
+    names.add(name);
+    const picks = viz.inputs?.find((i) => i.kind === "pick")?.options ?? [null];
+    for (const pick of picks) {
+      const { args, error } = parse(viz.inputs, (viz.inputs ?? []).map((i) => (i.kind === "pick" ? pick : i.value)));
+      if (error) { fail(`${name}: ${error}`); continue; }
+      const frames = viz.run(...args);
+      for (const x of frames) {
+        if ([x.line ?? []].flat().some((l) => l < 1 || l > lines)) fail(`${name}: points at a line that doesn't exist`);
+        if (/undefined|NaN/.test(draw(x.scene, lanesOf(frames)) + x.say)) fail(`${name}: "${x.say}" has a missing value`);
+      }
+    }
+  }
+}
+
+const pages = readdirSync("content", { recursive: true }).filter((f) => f.endsWith(".mdx"));
+const urls = new Set(["/learn", "/blog", "/problems", "/cheatsheets"]);
+for (const p of pages) {
+  const parts = p.replace(".mdx", "").split("/");
+  urls.add(parts[0] === "learn" ? `/learn/${parts[1]}/${parts[3].replace(/^\d+-/, "")}` : `/${parts.join("/")}`);
+}
+for (const p of pages) {
+  const text = readFileSync(`content/${p}`, "utf8");
+  for (const [, to] of text.matchAll(/\]\((\/[^)#\s]*)/g)) if (!urls.has(to) && !existsSync(`public${to}`) && !existsSync(`content${to}/track.yaml`)) fail(`${p}: links to ${to}, which doesn't exist`);
+  for (const [, v] of text.matchAll(/(?:<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
+}
+console.log(`${names.size} animations and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);
+process.exit(bad ? 1 : 0);

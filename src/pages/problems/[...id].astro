@@ -1,0 +1,16 @@
+---
+import { render } from "astro:content";
+import Reading from "@/layouts/Reading.astro";
+import Problems from "@/components/Problems.astro";
+import { components } from "@/components/mdx";
+import { day, getPosts, minutes } from "@/content";
+import { site } from "@/site";
+export const getStaticPaths = async () => (await getPosts("problems")).map((post) => ({ params: { id: post.id }, props: { post } }));
+const { post } = Astro.props;
+const { Content, headings } = await render(post);
+---
+<Reading title={post.data.title} summary={post.data.summary} headings={headings} crumbs={[{ href: "/problems", label: "Problems" }]} source={`${site.repo}/blob/main/${post.filePath}`}>
+  <Fragment slot="facts"><span>{day(post.data.date)}</span><span>{minutes(post)} min read</span>{post.data.tags.length > 0 && <span>{post.data.tags.join(", ")}</span>}</Fragment>
+  {post.data.problem && <Problems items={[post.data.problem]} />}
+  <Content components={components} />
+</Reading>

@@ -1,0 +1,6 @@
+---
+/** One line in a list of writing. */
+interface Props { href: string; title: string; summary: string; meta?: string }
+const { href, title, summary, meta } = Astro.props;
+---
+<li class="entry"><a href={href}><strong>{title}</strong><span>{summary}</span></a>{meta && <small>{meta}</small>}</li>

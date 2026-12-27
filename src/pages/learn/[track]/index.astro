@@ -1,0 +1,49 @@
+---
+import Base from "@/layouts/Base.astro";
+import Thumb from "@/components/Thumb.astro";
+import Legend from "@/components/Legend.astro";
+import Icon from "@/components/Icon.astro";
+import { getTracks, type Track } from "@/content";
+export const getStaticPaths = async () => (await getTracks()).map((track) => ({ params: { track: track.id }, props: { track } }));
+const { track } = Astro.props as { track: Track };
+const problems = track.lessons.flatMap((l) => l.entry.data.problems);
+const count = new Set(problems.map((p) => p.url)).size;
+const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.length ?? 0), 0);
+---
+<Base title={track.title} description={track.summary}>
+  <div class="wrap">
+    <header class="track-head" data-track={JSON.stringify(track.lessons.map((l) => l.url))}>
+      <h1>{track.title}</h1>
+      <p class="summary">{track.summary}</p>
+      <p class="tally">{track.lessons.length} lessons{viz > 0 && `, ${viz} interactive animations`}{count > 0 && ` and ${count} practice problems`}</p>
+      <div class="actions">
+        <a class="btn main" data-continue href={track.lessons[0].url}>Start with lesson 1</a>
+        {count > 0 && <a class="btn" href={`${track.url}/practice`}>All practice problems</a>}
+      </div>
+      <div class="meter"><i></i></div>
+      <p class="quiet-text" data-count>0 of {track.lessons.length} lessons finished</p>
+    </header>
+    {viz > 0 && (
+      <section class="legend-box">
+        <h2>Colours mean the same thing in every picture</h2>
+        <Legend />
+      </section>
+    )}
+    {track.parts.map((p) => (
+      <section class="part">
+        <header><h2>{p.title}</h2><p>{p.summary}</p></header>
+        <ol>
+          {p.lessons.map((l) => (
+            <li data-lesson={l.url}>
+              <a href={l.url}>
+                {l.entry.data.cover ? <Thumb {...l.entry.data.cover} /> : <span class="thumb blank"></span>}
+                <span class="what"><strong>{l.title}</strong><span>{l.summary}</span></span>
+                <Icon name="check" size={18} />
+              </a>
+            </li>
+          ))}
+        </ol>
+      </section>
+    ))}
+  </div>
+</Base>

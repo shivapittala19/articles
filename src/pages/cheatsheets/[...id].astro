@@ -1,0 +1,14 @@
+---
+import { render } from "astro:content";
+import Reading from "@/layouts/Reading.astro";
+import { components } from "@/components/mdx";
+import { day, getSheets } from "@/content";
+import { site } from "@/site";
+export const getStaticPaths = async () => (await getSheets()).map((sheet) => ({ params: { id: sheet.id }, props: { sheet } }));
+const { sheet } = Astro.props;
+const { Content, headings } = await render(sheet);
+---
+<Reading title={sheet.data.title} summary={sheet.data.summary} headings={headings} crumbs={[{ href: "/cheatsheets", label: "Cheatsheets" }]} source={`${site.repo}/blob/main/${sheet.filePath}`}>
+  <Fragment slot="facts"><span>Updated {day(sheet.data.updated)}</span><button type="button" class="textual" onclick="print()">Print or save as PDF</button></Fragment>
+  <Content components={components} />
+</Reading>

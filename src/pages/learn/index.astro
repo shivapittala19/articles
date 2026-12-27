@@ -1,0 +1,12 @@
+---
+import Base from "@/layouts/Base.astro";
+import Row from "@/components/Row.astro";
+import { getTracks } from "@/content";
+const tracks = await getTracks();
+---
+<Base title="Learn" description="Courses you can read in order, from the basics to the hard parts.">
+  <div class="wrap narrow">
+    <header class="page-head"><h1>Learn</h1><p class="summary">Courses to read in order, from the basics to the hard parts.</p></header>
+    <ul class="entries">{tracks.map((t) => <Row href={t.url} title={t.title} summary={t.summary} meta={`${t.lessons.length} lessons`} />)}</ul>
+  </div>
+</Base>

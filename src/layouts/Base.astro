@@ -1,0 +1,80 @@
+---
+import "@/styles/global.css";
+import { site } from "@/site";
+import { getNav } from "@/content";
+import Icon from "@/components/Icon.astro";
+import Search from "@/components/Search.astro";
+interface Props { title?: string; description?: string; article?: boolean; wide?: boolean }
+const { title, description = site.description, article = false } = Astro.props;
+const full = title ? `${title} | ${site.name}` : `${site.title} by ${site.name}`;
+const path = Astro.url.pathname.replace(/\.html$/, "").replace(/\/index$/, "/");
+const url = new URL(path, Astro.site).href;
+const nav = await getNav();
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{full}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={url} />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="alternate" type="application/rss+xml" title={full} href="/rss.xml" />
+    <link rel="preload" href="/fonts/geist.woff2" as="font" type="font/woff2" crossorigin />
+    <meta property="og:title" content={title ?? full} />
+    <meta property="og:description" content={description} />
+    <meta property="og:type" content={article ? "article" : "website"} />
+    <meta property="og:url" content={url} />
+    <meta property="og:image" content={new URL("/share.png", Astro.site).href} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0a0b0b" />
+    <script is:inline>
+      // Before the first paint, so the page never flashes in the wrong theme.
+      (function () { var t; try { t = localStorage.theme } catch (e) {} document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") })();
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <a class="brand" href="/" aria-label={`${site.title}, home`}>
+        <svg viewBox="0 0 64 64" width="34" height="34" fill="none" stroke="currentColor" stroke-width="5" aria-hidden="true"><path d="M30 14H16a8 8 0 0 0 0 17h7a8 8 0 0 1 0 17H8" /><path d="M38 56V14h9a10 10 0 0 1 0 20h-9" /></svg>
+        <span>{site.title}</span>
+      </a>
+      <nav aria-label="Main">
+        {nav.map((n) => <a href={n.href} aria-current={path.startsWith(n.href) ? "page" : undefined}>{n.label}</a>)}
+      </nav>
+      <div class="tools">
+        <button type="button" data-search aria-label="Search"><Icon name="search" /></button>
+        <button type="button" data-theme-toggle aria-label="Switch between light and dark"><Icon name="sun" /><Icon name="moon" /></button>
+      </div>
+    </header>
+    <slot name="under" />
+    <main id="main"><slot /></main>
+    <footer class="bottom">
+      <p>Written by <a href={site.home}>{site.name}</a></p>
+      <p><a href={site.home}>Portfolio</a><a href={site.github}>GitHub</a><a href="/rss.xml">RSS</a></p>
+    </footer>
+    <Search />
+    <script>
+      import "@/components/Progress.ts";
+      document.querySelector("[data-theme-toggle]")!.addEventListener("click", () => {
+        const d = document.documentElement.dataset;
+        d.theme = d.theme === "light" ? "dark" : "light";
+        try { localStorage.theme = d.theme; } catch {}
+      });
+      for (const pre of document.querySelectorAll<HTMLElement>(".prose > pre")) {
+        const wrap = document.createElement("div"), b = document.createElement("button");
+        wrap.className = "code";
+        b.type = "button";
+        b.textContent = "Copy";
+        b.onclick = async () => {
+          try { await navigator.clipboard.writeText(pre.innerText); b.textContent = "Copied"; } catch { b.textContent = "Select the text to copy"; }
+          setTimeout(() => (b.textContent = "Copy"), 1800);
+        };
+        pre.replaceWith(wrap);
+        wrap.append(pre, b);
+      }
+    </script>
+  </body>
+</html>

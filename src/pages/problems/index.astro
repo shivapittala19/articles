@@ -1,0 +1,13 @@
+---
+import Base from "@/layouts/Base.astro";
+import Row from "@/components/Row.astro";
+import { day, getPosts } from "@/content";
+const posts = await getPosts("problems");
+---
+<Base title="Problems" description="Single problems, worked through from first idea to final solution.">
+  <div class="wrap narrow">
+    <header class="page-head"><h1>Problems</h1><p class="summary">Single problems, worked through from first idea to final solution.</p></header>
+    <ul class="entries">{posts.map((p) => <Row href={`/problems/${p.id}`} title={p.data.title} summary={p.data.summary} meta={day(p.data.date)} />)}</ul>
+    {posts.length === 0 && <p>Nothing here yet. The <a href="/learn">courses</a> are a good place to start.</p>}
+  </div>
+</Base>

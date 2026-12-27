@@ -1,0 +1,56 @@
+---
+import { render } from "astro:content";
+import Reading from "@/layouts/Reading.astro";
+import Icon from "@/components/Icon.astro";
+import Problems from "@/components/Problems.astro";
+import { components } from "@/components/mdx";
+import { getTracks, type Lesson, type Track } from "@/content";
+import { site } from "@/site";
+
+export async function getStaticPaths() {
+  return (await getTracks()).flatMap((track) => track.lessons.map((lesson, i) => ({ params: { track: track.id, lesson: lesson.slug }, props: { track, lesson, i } })));
+}
+const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
+const { Content, headings } = await render(lesson.entry);
+const { problems, needs } = lesson.entry.data;
+const part = track.parts.find((p) => p.id === lesson.part)!;
+const before = needs.map((n) => {
+  const found = track.lessons.find((l) => l.slug === n);
+  if (!found) throw new Error(`${lesson.entry.id} needs "${n}", which is not a lesson in this track.`);
+  return found;
+});
+const next = track.lessons[i + 1], prev = track.lessons[i - 1];
+const all = problems.length ? [...headings, { depth: 2, slug: "practice", text: "Practice" }] : headings;
+---
+<Reading title={lesson.title} summary={lesson.summary} headings={all} crumbs={[{ href: "/learn", label: "Learn" }, { href: track.url, label: track.title }]} source={`${site.repo}/blob/main/content/learn/${lesson.entry.id}.mdx`}>
+  <nav slot="side" aria-label={track.title}>
+    {track.parts.map((p) => (
+      <div>
+        <p>{p.title}</p>
+        <ol>{p.lessons.map((l) => <li data-lesson={l.url}><a href={l.url} aria-current={l === lesson ? "page" : undefined}>{l.title}<Icon name="check" size={15} /></a></li>)}</ol>
+      </div>
+    ))}
+  </nav>
+  <Fragment slot="facts">
+    <span>Lesson {i + 1} of {track.lessons.length}</span>
+    <span>{lesson.minutes} min read</span>
+    {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
+  </Fragment>
+  <Content components={components} />
+  <Fragment slot="after">
+    {problems.length > 0 && (
+      <section>
+        <h2 id="practice">Practice</h2>
+        <p>Ordered so that each one builds on the last. Tick them off as you go. Your progress is saved in this browser.</p>
+        <Problems items={problems} />
+      </section>
+    )}
+    <div class="finish">
+      <button type="button" class="btn" data-finish={lesson.url} aria-pressed="false"><Icon name="check" size={18} /><span>Mark as finished</span></button>
+    </div>
+    <nav class="step" aria-label="More lessons">
+      {prev ? <a href={prev.url} rel="prev"><small>Previous</small>{prev.title}</a> : <span></span>}
+      {next ? <a href={next.url} rel="next"><small>{next.part === lesson.part ? "Next" : `Next part: ${track.parts.find((p) => p.id === next.part)!.title}`}</small>{next.title}</a> : <a href={track.url} rel="next"><small>That was the last one</small>Back to the track</a>}
+    </nav>
+  </Fragment>
+</Reading>
