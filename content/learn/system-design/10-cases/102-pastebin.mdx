@@ -1,0 +1,217 @@
+---
+title: Design Pastebin
+summary: Paste text, share a link. The smallest of the twenty, and therefore a good place to practise leaving things out.
+goals: ["Decide what a small system doesn't need", "Store large texts and small facts separately", "Handle expiry, secret links and abuse"]
+needs: [url-shortener, object-storage-inside, http-and-cdn-caching]
+cover: { viz: stores/aside, step: 2 }
+checked: 2026-12-28
+takeaways: ["Text that never changes is a gift: cache it for ever, copy it anywhere.", "Expiry is checked when reading. Cleaning up can come later.", "One server and one database are enough for a surprisingly long time. Say so."]
+related: [url-shortener, file-sync, http-and-cdn-caching, cost]
+sources: [["AWS: Expiring objects with S3 Lifecycle", "https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html"], ["OWASP: Cross Site Scripting Prevention", "https://cheatsheetseries.owasp.org/cheatsheets/Cross_Site_Scripting_Prevention_Cheat_Sheet.html"], ["MDN: Cache-Control", "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control"]]
+---
+## What are we building?
+
+Someone pastes an error message or a piece of code, gets a link and sends it to a colleague. **Key uses:** create, read, choose an expiry time, protect with a secret link or password, show with colours.
+
+It looks like the [URL shortener](/learn/system-design/url-shortener). What's different: the content is **larger**, is stored by us, and may be dangerous. Whatever's the same there, we don't repeat here.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Save up to 10 MB | Within a second |
+| Read | 95% within 100 ms |
+| Expire | From "after reading" to "never". Gone means gone |
+| Links that can't be guessed | |
+| Not be a tool for crooks | Malware, stolen data |
+
+Not needed: editing, comments, working together. Whoever wants to change a text creates a new one. That one sentence makes everything else simple.
+
+## The numbers
+
+<Estimate ask={[["new", "New texts a day", "1M"], ["reads", "Reads for each text", "10"], ["size", "A text on average", "10 KB", "bytes"], ["life", "Average time until it expires, in days", "60"]]} work={[["wps", "New ones a second", "new / 100000", "a second"], ["rps", "Reads a second", "new * reads / 100000", "a second"], ["net", "Going out", "rps * size", "bytes a second"], ["store", "Stored at any time", "new * size * life", "bytes"], ["rows", "Rows", "new * life"]]} />
+
+**What it tells us:** 100 reads a second, 600 GB. That's **one** server and a disk. An honest design begins there.
+
+## The API
+
+```http
+POST /v1/pastes          { "text": "…", "language": "python", "expires": "7d", "once": false }
+201  { "url": "https://p.example/x7Kq2mWvB9cT4nRd", "delete_key": "…" }
+
+GET  /x7Kq2mWvB9cT4nRd        page with colours
+GET  /x7Kq2mWvB9cT4nRd/raw    text only, Content-Type: text/plain
+DELETE /v1/pastes/x7Kq2mWvB9cT4nRd      X-Delete-Key: …
+410 Gone                      expired
+```
+
+20 texts an hour without an account, for each address.
+
+## The data
+
+```mermaid
+erDiagram
+  PASTE {
+    text id PK
+    text place
+    int bytes
+    text language
+    timestamptz expires
+    bool once
+    text delete_key_hash
+  }
+  REPORT {
+    bigint id PK
+    text paste_id FK
+    text why
+  }
+  PASTE ||--o{ REPORT : "may get"
+```
+
+The **facts** in PostgreSQL, 200 bytes each. An index on `expires` for clearing up. The **texts** in object storage, compressed with zstd (a quarter of the size, for logs often a tenth). One copy each in three places is done by the storage. A database with 600 GB of text would work too, but backups and memory would be full of things nobody searches.
+
+Small texts under 2 KB can go straight into the row. That saves a second request.
+
+## The big picture
+
+```mermaid This is enough for years.
+flowchart TD
+  U[User] --> A[App]
+  A --> D[(PostgreSQL: facts)]
+  A --> S[(Object storage: texts)]
+```
+
+```mermaid The full version, for a hundred times as many. Only the edge has been added.
+flowchart TD
+  U[User] --> E[CDN]
+  E -->|not there| L[Load balancer]
+  L --> A1[App]
+  L --> A2[App]
+  A1 --> D[(Facts, with standby)]
+  A1 --> S[(Texts)]
+  A2 --> D
+  A2 --> S
+  A1 -.-> Q[Queue: check content]
+  C[Clear up, at night] --> D
+  C --> S
+  class E done
+```
+
+## Inside
+
+```python
+import secrets, zlib
+
+ALPHABET = "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"       # without 0 O 1 l I
+
+class Pastes:
+    def __init__(self, clock):
+        self.clock, self.facts, self.texts = clock, {}, {}
+
+    def create(self, text, lives=None, once=False):
+        if len(text.encode()) > 10_000_000:
+            raise ValueError("at most 10 MB")
+        id = "".join(secrets.choice(ALPHABET) for _ in range(16))          # 56^16: nobody guesses that
+        self.texts[id] = zlib.compress(text.encode())                      # first the text, then the row
+        self.facts[id] = {"expires": self.clock() + lives if lives else None, "once": once}
+        return id
+
+    def read(self, id):
+        fact = self.facts.get(id)
+        if not fact or (fact["expires"] is not None and fact["expires"] <= self.clock()):
+            return None                                                    # expired, even if not cleared up yet
+        if fact["once"]:
+            del self.facts[id]                                             # DELETE … RETURNING: only one gets it
+        return zlib.decompress(self.texts[id]).decode()
+
+    def clear_up(self):
+        for id in [i for i, f in self.facts.items() if f["expires"] is not None and f["expires"] <= self.clock()]:
+            del self.facts[id]
+        for id in self.texts.keys() - self.facts.keys():                   # real life: only those older than a day
+            del self.texts[id]
+```
+
+## The hard parts
+
+### Expired is expired
+
+Two steps. **Reading** compares the time and says 410, to the second. **Clearing up** at night deletes what's old. If the job fails for a week, nobody sees anything they shouldn't. It just takes up some space.
+
+But the CDN also has a copy. So the time in the cache is never longer than the remaining life: `Cache-Control: max-age=min(3600, rest)`. And "delete at once" clears it in the CDN by address.
+
+### Read only once
+
+For passwords. `DELETE FROM paste WHERE id = … RETURNING place` gives the row to exactly **one** of two simultaneous readers. Such a page must never be cached (`no-store`). And there's a trap: chat programs open links by themselves to show a preview, and then the text is gone. So show a button first: "Show, then delete".
+
+### Dangerous content
+
+Someone pastes `<script>…`. If we show it as a page, it runs under our name and reads our users' cookies. So: always escape, `text/plain` for raw text, a strict Content Security Policy, and best a **separate domain** for the contents, without any cookies.
+
+Also: known passwords and keys (recognisable by their pattern) get a warning, links to malware are checked, and there's a report button. That's more work in running such a site than all the technology.
+
+### Encrypted, so that not even we can read it
+
+The browser encrypts, and puts the key after the `#` in the link. That part is never sent to the server. We store only a jumble. The price: no colours from the server, no search, and no way to check for malware.
+
+## When it grows
+
+- **10 times.** 1,000 reads a second. Two app servers and a CDN.
+- **100 times.** The CDN gets 95% of it. 60 TB of texts don't bother object storage. Facts: 6 billion rows, now it's worth sharding by id.
+- **Several regions.** Texts never change, so any copy is right. New ones are written at home. Whoever opens a link in Tokyo a second after it was made in Mumbai: if the copy doesn't have it, ask at home.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database | Nothing new, and only what's in the CDN | Standby |
+| CDN | All load on the app | Small texts from the app's memory |
+| Queue | Content is checked later | |
+| App dies while creating | Text without a row | Cleared up at night |
+| Object storage is slow | Reading takes long | Time limit, small texts are in the row |
+| Network cut | A region is read-only | Texts are copies |
+| A text goes viral | One address, a million times | That's what the CDN is for |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Texts | Object storage | In the database | Cheap, unlimited, never changed | A second request, two places |
+| Id | 16 random signs | A counter in base 62 | Can't be guessed | Longer links |
+| Changing | Not possible | With versions | Caching without any thought | A typo means a new link |
+| Expiry | Compare when reading, clear up later | Delete on time | Always exact | Some rubbish for a day |
+| Beginning | One server | Everything prepared for 100× | 100 reads a second | A move later, which is easy here |
+
+## The final design
+
+```mermaid Small on purpose.
+flowchart TD
+  U[User] --> E[CDN, up to the expiry]
+  E --> A[App]
+  A --> D[(Facts)]
+  A --> S[(Texts, never changed)]
+  N[At night] -.->|clear up| S
+  class S done
+```
+
+It fits because it uses the one gift that this task gives you: nothing ever changes. No invalidation, no conflicts, no locks.
+
+<Note kind="trap" title="Common mistake: too much">
+Kafka, twelve shards and Kubernetes for ten new texts a second. In an interview, calculate first, and then say: "That runs on one server. I'll show you what I'd change at 100 times." That impresses more than five boxes nobody needs.
+</Note>
+
+## Interview questions
+
+<Check q="Would you store the same text only once?">
+With the hash as the name, that would be easy. But is it worth it? People rarely paste the same thing. And deleting becomes difficult: the text may only go when the last one who uses it is gone. No.
+</Check>
+<Check q="How do you count the views, if the CDN answers most of them?">
+From the CDN's log files, once an hour. Or by a tiny request from the page that isn't cached. Exact to the second isn't needed.
+</Check>
+<Check q="Why 16 signs, when the shortener needs 7?">
+There, links are public. Here, the link is the **only** protection. 7 signs are 1.7 trillion possibilities with 60 million used ones: every 29,000th guess would hit. With 16, it's hopeless.
+</Check>
+
+## Try it yourself
+
+1. Create a text that lives for 60 seconds, set the clock forward, and read. Is it still in `texts`? And after `clear_up`?
+2. Create a `once` text and read it twice.

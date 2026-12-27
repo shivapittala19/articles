@@ -1,0 +1,291 @@
+---
+title: Design Dropbox
+summary: Save a file on the laptop, and it's on the phone. Although only one page of 300 has changed, and both are sometimes offline.
+goals: ["Send only the parts that have changed", "Bring devices up to date after days without a connection", "Handle two people changing the same file"]
+needs: [object-storage-inside, eventual-consistency, realtime, idempotency]
+cover: { viz: flows/blocks, step: 3 }
+checked: 2026-12-28
+takeaways: ["Content and names are separate: blocks named by their hash, and a list that says which make up a file.", "Each account has a journal with rising numbers. A device only asks 'what's after 4,711?'", "In a conflict, keep both versions. Never decide in silence whose work is lost."]
+related: [object-storage-inside, eventual-consistency, realtime, pastebin]
+sources: [["Dropbox: Inside the Magic Pocket", "https://dropbox.tech/infrastructure/inside-the-magic-pocket"], ["Dropbox: Rewriting the heart of our sync engine", "https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine"], ["Tridgell and Mackerras: The rsync algorithm", "https://rsync.samba.org/tech_report/"], ["InfoQ: Magic Pocket, Dropbox's Exabyte-Scale Blob Storage", "https://www.infoq.com/articles/dropbox-magic-pocket-exabyte-storage"]]
+---
+Our own design. What Dropbox has published has a link.
+
+## What are we building?
+
+A folder that's the same on all your devices. **Key uses:** save, change, move, delete, share, get old versions back, work offline.
+
+It looks like storing files. But the difficult part isn't the storage, it's the **program on the laptop**, which has to find out what has changed, in what order, while three other devices are changing things too.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Never lose anything | The most important line |
+| Pass on changes | Small file on the other device in 5 s |
+| Save data | One changed page mustn't send the whole file |
+| Work offline | And sort itself out afterwards |
+| Keep old versions | 30 days |
+| Large files | 50 GB, with interruptions |
+
+## The numbers
+
+<Estimate ask={[["users", "Accounts", "500M"], ["active", "Of these active each day", "100M"], ["files", "Files in each account", "2K"], ["fsize", "A file on average", "500 KB", "bytes"], ["ch", "Changed files a day, each active person", "10"], ["same", "Share of data that's left after removing doubles", "0.7"]]} work={[["raw", "Data altogether", "users * files * fsize", "bytes"], ["disk", "On disk: no doubles, 1.5 times for safety", "raw * same * 1.5", "bytes"], ["rows", "Entries for files", "users * files"], ["cps", "Changes a second", "active * ch / 100000", "a second"], ["polls", "Requests a second, if every device asked every 5 s", "active * 2 / 5", "a second"]]} />
+
+**What it tells us:** 525 PB for the content: [object storage](/learn/system-design/object-storage-inside). A trillion entries for names: a sharded database. And only 10,000 changes a second. Asking all the time would be 4,000 times as much work, nearly always for nothing. So: tell the devices.
+
+## The API
+
+```http
+POST /v1/blocks/missing      ["a1f0…", "7f22…", "e8c1…"]       → ["e8c1…"]      only this one is new
+PUT  /v1/blocks/e8c1…        4 MB, name = SHA-256 of the content. Repeating is harmless
+
+POST /v1/commit              { "path": "/report.pdf", "based_on": 17, "blocks": ["a1f0…","7f22…","e8c1…"] }
+200  { "version": 18, "seq": 4712 }
+409  { "current": 18 }       somebody was faster
+
+GET  /v1/changes?after=4711  { "changes": […], "seq": 4712, "more": false }
+SSE  /v1/events              "there's something new" (nothing else)
+```
+
+First the blocks, then the commit. If the connection fails before that, a few nameless blocks lie around, and no half file ever becomes visible.
+
+## The data
+
+```mermaid
+erDiagram
+  SPACE ||--o{ ENTRY : contains
+  SPACE ||--o{ JOURNAL : records
+  ENTRY ||--o{ VERSION : "had"
+  VERSION ||--|{ BLOCK_REF : "is made of"
+  BLOCK ||--o{ BLOCK_REF : "is used in"
+  SPACE {
+    bigint id PK
+    bigint last_seq
+  }
+  ENTRY {
+    bigint id PK
+    bigint space_id FK
+    bigint parent
+    text name
+    int version
+    bool deleted
+  }
+  JOURNAL {
+    bigint space_id PK
+    bigint seq PK
+    bigint entry_id
+    text what
+  }
+  VERSION {
+    bigint entry_id PK
+    int version PK
+    timestamptz at
+  }
+  BLOCK_REF {
+    bigint entry_id PK
+    int version PK
+    int n PK
+    bytes hash FK
+  }
+  BLOCK {
+    bytes hash PK
+    int size
+    int used
+  }
+```
+
+A **space** is an account or a shared folder. All of its names are in **one** shard (MySQL or PostgreSQL), so a commit is one ordinary transaction: new version, journal, next number. `UNIQUE (parent, name)` prevents two files with the same name. An entry points to its **parent** instead of holding a full path: moving a folder with 10,000 files changes one row.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  L[Laptop] -->|content| B[(Blocks)]
+  L -->|names| N[(Names)]
+  N --> P[Phone]
+  B --> P
+```
+
+```mermaid Content and names take separate ways.
+flowchart TD
+  L[Laptop: sync program] -->|new blocks| BS[Block service]
+  BS --> O[(Blocks, by hash)]
+  L -->|commit| M[Name service]
+  M --> D[(Names and journal)]
+  M -.-> K[Events]
+  K --> E[Event service, SSE]
+  E -->|something new| P[Phone]
+  P -->|after 4711?| M
+  P -->|fetch e8c1| BS
+  class M look
+  class O done
+```
+
+## Inside
+
+```python
+import hashlib
+
+def cut(data, size=4):
+    return [data[i:i + size] for i in range(0, len(data), size)]
+
+def name(block):
+    return hashlib.sha256(block).hexdigest()[:12]
+
+class Server:
+    def __init__(self):
+        self.blocks, self.files, self.journal = {}, {}, []          # path -> (version, [names])
+
+    def missing(self, names):
+        return [n for n in dict.fromkeys(names) if n not in self.blocks]
+
+    def commit(self, path, based_on, names):
+        """Accepts only what builds on the latest version. Returns the version, or None for a conflict."""
+        version, have = self.files.get(path, (0, None))
+        if have == names:
+            return version                                       # the same content: repeated, or a lucky coincidence
+        if based_on != version or self.missing(names):
+            return None
+        self.files[path] = (version + 1, names)
+        self.journal.append(path)
+        return version + 1
+
+    def changes(self, after):
+        """Each path only once, however often it has changed."""
+        return {p: self.files[p] for p in self.journal[after:]}, len(self.journal)
+
+class Device:
+    def __init__(self, server, who):
+        self.server, self.who, self.local, self.known, self.seq = server, who, {}, {}, 0
+        self.sent = 0
+
+    def pull(self):
+        changes, self.seq = self.server.changes(self.seq)
+        for path, (version, names) in changes.items():
+            if version <= self.known.get(path, (0, None))[0]:
+                continue                                                     # our own change, coming back
+            theirs = b"".join(self.server.blocks[n] for n in names)
+            mine, base = self.local.get(path), self.known.get(path, (0, None))[1]
+            if mine is not None and mine != base and mine != theirs:         # changed on both sides
+                self.local[f"{path} ({self.who}'s copy)"] = mine
+            self.local[path], self.known[path] = theirs, (version, theirs)
+
+    def push(self):
+        for path, data in list(self.local.items()):
+            version, base = self.known.get(path, (0, None))
+            if data == base:
+                continue
+            blocks = {name(b): b for b in cut(data)}
+            for n in self.server.missing(list(blocks)):
+                self.server.blocks[n] = blocks[n]
+                self.sent += len(blocks[n])
+            new = self.server.commit(path, version, [name(b) for b in cut(data)])
+            if new:
+                self.known[path] = (new, data)
+
+    def sync(self):
+        self.pull()
+        self.push()
+```
+
+## The hard parts
+
+### Only what's changed
+
+<Viz name="flows/blocks" />
+
+Naming blocks by their hash brings four things at once: only new ones get sent, the same block is stored **once**, repeated uploads do no harm, and when reading you can check at once if the content is right. Dropbox [describes](https://dropbox.tech/infrastructure/inside-the-magic-pocket) its store in the same way: blocks of up to 4 MB, never changed, named by SHA-256.
+
+### Up to date after two weeks
+
+The laptop was switched off. What has happened in the meantime? Don't compare 2,000 files. Ask: "**my last number is 4,711. What came after that?**" The journal gives the answer, each file only once with its latest state. If the number is too old (journal is kept for 90 days), the whole list is fetched once.
+
+The message "something new" contains nothing else on purpose. If it gets lost, the device finds out with the next one, or with its hourly question. The number makes sure of being right, the message is only for speed.
+
+### Two at the same time
+
+Asha and Ravi both change version 17. Asha is faster: 18. Ravi's commit says `based_on: 17` and is refused. Now what?
+
+- "The last one wins" would throw Asha's work away. **Unthinkable.**
+- Merging works for text, but not for a picture or an Excel file.
+- So: Asha's version stays, and Ravi's becomes "report (Ravi's copy).pdf" beside it. A human decides.
+
+### The program on the laptop
+
+Here most of the bugs live. Files are saved while you're reading them. Some programs save by writing a new file and renaming it. `Report.pdf` and `report.pdf` are the same on a Mac and two on Linux. Someone moves folder A into B while on the other device B is moved into A.
+
+Dropbox [has reported](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine) that it rewrote this heart in years of work. The basic idea: three states (what's on the server, what's here, what both last had in common), and from these you calculate the next step. In our small version, that's `known`.
+
+### Removing doubles: a trap
+
+If a block is already there, nobody has to send it. For **all** customers together, that saves the most. But it also tells something: "you needn't send this" means someone here has this file. So remove doubles across customers only on the server, after the upload, or only within one account.
+
+### Deleting
+
+A block may go when no version uses it any more. Counting references is delicate: a mistake destroys data. So: mark unused blocks, wait for some days, check again, then delete. Slowly, on purpose.
+
+## When it grows
+
+- **10 times.** Shards for names by space, more machines for blocks.
+- **100 times.** An own block store instead of a rented one. Dropbox did that at several hundred petabytes. Old blocks are kept by [arithmetic](/learn/system-design/object-storage-inside) instead of as copies.
+- **Several regions.** Blocks never change, so they can be copied without any conflict. The names of a space have one home, so there's one order.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database of names | No syncing for these accounts | Everything's on the device. People go on working |
+| Cache | Slower | |
+| Event service | Changes come later | Devices ask every few minutes |
+| Block store | Uploads wait | Local copy, repeat |
+| Commit answer is lost | Device repeats | Same content: same answer |
+| Region cut off | | Blocks have copies, names wait |
+| Slow line | | Small files first, blocks in parallel |
+| Monday, 9 o'clock | All devices wake up | Devices wait for a random time |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Content | Blocks of 4 MB by hash | Whole files | Little data, no doubles | More entries, more requests |
+| Cutting | At fixed places | By content | Simple, fast. Most files are written anew or appended | An insertion at the front sends everything |
+| Names | Relational, one shard for each space | Together with the blocks | One transaction, one order | Very large shared folders |
+| News | Short hint, then ask | Send the change itself | Loss does no harm | One round trip more |
+| Conflict | Keep both | Last one wins | Never lose work | Copies that somebody has to tidy up |
+
+## The final design
+
+```mermaid Blocks without an order, names with a strict one.
+flowchart TD
+  A[Device] -->|1. missing blocks| B[(Blocks)]
+  A -->|2. commit on 17| N[(Names)]
+  N -.->|3. something new| C[Other device]
+  C -->|4. after 4711?| N
+  C -->|5. fetch blocks| B
+  class B done
+  class N look
+```
+
+It fits because the enormous part (blocks) is so simple that it can be copied anywhere without thought, and the difficult part (order, names, conflicts) is so small that a good old transaction is enough.
+
+<Note kind="trap" title="Common mistake: comparing by time">
+"The newer file wins." The laptop's clock is wrong, the camera writes 1980, the copy has the date of today. Compare versions and hashes. The date is only for showing to people.
+</Note>
+
+## Interview questions
+
+<Check q="Why 4 MB for each block?">
+Smaller blocks save more data for small changes, but mean more entries and requests. At 4 MB, a 1 GB file has 256 blocks. That's easy to manage. For documents in which only a little changes, you could also send the difference inside a block.
+</Check>
+<Check q="Someone moves a folder with 10,000 files. What happens?">
+One row changes, because entries point to their parent. One line in the journal. Other devices move the folder as well, and load nothing. If paths were stored, it would be 10,000 changes, and an interruption in the middle.
+</Check>
+<Check q="How do you let a person get back a file after malware has encrypted everything?">
+The old versions still exist, since blocks are never overwritten. Setting back the whole space to yesterday, 14:00 means: for each entry, take the version of that time as a new version. No content has to be moved.
+</Check>
+
+## Try it yourself
+
+1. Two `Device`s, one `Server`. Change one letter in the middle, then add one at the beginning, and look at `sent`.
+2. Change the same file on both without syncing. Which files are there in the end, on each of them?

@@ -1,0 +1,275 @@
+---
+title: Design a logging platform
+summary: 5,000 servers write a book every second. At 3 a.m. someone needs the one sentence that explains the outage.
+goals: ["Get lines from the server to the search without losing them or slowing the server down", "Choose between a full index, few labels and columns", "Keep the cost under control, which grows with every deploy"]
+needs: [observability, kafka, search-indexes, backpressure]
+cover: { viz: operate/trace, step: 3 }
+checked: 2026-12-28
+takeaways: ["The program never waits for the logging. Buffers on disk, and in the worst case throw away and count.", "Most lines are never read. Index little, compress a lot, move old ones to cheap storage.", "The platform must work exactly when everything else doesn't. So it mustn't depend on it."]
+related: [observability, analytics, search-indexes, backpressure]
+sources: [["Fluentd: Buffer plugins", "https://docs.fluentd.org/buffer"], ["OpenSearch: Index State Management", "https://docs.opensearch.org/latest/im-plugin/ism/index/"], ["Grafana Loki: Labels", "https://grafana.com/docs/loki/latest/get-started/labels/"], ["Uber: Fast and Reliable Schema-Agnostic Log Analytics Platform", "https://www.uber.com/blog/logging/"], ["OWASP: Logging Cheat Sheet", "https://cheatsheetseries.owasp.org/cheatsheets/Logging_Cheat_Sheet.html"]]
+---
+## What are we building?
+
+A place where the logs of all services come together: search, filter, follow live, raise alarms. **Key uses:** "all lines for request 7f3a", "errors in checkout since 2:40", "how many a minute?".
+
+What makes it special: 99.9% of the lines are **never read**. And nobody knows beforehand which ones. And when somebody needs them, it's burning. How to write good logs is in [observability](/learn/system-design/observability). This is about the platform.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Never slow down or stop a service | Most important |
+| Be fresh | Searchable after 10 s |
+| Find | A request id in 2 s, a word in an hour of logs in 5 s |
+| Keep | 7 days quick, 90 days slower, a year for certain ones |
+| Lose little | Audit logs: nothing. Others: a few when overloaded |
+| Protect secrets | No passwords, no card numbers |
+| Stay affordable | |
+
+## The numbers
+
+<Estimate ask={[["servers", "Servers", "5K"], ["lines", "Lines a second on each", "400"], ["size", "A line", "500", "bytes"], ["hot", "Days that can be searched quickly", "7"], ["cold", "Days in cheap storage", "90"], ["ratio", "Compressed to … of the size", "0.1"], ["full", "Size with a full index, compared to raw", "1.1"]]} work={[["lps", "Lines a second", "servers * lines", "a second"], ["net", "Coming in", "lps * size", "bytes a second"], ["day", "In a day", "net * 86400", "bytes"], ["hotfull", "7 days with a full index, 2 copies", "day * hot * full * 2", "bytes"], ["hotcol", "7 days in compressed columns, 2 copies", "day * hot * ratio * 2", "bytes"], ["coldst", "90 days compressed, in object storage", "day * cold * ratio", "bytes"]]} />
+
+**What it tells us:** 86 TB **a day**. With a full index: 1.3 PB of fast disks for one week. In compressed columns: a tenth. The choice of index is *the* decision here.
+
+## The API
+
+Services know nothing about the platform. They write JSON to standard output:
+
+```json
+{"at":"2026-12-28T02:41:07Z","level":"error","service":"checkout","request_id":"7f3a","message":"payment failed","reason":"timeout","ms":3004}
+```
+
+```http
+GET  /v1/search?service=checkout&level=error&q=timeout&from=-1h&limit=200
+GET  /v1/requests/7f3a              all lines from all services, in order
+GET  /v1/tail?service=checkout      live, SSE
+POST /v1/alarms                     { "query": "…", "more_than": 50, "in": "5m" }
+```
+
+Each team sees its own services. Whoever searches is recorded, because logs contain personal data.
+
+## The data
+
+```mermaid
+erDiagram
+  SERVICE ||--o{ CHUNK : writes
+  SERVICE ||--|| POLICY : has
+  CHUNK {
+    text service
+    datetime from_time
+    datetime to_time
+    text place
+    bytes bloom_of_ids
+    int lines
+  }
+  POLICY {
+    text service PK
+    int hot_days
+    int cold_days
+    bigint bytes_a_day
+    real keep_share
+  }
+  SERVICE {
+    text name PK
+    text team
+  }
+```
+
+Lines are only ever added, in the order of time, and deleted by whole days. So: **partitions by day**, and deleting means throwing a day away. Three schools:
+
+| | Full index (OpenSearch) | Labels only (Loki) | Columns (ClickHouse) |
+|---|---|---|---|
+| Finds a rare word | Milliseconds | Reads all the chunks of the service | Reads one column, quickly |
+| Counts and groups | Good | So-so | Excellent |
+| Storage | ~100% of raw, or more | ~10% | ~10% |
+| Writing | Expensive (processor) | Cheap | Cheap |
+| Good for | Searching text all day long, up to some TB a day | Kubernetes, few labels | Large amounts, lines with fields |
+
+At 86 TB a day we take **columns**, with small Bloom filters for the ids. Uber [has reported](https://www.uber.com/blog/logging/) moving from Elasticsearch to ClickHouse for its logs, for reasons of cost and speed. At 100 GB a day, OpenSearch would be the more comfortable choice.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  S[Services] --> C[Collectors] --> D[(Log store)]
+  D --> U[Search]
+```
+
+```mermaid The agent buffers on the server, Kafka buffers for everyone.
+flowchart TD
+  S[Service: standard output] --> F[(File on the server)]
+  F --> A[Agent: Fluent Bit]
+  A --> K[Kafka, 1 day]
+  K --> P[Workers: parse, hide secrets]
+  P --> H[(Hot: 7 days)]
+  P --> X[Alarms, live view]
+  H -->|older| O[(Cold: object storage)]
+  Q[Search] --> H
+  Q --> O
+  class A look
+  class K look
+```
+
+- The **service** writes to a local file, and that's all. Microseconds.
+- The **agent** (one on each server: Fluent Bit, Fluentd, Vector) reads the file, remembers how far it got, bundles, compresses, sends, and repeats.
+- **Kafka** takes the peaks, and lets workers fail.
+- **Workers** make fields out of text, remove secrets, apply the quotas, and write in large batches.
+
+## Inside
+
+```python
+import json, re
+from collections import deque
+
+SECRET = [(re.compile(r"\b(?:\d[ -]?){13,19}\b"), "[card]"),
+          (re.compile(r"(?i)(password|token|secret|authorization)(\"?\s*[:=]\s*\"?)[^\s\",}]+"), r"\1\2[hidden]")]
+
+def clean(line):
+    for pattern, instead in SECRET:
+        line = pattern.sub(instead, line)
+    return line
+
+def parse(line):
+    """JSON becomes fields. Anything else is kept as text. Never throw a line away because it looks odd."""
+    try:
+        data = json.loads(line)
+        return data if isinstance(data, dict) else {"message": line}
+    except ValueError:
+        return {"message": line}
+
+class Agent:
+    """Reads the file, sends in batches, moves on only after a confirmation."""
+    def __init__(self, send, batch=100, most=10_000):
+        self.send, self.batch, self.most = send, batch, most
+        self.waiting, self.dropped = deque(), 0
+
+    def write(self, line, level="info"):
+        """Called for each line. Never waits, never raises."""
+        if len(self.waiting) >= self.most:
+            if level != "error":
+                self.dropped += 1                              # count it, or nobody will ever know
+                return
+            self.waiting.popleft()                             # an error is worth more than the oldest line
+            self.dropped += 1
+        self.waiting.append(line)
+
+    def flush(self):
+        while self.waiting:
+            part = [self.waiting[i] for i in range(min(self.batch, len(self.waiting)))]
+            try:
+                self.send(part)
+            except ConnectionError:
+                return False                                   # stays there. Try again later, with a growing pause
+            for _ in part:
+                self.waiting.popleft()
+        return True
+
+def keep(request_id, level, ms, share=0.05):
+    """All errors and slow ones, and a share of the rest. Whole requests, never single lines."""
+    return level == "error" or ms > 1000 or hash_share(request_id) < share
+
+def hash_share(text):
+    import zlib
+    return zlib.crc32(text.encode()) / 2 ** 32
+```
+
+## The hard parts
+
+### If the platform is down
+
+What does the service do? **Nothing.** It keeps writing to its file. The agent waits. The file is limited (say 5 GB, then the oldest goes), so that logs never fill the disk. Full disks because of logs are a classic among outages.
+
+Three buffers in a row: the file (hours), Kafka (a day), the workers' batches (seconds). Each stage only confirms once the next one has it. Lines may arrive **twice**, and that doesn't matter.
+
+### 100 times as many lines
+
+A service has a bug and writes 40,000 lines a second instead of 400, always the same. That mustn't cost the others their logs. So each service has a **quota**. Above it, the same messages are counted instead of stored: "this line, 38,214 more times". And its team gets a message, not the platform's.
+
+### Finding one request
+
+`request_id = 7f3a` in 86 TB. Without help, that would mean reading everything. In each chunk there's a small [Bloom filter](/learn/system-design/inside-a-database): "is 7f3a perhaps in here?" 99% of the chunks answer "certainly not". Together with a rough time, there are a handful left to read. A good request id [contains the time](/learn/system-design/unique-ids), so you know the hour at once.
+
+### Too many fields
+
+Each team invents fields: `userId`, `user_id`, `uid`. In OpenSearch, each new field makes the index larger (mapping explosion), and if a field is sometimes text and sometimes a number, lines get rejected. So: 15 fixed fields for all (time, service, level, request, message, duration …), and everything else in **one** field with keys and values, without an index of its own.
+
+### What does it cost?
+
+Logs often become one of the largest items on the bill, unnoticed. What helps, in this order:
+
+1. Don't write what no one needs. "Entering function X" is a debugger's job.
+2. Numbers belong in [metrics](/learn/system-design/time-series). A counter costs a thousandth of a line for each request.
+3. For successful, normal requests keep only a share. Decide by **request id**, so that a kept request is complete.
+4. 7 days fast, then object storage.
+5. Show every team what theirs costs.
+
+### Secrets
+
+Somebody logs a complete request, with the password. It's now in Kafka, in the store, in the backups, visible to 300 developers. The filter in the worker catches known patterns, but it's only the net. The library in the service should already refuse certain field names. And if it has happened: change the password, don't just delete the line.
+
+## When it grows
+
+- **10 times.** More partitions and shards, by a hash of the service **and** time. Otherwise the largest service sits on one machine.
+- **100 times.** A store in each region, search asks all of them. Moving logs across regions costs more than storing them.
+- **Several regions.** That's how it is from the beginning: logs stay where they arise. Only alarms and sums go to the centre.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Log store | No search | Kafka keeps a day, live view goes on |
+| Search is overloaded | 20 people search at the same time in an outage | Limits for each question, alarms have their own way |
+| Kafka | Nothing arrives | Files on the servers, for hours |
+| A worker | Lines arrive twice | Harmless |
+| An agent | A server is silent | Alarm "nothing from server X for 5 minutes" |
+| A whole server is lost | Its last seconds are missing | Audit logs are written differently: only confirmed once they're stored twice |
+| Network cut | Region buffers | |
+| Everything else is down | Now it's needed | Own network, own log-in, nothing shared |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Way out of the service | File, then agent | Library sends over the network | A failure never reaches the service | An agent on each server |
+| Store | Columns with Bloom filters | Full index | A tenth of the storage | Rare words in long periods take longer |
+| In between | Kafka | Straight into the store | Peaks, repairs, several consumers | Another system. Leave it out below some TB a day |
+| When overloaded | Drop and count | Wait | Services come first | Gaps, but visible ones |
+| Normal requests | Keep 5% | Everything | Nobody reads them | Sometimes exactly that one is missing |
+
+## The final design
+
+```mermaid Every stage may fail without the one before it noticing.
+flowchart TD
+  S[Service] -->|never waits| F[(File, 5 GB)]
+  F --> A[Agent] --> K[Kafka, 1 day]
+  K --> W[Workers: fields, secrets, quota]
+  W --> H[(Columns, 7 days)] --> O[(Object storage, 90 days)]
+  K --> L[Alarms and live view]
+  class F look
+  class K look
+```
+
+It fits because it starts from two facts: logging must never hurt the service, and hardly any line is ever read. So everything's cheap by default, buffered three times, and only what's needed for finding (time, service, id) is kept handy.
+
+<Note kind="trap" title="Common mistake: the platform depends on what it watches">
+The search needs the company's log-in, which is just down. The alarms run on the cluster that has just failed. Go through it once: which systems must be running, so that I can read the logs? The list should be very short.
+</Note>
+
+## Interview questions
+
+<Check q="Fluentd's buffer is full. What are your choices?">
+Block (the service may then stand still, if it writes directly), throw away the oldest, throw away the newest, or write to disk. For normal logs: buffer on disk with a limit, then throw away and count. For audit logs: rather stop. Set this on purpose. The default is seldom what you want.
+</Check>
+<Check q="Why not put logs straight into PostgreSQL?">
+For a small service, that's fine: a table with partitions by day. At thousands of lines a second, writing with indexes becomes expensive, and the storage is ten times that of compressed columns. Above all, don't put them into the **same** database as the business.
+</Check>
+<Check q="How do you put lines from ten services into the right order?">
+By time, and you accept errors of a few milliseconds, since clocks differ. Within a request, [traces](/learn/system-design/observability) help: they know who called whom, regardless of clocks.
+</Check>
+
+## Try it yourself
+
+1. Let `send` fail, write 12,000 lines, of which some are errors, then let it work again. What arrived, and what does `dropped` say?
+2. Send `clean` lines with card numbers, tokens and an ordinary order number with 10 digits. What does it catch, what does it miss?

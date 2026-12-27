@@ -1,0 +1,270 @@
+---
+title: Design a web search engine
+summary: Fetch billions of pages politely, turn them into an index, and answer in a fifth of a second.
+goals: ["Build a crawler that's fast and still a good guest", "Split an index over thousands of machines and ask them all at once", "Beat the slowest machine"]
+needs: [search-indexes, sharding, latency-and-throughput, estimation]
+cover: { viz: pages/inverted, step: 3 }
+checked: 2026-12-28
+takeaways: ["Three systems with files between them: collect, index, answer. Each may be down without stopping the others.", "Split by document. Every query asks all parts, so the slowest one sets the speed.", "Rank in stages: a cheap rule for millions, an expensive one for a hundred."]
+related: [search-indexes, e-commerce, analytics, latency-and-throughput]
+sources: [["Brin and Page: The Anatomy of a Large-Scale Hypertextual Web Search Engine", "http://infolab.stanford.edu/~backrub/google.html"], ["RFC 9309: Robots Exclusion Protocol", "https://www.rfc-editor.org/rfc/rfc9309"], ["Dean and Barroso: The Tail at Scale", "https://research.google/pubs/the-tail-at-scale/"], ["Manning, Raghavan and Schütze: Introduction to Information Retrieval", "https://nlp.stanford.edu/IR-book/"]]
+---
+Our own design, with ideas from published papers. How Google works today isn't public, and nothing here claims to know.
+
+## What are we building?
+
+You type three words and get the ten best pages of the web. Behind it are **three** quite separate systems:
+
+1. **Collect** (crawl): fetch pages and find new ones.
+2. **Index**: turn text into lists that can be searched. The basics are in [search indexes](/learn/system-design/search-indexes).
+3. **Answer**: ask thousands of machines, rank, show snippets.
+
+If you're asked about searching **one** shop or app, parts 2 and 3 are enough, and much smaller.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Answer | 95% within 200 ms |
+| Know a lot | 20 billion pages |
+| Be fresh | News within minutes, the rest within weeks |
+| Be a good guest | Obey `robots.txt`, never overload a site |
+| Rather incomplete than down | An answer from 99% of the index is fine |
+
+## The numbers
+
+<Estimate ask={[["pages", "Pages", "20B"], ["psize", "A page, compressed", "20 KB", "bytes"], ["isize", "Share of a page in the index", "4 KB", "bytes"], ["days", "Fetch everything again every … days", "30"], ["qday", "Questions a day", "1B"], ["ram", "Index on each machine", "200 GB", "bytes"]]} work={[["crawl", "Pages to fetch a second", "pages / (days * 86400)", "a second"], ["net", "Coming in", "crawl * psize", "bytes a second"], ["raw", "Pages stored", "pages * psize", "bytes"], ["index", "Size of the index", "pages * isize", "bytes"], ["parts", "Parts of the index", "index / ram"], ["qps", "Questions a second", "qday / 100000", "a second"], ["asks", "Requests to parts, if each question asks all", "qps * parts", "a second"]]} />
+
+**What it tells us:** 80 TB of index need 400 machines, even for a **single** question. And each question asks all 400. 10,000 a second become 4 million small requests. So everything turns on two things: ask fewer parts, and don't wait for the slowest.
+
+## The API
+
+```http
+GET /search?q=hampi+temples&lang=en&start=0
+200  { "took_ms": 143, "about": 1840000, "complete": true,
+       "results": [ { "url": "…", "title": "…", "snippet": "…" } ] }
+```
+
+`complete: false` means: some parts were missing. `start` ends at a few hundred. Nobody reads page 50, and it would be expensive, since every part would have to deliver its best 500. Inside:
+
+```proto
+rpc Search(PartQuery) returns (PartResult);      // to every part, with a deadline
+```
+
+## The data
+
+```mermaid
+erDiagram
+  HOST ||--o{ URL : has
+  URL ||--o| PAGE : "was fetched as"
+  PAGE ||--o{ LINK : contains
+  HOST {
+    text name PK
+    text robots
+    int wait_ms
+    timestamptz next_fetch
+  }
+  URL {
+    bytes hash PK
+    text url
+    float importance
+    timestamptz next_fetch
+  }
+  PAGE {
+    bigint doc_id PK
+    bytes url_hash FK
+    bytes content_hash
+    text language
+  }
+  LINK {
+    bigint from_doc FK
+    bytes to_url
+    text words
+  }
+```
+
+URLs and hosts are in a [wide-column store](/learn/system-design/sql-or-nosql), key = host turned round (`com.example.www`), so that a site lies together. Pages are compressed in object storage. The index is made of **files that never change**: built, handed out, replaced. That makes copying and going back simple.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  W[The web] --> C[Collect] --> I[Index] --> A[Answer]
+  A --> U[User]
+```
+
+```mermaid Files lie between the three parts. If one stands still, the others go on with what they have.
+flowchart TD
+  F[(Frontier: what next?)] --> C[Fetchers]
+  C --> W[The web]
+  C --> P[(Pages)]
+  P -->|new links| F
+  P --> X[Index builders]
+  X --> S[(Index files)]
+  S --> L1[Part 1, 3 copies]
+  S --> L2[Part 2, 3 copies]
+  U[User] --> R[Root]
+  R --> H[(Answers, cached)]
+  R --> L1
+  R --> L2
+  class F look
+  class R look
+```
+
+## Inside
+
+```python
+import heapq
+
+class Frontier:
+    """What do we fetch next? Important pages first, but each host only every few seconds."""
+    def __init__(self, wait=2):
+        self.wait, self.pages, self.hosts, self.seen, self.free_at = wait, {}, [], set(), {}
+
+    def add(self, url, importance, now=0):
+        if url in self.seen:                                 # in real life: a Bloom filter, then the database
+            return
+        self.seen.add(url)
+        host = url.split("/")[2]
+        if not self.pages.get(host):
+            heapq.heappush(self.hosts, (max(now, self.free_at.get(host, 0)), host))
+        heapq.heappush(self.pages.setdefault(host, []), (-importance, url))
+
+    def next(self, now):
+        """The next page that may be fetched now, or None."""
+        if not self.hosts or self.hosts[0][0] > now:
+            return None
+        _, host = heapq.heappop(self.hosts)
+        _, url = heapq.heappop(self.pages[host])
+        self.free_at[host] = now + self.wait
+        if self.pages[host]:
+            heapq.heappush(self.hosts, (self.free_at[host], host))
+        return url
+
+def importance(links, rounds=50, d=0.85):
+    """The idea of PageRank: a page is important if important pages point to it."""
+    pages = set(links) | {t for ts in links.values() for t in ts}
+    rank = {p: 1 / len(pages) for p in pages}
+    for _ in range(rounds):
+        lost = sum(rank[p] for p in pages if not links.get(p))         # pages without links share with all
+        new = {p: (1 - d + d * lost) / len(pages) for p in pages}
+        for p, targets in links.items():
+            for t in targets:
+                new[t] += d * rank[p] / len(targets)
+        rank = new
+    return rank
+
+def merge(parts, n=10):
+    """Root: every part delivers its own best, sorted. We need only the best of the best."""
+    best = heapq.merge(*parts, key=lambda hit: -hit[0])
+    return [doc for (_, doc), _ in zip(best, range(n))]
+```
+
+## The hard parts
+
+### A polite crawler
+
+8,000 pages a second is easy, if they come from 100,000 hosts. If the queue is simply worked off, 5,000 pages from one small shop come one after another, and it goes down. So: **one queue for each host**, and a time at which it may be asked again. `robots.txt` is fetched beforehand and obeyed. If a site gets slower or says 429, wait longer.
+
+And there are traps: calendars with a "next month" that never ends. Against that, limits help: how many pages per host, how deep, and how many of them turned out to be the same.
+
+### Has it changed?
+
+Fetching everything every 30 days is wasteful. A news page changes every minute, a law text never. So keep for each page how often it was different, and choose the next date accordingly. `If-None-Match` saves the transfer when nothing's new.
+
+### Duplicates
+
+A third of the web is copies: the same text with other menus. A hash finds only exact ones. For similar ones: cut the text into groups of words, hash them, keep the smallest values (MinHash), and compare those. Only one of them gets into the index.
+
+### Split by page or by word?
+
+| | By document | By word |
+|---|---|---|
+| A part contains | All words of some pages | All pages for some words |
+| Question with 3 words | Asks **all** parts | Asks 3, but moves long lists between them |
+| Hot spots | None | "the" is on one machine |
+| New page | Changes one part | Changes hundreds |
+
+**By document** is what's normally done, although every question asks everyone.
+
+### The slowest of 400
+
+If each part takes longer than 100 ms once in a hundred, then with 400 parts practically **every** question meets a slow one. Three remedies from [The Tail at Scale](https://research.google/pubs/the-tail-at-scale/):
+
+- **Ask twice.** No answer after 20 ms (that's 5% of cases)? Ask the second copy too, and take the faster one.
+- **Close the door.** After 120 ms, answer with what's there, `complete: false`.
+- **Layers.** The best 5% of pages form a small index of their own. If it delivers enough good hits, the other 380 parts aren't even asked.
+
+### Ranking in stages
+
+1. In each part: [BM25](/learn/system-design/search-indexes) and importance, for all hits. Nanoseconds for each.
+2. Its best 100 with more signals: position of the words, age, language.
+3. At the root, the best 100 of all with a large model that really compares question and text.
+
+The expensive model never sees more than 100 pages. That's the reason it can be expensive.
+
+## When it grows
+
+- **10 times as many questions.** More copies of each part. And the cache: a good third of all questions have just been asked.
+- **100 times as many pages.** More parts, more layers. The first layer grows only slowly.
+- **Several regions.** Answering everywhere, with a complete copy of the index files. Collecting and building in one or two.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database of the frontier | No new pages | The index stays as it is. Nobody notices for hours |
+| Answer cache | 1.5 times the load | Reserve, smaller first layer |
+| Queue between the steps | News comes late | Files are still there |
+| One copy of a part | | The other two |
+| All copies of a part | 0.25% of the pages are missing | `complete: false` |
+| Root dies | One question | The browser asks again |
+| Slow part | | Ask twice, close the door |
+| Bad index file | Strange answers | Try it with 1% first. The old files are still there |
+| Big news | One question, a million times | Cache for 60 s, fresh index of its own |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Split | By document | By word | Simple, even | Every question asks all |
+| Index | Files that never change | Change in place | Easy to copy, check and go back | Fresh pages need a second small index |
+| Completeness | May be missing something | Wait for all | Speed | Rarely a missing hit |
+| Ranking | Three stages | One good model for all | 20 billion pages | A good page may drop out in stage 1 |
+| Crawling | Queue per host | One large queue | Politeness, no blocked fetchers | More complicated |
+
+## The final design
+
+```mermaid Preparing takes weeks, answering takes 143 milliseconds.
+flowchart TD
+  C[Collect, politely] --> P[(Pages)] --> B[Build] --> I[(Index files)]
+  I --> L[400 parts, 3 copies]
+  Q[Question] --> K[(Cache)] --> R[Root]
+  R --> L
+  L -->|best 100 of each| R
+  R --> M[Large model, 100 pages] --> A[10 results]
+  class R look
+```
+
+It fits because nearly all the work is done **before** the question comes. What's left is: ask everyone at once, wait only briefly, and think hard about the last hundred.
+
+<Note kind="trap" title="Common mistake: starting with Elasticsearch and stopping there">
+"I'd use Elasticsearch" is a good answer for a shop with ten million products. As an answer to the question of how search works, it's only the beginning. Explain what happens inside: cutting into words, lists, parts, merging, ranking.
+</Note>
+
+## Interview questions
+
+<Check q="How do you search while someone is still typing?">
+Suggestions are another, much smaller system: the most frequent questions of the last weeks as a [trie](/learn/dsa/tries) in memory, with the best ten already stored at each node. Answers within 20 ms, renewed every hour. Bad suggestions are filtered beforehand.
+</Check>
+<Check q="How do new pages get in within minutes, if index files never change?">
+By a second, small index in memory for the last hours. Each question asks both. Every hour, a new file is made from it. That's how [LSM trees](/learn/system-design/inside-a-database) work, too.
+</Check>
+<Check q="Why does the root need only 10 hits from each part to find the best 10 of all?">
+Because every one of the best 10 lies in some part, and is among the best 10 **there**. For ranking in stages you take more, since the order may still change.
+</Check>
+
+## Try it yourself
+
+1. Give `Frontier` 100 pages of one host and one of another. When is the other one's turn?
+2. Calculate: every part is slow in 1% of cases. In how many questions is at least one of 400 slow? And if you always take the faster of two?

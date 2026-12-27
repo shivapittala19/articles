@@ -1,0 +1,273 @@
+---
+title: Design a real-time analytics system
+summary: Two million events a second go in. "How many people from Pune in the last 30 minutes?" comes out, in under a second.
+goals: ["Explain why column stores answer such questions a hundred times faster", "Decide what's calculated beforehand and what on demand", "Count different people without remembering them all"]
+needs: [kafka, stream-processing, time-series, estimation]
+cover: { viz: flows/groups, step: 3 }
+checked: 2026-12-28
+takeaways: ["Accept first, in a log. Think later. Then no event is lost, and every mistake can be recalculated.", "Columns, sorted, compressed: reading 2 of 50 columns is the whole trick.", "Exact counts of different people are expensive. Nearly exact ones cost some kilobytes."]
+related: [logging-platform, stream-processing, time-series, search-engine]
+sources: [["ClickHouse: Why is ClickHouse so fast?", "https://clickhouse.com/docs/concepts/why-clickhouse-is-so-fast"], ["Flajolet and others: HyperLogLog", "https://algo.inria.fr/flajolet/Publications/FlFuGaMe07.pdf"], ["Cloudflare: HTTP Analytics for 6M requests per second using ClickHouse", "https://blog.cloudflare.com/http-analytics-for-6m-requests-per-second-using-clickhouse/"], ["Apache Parquet: File format", "https://parquet.apache.org/docs/file-format/"]]
+---
+Our own design, similar in purpose to Google Analytics or Mixpanel. How those look inside isn't claimed here.
+
+## What are we building?
+
+Websites and apps send events: "page opened", "bought". Their owners look at a dashboard: how many now, from where, with which device, and how many of those who saw the product have bought it. **Key uses:** send events, live figures, any filters, funnels, reports by day.
+
+The questions aren't known beforehand. That's the difference to a [time-series database](/learn/system-design/time-series), which stores finished measurements.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Accept events | Always, also when everything behind is down |
+| Be fresh | Visible after 10 s |
+| Answer | 95% within 1 s, over 30 days |
+| Be right | Live ±1%, yesterday's figures exact |
+| Separate customers | Strictly |
+| Forget people on request | Within 30 days |
+
+## The numbers
+
+<Estimate ask={[["events", "Events a day", "50B"], ["raw", "An event as JSON", "1 KB", "bytes"], ["col", "The same in columns, compressed", "50", "bytes"], ["days", "Days with every detail", "90"], ["scan", "Rows one core reads a second", "100M"], ["cust", "Events of a large customer in 30 days", "20B"]]} work={[["eps", "Events a second", "events / 86400", "a second"], ["peak", "At the peak, 3 times that", "eps * 3", "a second"], ["net", "Coming in then", "peak * raw", "bytes a second"], ["json", "As JSON, 90 days", "events * raw * days", "bytes"], ["store", "In columns, 90 days, 2 copies", "events * col * days * 2", "bytes"], ["secs", "Core seconds to read the large customer once", "cust / scan"]]} />
+
+**What it tells us:** 4.5 PB become 450 TB, simply through another arrangement. And a question about the large customer costs 200 core seconds. On 200 cores that's one second. It works, but not for a dashboard that a thousand people have open. Those figures need to be **ready**.
+
+## The API
+
+```http
+POST /v1/events            202, always quick. Up to 500 at once, compressed
+     [ { "id": "01J…", "at": 1766900000123, "name": "buy", "user": "u9", "props": { "city": "Pune", "paise": 49900 } } ]
+
+POST /v1/query
+     { "from": "-30m", "measure": "unique(user)", "filter": { "city": "Pune" }, "by": "minute" }
+200  { "rows": […], "exact": false, "until": "10:41:52" }
+```
+
+`id` is created on the device, so repeats can be recognised. `until` says honestly how fresh the figures are. A key in the page allows writing only, never reading.
+
+## The data
+
+```mermaid
+erDiagram
+  CUSTOMER ||--o{ EVENT : sends
+  CUSTOMER ||--o{ BY_MINUTE : "is summed up in"
+  EVENT {
+    int customer_id
+    datetime at
+    text name
+    bigint user_hash
+    text city
+    text device
+    int paise
+    map props
+  }
+  BY_MINUTE {
+    int customer_id
+    datetime minute
+    text name
+    text city
+    bigint events
+    bytes people_sketch
+  }
+```
+
+```sql
+CREATE TABLE event ( … ) ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMMDD(at)                       -- old days are dropped as a whole
+ORDER BY (customer_id, name, at, id);             -- this order IS the index
+```
+
+ClickHouse here. Druid, Pinot and BigQuery work on the same principle. **No** single index for each column, only the order. Customer first, because every question has one. Accounts and dashboards are in PostgreSQL, as everywhere.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  A[Apps] --> K[Kafka] --> C[(Column store)]
+  C --> D[Dashboard]
+```
+
+```mermaid The log in the middle keeps everything apart. Raw events also go to cheap storage, for ever.
+flowchart TD
+  A[Apps and websites] --> E[Collectors at the edge]
+  E --> K[Kafka, 3 days]
+  K --> P[Clean up: check, place, device]
+  P --> K2[Kafka, clean]
+  K2 --> C[(Column store, 90 days)]
+  K --> S[(Raw as Parquet)]
+  C --> M[(Sums by minute)]
+  Q[Query service] --> M
+  Q --> C
+  D[Dashboard] --> Q
+  class K look
+  class C done
+```
+
+- **Collectors** do as little as possible: check the key, put it into Kafka, answer 202. No database. So they hardly ever fail.
+- **Clean up**: city from the address (then throw the address away), device from the browser's name, remove programs.
+- **Query service**: is there a ready sum? Otherwise the raw events, with limits for each customer.
+
+## Inside
+
+```python
+import hashlib, math
+
+class Columns:
+    """A tiny column store. Each column is a list of its own, cut into blocks that know their smallest and largest value."""
+    def __init__(self, names, block=1000):
+        self.data, self.block, self.read = {n: [] for n in names}, block, 0
+
+    def load(self, rows, order):
+        for row in sorted(rows, key=lambda r: tuple(r[c] for c in order)):
+            for n in self.data:
+                self.data[n].append(row[n])
+        first = self.data[order[0]]
+        self.edges = [(first[i], first[min(i + self.block, len(first)) - 1]) for i in range(0, len(first), self.block)]
+        self.first = order[0]
+
+    def sum(self, column, where, value):
+        """Touches only two columns, and only the blocks in which the value can occur."""
+        total = 0
+        for b, (low, high) in enumerate(self.edges):
+            if where == self.first and not low <= value <= high:
+                continue
+            part = slice(b * self.block, (b + 1) * self.block)
+            keys, values = self.data[where][part], self.data[column][part]
+            self.read += len(keys) + len(values)
+            total += sum(v for k, v in zip(keys, values) if k == value)
+        return total
+
+class People:
+    """HyperLogLog: about how many different ones? 4,096 small numbers, however many people."""
+    def __init__(self, bits=12):
+        self.bits, self.top = bits, [0] * (1 << bits)
+
+    def add(self, person):
+        h = int.from_bytes(hashlib.blake2b(str(person).encode(), digest_size=8).digest(), "big")
+        slot, rest = h >> (64 - self.bits), h & ((1 << (64 - self.bits)) - 1)
+        zeros = (64 - self.bits) - rest.bit_length() + 1             # the more zeros in front, the rarer
+        self.top[slot] = max(self.top[slot], zeros)
+
+    def count(self):
+        m = len(self.top)
+        guess = 0.7213 / (1 + 1.079 / m) * m * m / sum(2.0 ** -t for t in self.top)
+        empty = self.top.count(0)
+        return round(m * math.log(m / empty) if guess <= 2.5 * m and empty else guess)
+
+    def merge(self, other):
+        """60 minutes together make an hour. Ordinary counts can't do that."""
+        both = People(self.bits)
+        both.top = [max(a, b) for a, b in zip(self.top, other.top)]
+        return both
+```
+
+## The hard parts
+
+### Why columns?
+
+An ordinary database stores rows. "Sum of `paise` for Pune" reads **all 50** fields of each row, to use two of them. If each column is a file of its own, two of 50 are read: 25 times less. In addition:
+
+- Similar things lie next to each other: "Pune, Pune, Pune, Pune". That compresses 10 to 20 times.
+- They're sorted. Each block of 8,192 rows notes its smallest value. Blocks that can't match are skipped.
+- The processor calculates on 8 or 16 numbers at once.
+
+What it's bad at: fetching a single row, changing a row. For that there's [PostgreSQL](/learn/system-design/sql-or-nosql).
+
+### Many small writes are poison
+
+Each insert makes a file for every column. 2 million single inserts a second would produce mountains of tiny files that have to be merged. So collect: 100,000 rows or one second, whichever comes first. Kafka in front makes that easy.
+
+### How many different people?
+
+Asha at 10:01 and Asha at 10:40 is **one** person in the hour. So you can't add up minutes. Exactly, you'd have to remember all ids: 100 million people × 8 bytes, for each filter.
+
+HyperLogLog is a clever estimate: hash each person, and look at how many zeros the hash begins with. Whoever has seen ten zeros in a row has probably seen about a thousand different ones. With 4,096 such counters (3 KB), the error is about 1.6%. And two of them can be **combined**, so the minutes make an hour, a day, a month.
+
+### Late and double
+
+Phones in tunnels send an hour later. So each event keeps **its own** time, and sums for the last days are calculated again when latecomers arrive ([watermarks](/learn/system-design/stream-processing)). Doubles by repeating are removed by `id`. For live figures, both are ignored. Yesterday's are calculated once more at night from the raw events, exactly. That explains the two promises in the requirements.
+
+### Ready or on demand?
+
+| Question | Where |
+|---|---|
+| The ten figures on the start page | Sums by minute, ready |
+| With one or two common filters | Also: city, device, country |
+| Any combination of 20 properties | Raw events. There'd be millions of combinations |
+| Three years back | Sums by day |
+
+Start with raw events only. Look at what people really ask, and prepare that.
+
+### One customer with half of all events
+
+Divided by customer, one machine would melt. So distribute by a hash of `(customer, user)`: the large one spreads over all machines, and all events of one person still lie together, which is what funnels need. And every customer gets a limit on how much may be read at the same time.
+
+## When it grows
+
+- **10 times.** More partitions and shards. Collectors don't care.
+- **100 times.** Keep only samples for the very largest: one **person** in ten, with all their events, and multiply. For millions, that's exact to 0.1%.
+- **Several regions.** Collect near the people, store where the law requires. Questions across regions add up sketches, not events.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Column store | No figures | Kafka keeps three days. Catch up afterwards |
+| Ready sums | Slower | Calculate from raw events, for a few |
+| Kafka | Nothing is accepted | Collectors write to their own disk for minutes, devices send again |
+| Clean-up program has a bug | Wrong figures | Set the position back, calculate again. That's what raw data is for |
+| Network cut | | Each region collects for itself |
+| A query without a filter | Everything gets slow | Limits for time and rows for each question |
+| The place lookup is slow | Lag | City empty, filled in later |
+| Black Friday | 10 times as much | Freshness falls from 10 s to minutes. Nothing's lost |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Store | Columns | Rows, or search engine | Reads 2 of 50, 20 times smaller | No changing of single rows |
+| Acceptance | Log first | Straight into the store | Never lose anything, calculate again | Some seconds, one more system |
+| People | Sketch, exact at night | Always exact | 3 KB instead of 800 MB | ±1.6% live |
+| Sums | Few ready ones, otherwise raw | Everything beforehand | Nobody knows the questions | Some answers take a second |
+| Forgetting | People as a hash with a key per person | Rewrite files | Delete the key, and the events have no owner any more | Key management |
+
+For a small product: a table in PostgreSQL partitioned by day carries 50 million events a month. After that, one ClickHouse machine, for a very long time.
+
+## The final design
+
+```mermaid Accept, keep, sort into columns, sum up what's asked for often.
+flowchart TD
+  A[Events] --> K[Kafka: the truth for 3 days]
+  K --> R[(Raw, cheap, for ever)]
+  K --> C[(Columns, sorted by customer)]
+  C --> M[(Sums and sketches by minute)]
+  M --> D[Dashboard: ready]
+  C --> D2[Own questions: 1 s]
+  class K look
+  class C done
+```
+
+It fits because accepting and answering have nothing to do with each other. The one must never fail, the other may be late. A log between them gives each its own speed.
+
+<Note kind="trap" title="Common mistake: counting distinct people by adding">
+Monday 1,000, Tuesday 1,000, so 2,000 this week? Only if nobody came twice. Different people can't be added up. Either store sketches that can be merged, or count again over the whole time.
+</Note>
+
+## Interview questions
+
+<Check q="Why Kafka, and not straight into ClickHouse?">
+Because of the size of the inserts, the peaks, and repairs. If the store is down or a program wrote nonsense, you read again from the log. And other consumers (fraud, recommendations) can join without anybody else changing anything.
+</Check>
+<Check q="How would you calculate a funnel: seen, then in the cart, then bought?">
+Sort the events of each person by time and walk through: how far did they get? Since all events of a person lie on one machine, each calculates its share alone, and the numbers may be added, as nobody appears twice.
+</Check>
+<Check q="The live figure says 10,230, tomorrow it says 10,391. The customer complains. What do you say?">
+Live figures lack latecomers and use an estimate. Say so in the interface ("provisional"), and mark when a day is final. Never change finished days silently.
+</Check>
+
+## Try it yourself
+
+1. Load a million rows into `Columns` sorted by customer, and sum up for one. How many values were read? Then sort by time instead.
+2. Give `People` 100,000 different names, each three times. How far off is it? Merge two halves.

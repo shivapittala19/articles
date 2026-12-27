@@ -1,0 +1,278 @@
+---
+title: Design a multiplayer game backend
+summary: Ten players, 60 pictures a second, a line with 80 ms of delay, and everybody should feel as if they were alone.
+goals: ["Explain why the server decides and the client may guess", "Hide the delay with prediction, rewinding and interpolation", "Run thousands of short-lived game servers and fill them with fitting players"]
+needs: [tcp-and-udp, realtime, clocks, estimation]
+cover: { viz: wires/handshake, step: 2 }
+checked: 2026-12-28
+takeaways: ["Players send what they press, never where they are. The server calculates what's true.", "Delay can't be removed, only hidden: predict yourself, show others a little in the past.", "The match lives in the memory of one process. Only its result is stored."]
+related: [tcp-and-udp, realtime, ride-hailing, ticket-booking]
+sources: [["Valve: Source Multiplayer Networking", "https://developer.valvesoftware.com/wiki/Source_Multiplayer_Networking"], ["Gabriel Gambetta: Fast-Paced Multiplayer", "https://www.gabrielgambetta.com/client-server-game-architecture.html"], ["Glenn Fiedler: UDP vs. TCP", "https://gafferongames.com/post/udp_vs_tcp/"], ["Agones: Game servers on Kubernetes", "https://agones.dev/site/docs/overview/"]]
+---
+## What are we building?
+
+A quick shooting game for ten players in each match, 15 minutes long. **Key uses:** log in, find a match, play, store the result, ranking, friends.
+
+It's the only one of our twenty systems in which **10 ms** make a difference. Here, no cache helps and no queue. Light in a cable needs about 100 ms from Mumbai to New York and back, at the very least, and no money in the world changes that.
+
+For games in turns (chess, cards), you need none of this: a [WebSocket](/learn/system-design/realtime) and a table are sufficient.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| React to your own keys | At once, in the same picture |
+| Show the others | Smoothly, about 100 ms behind |
+| Delay to the server | Under 60 ms for most |
+| Be fair | Nobody can cheat by changing the program |
+| Find a match | Within 30 s, with similar opponents |
+| Not lose results | Once the match is over |
+
+## The numbers
+
+<Estimate ask={[["players", "Playing at the same time", "2M"], ["per", "Players in each match", "10"], ["tick", "Steps a second on the server", "60"], ["snap", "Updates a second to each player", "30"], ["bytes", "Size of an update, only the differences", "400", "bytes"], ["core", "Matches on one processor core", "2"], ["mins", "Minutes for each match", "15"]]} work={[["matches", "Matches at the same time", "players / per"], ["cores", "Processor cores", "matches / core"], ["one", "To each player", "snap * bytes", "bytes a second"], ["out", "Going out altogether", "players * one", "bytes a second"], ["ends", "Matches that end, a second", "matches / (mins * 60)", "a second"], ["budget", "Milliseconds for each step", "1000 / tick"]]} />
+
+**What it tells us:** 200,000 processes, each with 16.7 ms for a step. That's a problem of **computing power and place**, not of storage. The database sees only 222 results a second.
+
+## The API
+
+```http
+POST /v1/queue               { "mode": "5v5", "pings": { "mumbai": 22, "singapore": 71 } }   → ticket
+GET  /v1/queue/t91           { "match": "m5", "server": "203.0.113.7:7801", "key": "…" }
+
+UDP  → { "n": 4411, "tick": 90210, "keys": "W+fire", "look": 113.5 }        60 a second
+UDP  ← { "tick": 90213, "seen": 4411, "changes": [ … ] }                    30 a second
+
+POST /internal/matches/m5/result    { "id": "m5", "winner": "red", "stats": […] }     from the game server
+```
+
+Everything around the match is ordinary HTTP. Only the match itself speaks UDP, encrypted with the key from the matchmaker.
+
+## The data
+
+```mermaid
+erDiagram
+  PLAYER ||--o{ MATCH_PLAYER : "took part"
+  MATCH ||--|{ MATCH_PLAYER : had
+  PLAYER ||--o{ ITEM : owns
+  PLAYER {
+    bigint id PK
+    text name UK
+    int rating
+    text region
+  }
+  MATCH {
+    text id PK
+    text mode
+    text winner
+    timestamptz ended
+  }
+  MATCH_PLAYER {
+    text match_id PK
+    bigint player_id PK
+    int kills
+    int rating_change
+  }
+  ITEM {
+    bigint player_id FK
+    int kind
+    text bought_with UK
+  }
+```
+
+PostgreSQL, sharded by player. The primary key on `match_id` makes sure that a result reported twice counts once. The ranking is a [sorted set](/learn/system-design/redis-inside) in Redis, which can be rebuilt from the table. And the match itself? **Isn't stored at all** while it's running.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  P[10 players] <-->|UDP| G[Game server, in memory]
+  G -->|at the end| D[(Result)]
+```
+
+```mermaid Left: a normal web backend. Right: processes that live for 15 minutes.
+flowchart TD
+  P[Player] -->|HTTP| A[API]
+  A --> M[Matchmaker]
+  M --> F[Fleet: free servers]
+  F --> S1[Match m5]
+  F --> S2[Match m6]
+  P <-->|UDP| S1
+  S1 -->|result| K[Queue]
+  K --> D[(Players, matches)]
+  A --> D
+  class S1 look
+```
+
+## Inside
+
+Three ideas belong together. The server calculates the truth. The client **predicts** its own movement and corrects itself. And the server **rewinds** for a shot, to what the player saw.
+
+```python
+SPEED = 5
+
+def step(x, key):
+    """The same rule on both sides. That's what makes predicting possible."""
+    return x + {"right": SPEED, "left": -SPEED}.get(key, 0)
+
+class Server:
+    def __init__(self):
+        self.x, self.last, self.past, self.tick = {}, {}, {}, 0
+
+    def input(self, who, n, key):
+        """Only keys come in, never positions. Doubles and old ones are ignored."""
+        if n > self.last.get(who, 0):
+            self.x[who] = step(self.x.get(who, 0), key)
+            self.last[who] = n
+
+    def end_tick(self):
+        self.tick += 1
+        self.past[self.tick] = dict(self.x)
+        self.past.pop(self.tick - 60, None)                    # one second of history is enough
+        return self.tick
+
+    def shot(self, target, aimed_at, seen_tick, width=2):
+        """Was the target there, at the time the shooter saw it?"""
+        seen_tick = max(seen_tick, self.tick - 12)             # at most 200 ms back
+        where = self.past.get(seen_tick, {}).get(target)
+        return where is not None and abs(where - aimed_at) <= width
+
+class Client:
+    def __init__(self, who):
+        self.who, self.x, self.n, self.open = who, 0, 0, []
+
+    def press(self, key):
+        """Move at once, and remember what the server hasn't confirmed yet."""
+        self.n += 1
+        self.open.append((self.n, key))
+        self.x = step(self.x, key)
+        return self.n, key
+
+    def update(self, x, seen):
+        """Truth from the server, plus everything pressed since then."""
+        self.open = [(n, k) for n, k in self.open if n > seen]
+        self.x = x
+        for _, key in self.open:
+            self.x = step(self.x, key)
+
+def between(a, b, share):
+    """Others are drawn between two known positions, so they glide instead of jumping."""
+    return a + (b - a) * share
+```
+
+And matchmaking: similar strength, but not for ever.
+
+```python
+def find_match(waiting, now, size=10):
+    """waiting: (since, rating, name). The longer someone waits, the wider we search."""
+    for since, rating, _ in sorted(waiting):                   # longest waiting first
+        width = 50 + 10 * (now - since)
+        near = sorted((w for w in waiting if abs(w[1] - rating) <= width), key=lambda w: abs(w[1] - rating))
+        if len(near) >= size:
+            return [name for _, _, name in near[:size]]
+    return None
+
+def new_rating(mine, theirs, won, k=32):
+    """Elo: winning against someone stronger brings more."""
+    expected = 1 / (1 + 10 ** ((theirs - mine) / 400))
+    return round(mine + k * (won - expected))
+```
+
+## The hard parts
+
+### Who decides?
+
+If the client says "I'm at position 500", somebody will write a program that's always where it wants to be. So clients send **keys**. The server calculates walls, speed and hits. The client is only a window with a keyboard. Whatever somebody does to it, they can't run faster than the rules allow.
+
+### Hiding 80 ms
+
+| Without the trick | With it |
+|---|---|
+| You press "right" and move 80 ms later. It feels like rubber | **Prediction:** move at once, correct later |
+| The answer contradicts you, and you jump | **Replay:** take the server's position, apply all unconfirmed keys again |
+| Others jump 30 times a second | **Interpolation:** draw them 100 ms in the past, gliding between two known points |
+| You hit someone who's long since gone | **Rewinding:** the server checks where the target was when you saw it |
+
+The last has a price: someone has already run behind a wall, and dies anyway, because he was still visible on the shooter's screen. One of the two has to suffer from the delay. That's why it's limited to 200 ms. Valve [explains](https://developer.valvesoftware.com/wiki/Source_Multiplayer_Networking) all four methods with pictures.
+
+### Why UDP?
+
+A lost packet with TCP holds up everything after it. But a position from 50 ms ago is worthless once a newer one is there. So: UDP, and no repeating. Important things (a goal, a purchase) get a number and are repeated by ourselves until they're confirmed. Keys are sent with the last three attached, so a single loss does no harm. In browsers, WebRTC or [WebTransport](/learn/system-design/http-versions) offers the same.
+
+### Only what's necessary
+
+A full state for ten players, bullets and doors has 10 KB. 30 times a second, that's a lot for a phone. So: only what has **changed** since the last confirmed state, small numbers instead of floats, and only what the player **can see**. The last also stops cheats that make walls transparent. What was never sent can't be shown.
+
+### 200,000 processes
+
+A match is a process with memory of its own. It can't be moved or served by two machines. So the ordinary way of [replacing servers](/learn/system-design/zero-downtime) doesn't work:
+
+- Always hold a few hundred warm servers ready. Starting takes 20 seconds, nobody wants to wait for that.
+- Never stop a machine on which people are playing. Mark it "no new matches", and wait 15 minutes. [Agones](https://agones.dev/site/docs/overview/) does precisely that on Kubernetes.
+- In 20 cities, not in 3 regions. Ping decides.
+
+## When it grows
+
+- **10 times.** More machines. Matches have nothing to do with each other: the ideal case.
+- **100 players in a match** instead of 10. That's the hard direction. Everyone sees everyone: 100 × 100. Divide the map into fields, send only near ones, fewer updates for distant ones.
+- **Several regions.** Matches run near the players. Accounts and purchases have one home. If friends from two continents play together, choose the middle, and nobody's happy.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database | No log-in, no new matches | Running ones go on. Results wait in the queue |
+| Redis with the ranking | No list | Rebuild from the table |
+| Queue | Results come later | Server keeps them until it's confirmed |
+| Network cut to a city | Its matches break | Others offered, nobody loses rating |
+| A match server crashes | Ten people are thrown out | Match doesn't count. Copying it live costs too much |
+| A player's line fails | | A minute to come back, a computer plays for him |
+| Server too slow | Steps take longer than 16.7 ms, everything stutters | Fewer matches for each machine, alarm at 12 ms |
+| New season | 5 times as many at once | [Waiting room](/learn/system-design/ticket-booking), machines started beforehand |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Who's right | The server | One of the players, or all together | Cheating, clear truth | Servers, delay |
+| Transport | UDP | TCP or WebSocket | The latest counts, not all | Doing repeats and order ourselves |
+| State | In the memory of one process | Redis, shared | 60 steps a second | A crash ends the match |
+| Machines | Many places, many small ones | A few regions | Ping | Expensive, harder to fill |
+| Match quality | Wider after waiting | Always exact | Nobody waits for five minutes | Sometimes uneven matches |
+
+Another way, common in strategy and fighting games: only the keys are exchanged, and every machine calculates the same world. Very little data, but everything has to be calculated exactly the same everywhere.
+
+## The final design
+
+```mermaid Three times at once: you see yourself now, the others a moment ago. The server connects the two.
+flowchart TD
+  K[Key pressed] --> C[Client: move at once]
+  K -->|UDP| S[Server: 60 steps a second]
+  S -->|truth and last key seen| C
+  S --> H[(One second of history, for shots)]
+  S -->|at the end| R[(Result, once)]
+  class S look
+```
+
+It fits because it doesn't fight the delay where it can't be won, but distributes it: none for your own movements, a little for those of others, and the server remembers enough to be fair.
+
+<Note kind="trap" title="Common mistake: positions through the database">
+"Each player writes their position, and all read it." 60 times a second, for two million players. Even Redis would be the wrong place: the network trip alone takes a good part of the 16 ms. What changes this quickly lives in the memory of the process that calculates it.
+</Note>
+
+## Interview questions
+
+<Check q="You predict that you walk on, but the server says there was a wall. What does the player see?">
+He's set back a little. To make it less noticeable, the correction is spread over some pictures. It's rare, since both sides use the same rules. It happens above all when **others** are in the way.
+</Check>
+<Check q="Why not simply 120 steps a second?">
+Twice the computing power, twice the data, and a gain of at most 8 ms. For professional shooters some do it. For most games, a server that's 20 ms closer brings more.
+</Check>
+<Check q="How do you recognise cheats that aim by themselves?">
+Not at the protocol: they only send allowed keys. But by statistics: reaction times no human has, aim that never trembles. That runs [afterwards](/learn/system-design/stream-processing), across many matches, and people check before anyone is banned.
+</Check>
+
+## Try it yourself
+
+1. Let a `Client` press ten keys, deliver them to the `Server` with a delay of four, and compare the two positions at each moment. Do they agree in the end?
+2. Let a target move and shoot at where it was 6 ticks ago. And 30 ticks ago?
