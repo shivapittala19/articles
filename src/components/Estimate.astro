@@ -1,0 +1,40 @@
+---
+/** Back-of-the-envelope sums that readers can change. See src/viz/estimate.ts for the format. */
+import { read, solve, write, type Ask, type Step } from "@/viz/estimate.ts";
+interface Props { ask: Ask[]; work: Step[]; grow?: boolean }
+const { ask, work, grow = true } = Astro.props;
+const out = solve(ask, work, ask.map((a) => read(a[2])));
+const uid = ask.map((a) => a[0]).join("") + work.length;
+---
+<section class="estimate" data-estimate={JSON.stringify({ ask, work })} data-pagefind-ignore>
+  <p class="est-head">Assumptions<span>Change any of them</span></p>
+  <div class="est-ask">
+    {ask.map(([id, name, value, unit]) => <label for={`${uid}-${id}`}>{name}<span class="est-in"><input id={`${uid}-${id}`} value={value} inputmode="text" autocomplete="off" spellcheck="false" /><i>{unit?.startsWith("bytes") ? unit.slice(5) : unit}</i></span></label>)}
+  </div>
+  {grow && <div class="est-grow"><span>Traffic</span><div class="clouds" role="group" aria-label="Traffic">{[1, 10, 100].map((g) => <button type="button" data-grow={g} aria-pressed={String(g === 1)}>{g === 1 ? "Now" : `${g} times`}</button>)}</div></div>}
+  <ol class="est-work" aria-live="polite">
+    {work.map(([, name], i) => <li><span>{name}</span><code>{out[i].shown}</code><b>{out[i].text}</b></li>)}
+  </ol>
+</section>
+<script>
+  import { read, solve } from "@/viz/estimate.ts";
+  document.querySelectorAll<HTMLElement>("[data-estimate]").forEach((el) => {
+    const { ask, work } = JSON.parse(el.dataset.estimate!), inputs = [...el.querySelectorAll("input")], rows = [...el.querySelectorAll("li")];
+    const update = () => {
+      const values = inputs.map((i) => read(i.value));
+      inputs.forEach((i, k) => i.toggleAttribute("aria-invalid", Number.isNaN(values[k])));
+      if (values.some(Number.isNaN)) return;
+      solve(ask, work, values).forEach((r, i) => { rows[i].querySelector("code")!.textContent = r.shown; rows[i].querySelector("b")!.textContent = r.text; });
+    };
+    let base = inputs[0].value;
+    const grow = [...el.querySelectorAll<HTMLElement>("[data-grow]")];
+    const press = (g: string) => grow.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.grow === g)));
+    inputs.forEach((i, k) => i.addEventListener("input", () => { if (!k) { base = i.value; press("1"); } update(); }));
+    grow.forEach((b) => b.addEventListener("click", () => {
+      const [, n, unit] = base.match(/^\s*([\d.,]+)\s*(.*)$/) ?? [];
+      if (!n) return;
+      inputs[0].value = +b.dataset.grow! === 1 ? base : `${+(+n.replace(/,/g, "") * +b.dataset.grow!).toPrecision(6)}${unit}`;
+      press(b.dataset.grow!); update();
+    }));
+  });
+</script>

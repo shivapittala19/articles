@@ -1,0 +1,12 @@
+---
+/** A Mermaid diagram. In a page, write a ```mermaid block; the words after "mermaid" become the caption. */
+import { diagram } from "@/viz/mermaid.ts";
+import { rich } from "@/viz/draw.ts";
+interface Props { text: string; caption?: string }
+const { text, caption } = Astro.props;
+const { svg, width } = diagram(text);
+---
+<figure class="fig diagram" data-pagefind-ignore>
+  <div class="scroll" role="img" aria-label={caption ?? "Diagram"} tabindex={width > 440 ? "0" : undefined} set:html={svg} />
+  {caption && <figcaption set:html={rich(caption)} />}
+</figure>

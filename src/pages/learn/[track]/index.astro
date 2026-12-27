@@ -4,6 +4,7 @@ import Thumb from "@/components/Thumb.astro";
 import Legend from "@/components/Legend.astro";
 import Clouds from "@/components/Clouds.astro";
 import Icon from "@/components/Icon.astro";
+import { icon } from "@/viz/draw.ts";
 import { getTracks, type Track } from "@/content";
 export const getStaticPaths = async () => (await getTracks()).map((track) => ({ params: { track: track.id }, props: { track } }));
 const { track } = Astro.props as { track: Track };
@@ -39,7 +40,7 @@ const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.l
           {p.lessons.map((l) => (
             <li data-lesson={l.url}>
               <a href={l.url}>
-                {l.entry.data.cover ? <Thumb {...l.entry.data.cover} /> : <span class="thumb blank"></span>}
+                {l.entry.data.cover ? <Thumb {...l.entry.data.cover} /> : <span class="thumb pic" aria-hidden="true" set:html={icon(l.entry.data.icon)} />}
                 <span class="what"><strong>{l.title}</strong><span>{l.summary}</span></span>
                 <Icon name="check" size={18} />
               </a>

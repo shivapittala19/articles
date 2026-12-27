@@ -114,6 +114,8 @@ const icons: Record<Icon, string> = {
   cache: "M1-7-5 1H0l-1 6 6-8H0Z",
   gate: "M-7 6v-9L0-7l7 4v9M-3 6V0h6v6",
 };
+/** One icon by itself, for lists. */
+export const icon = (name = "box") => `<svg viewBox="-9 -9 18 18" width="40" height="40"><path d="${icons[name as Icon] ?? icons.box}"/></svg>`;
 const H = 25;
 function system(b: System) {
   const at = new Map(b.parts.map((p) => [p.id, p]));

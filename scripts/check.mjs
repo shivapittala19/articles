@@ -1,9 +1,10 @@
 // Runs every animation, and checks that links between pages lead somewhere.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { draw, lanesOf } from "../src/viz/draw.ts";
+import { diagram } from "../src/viz/mermaid.ts";
 import { parse } from "../src/viz/types.ts";
 
-let bad = 0;
+let bad = 0, diagrams = 0;
 const fail = (msg) => (bad++, console.error(msg));
 const names = new Set();
 for (const f of readdirSync("src/viz/algos")) {
@@ -34,7 +35,16 @@ for (const p of pages) {
 for (const p of pages) {
   const text = readFileSync(`content/${p}`, "utf8");
   for (const [, to] of text.matchAll(/\]\((\/[^)#\s]*)/g)) if (!urls.has(to) && !existsSync(`public${to}`) && !existsSync(`content${to}/track.yaml`)) fail(`${p}: links to ${to}, which doesn't exist`);
+  for (const [, d] of text.matchAll(/^```mermaid.*\n([\s\S]*?)^```/gm)) {
+    diagrams++;
+    try {
+      const { svg, width } = diagram(d);
+      if (width > 560) fail(`${p}: a diagram is ${width} wide, which is hard to read on a phone: ${d.split("\n").slice(0, 2).join(" ")}`);
+      const ids = new Set([...d.matchAll(/^\s*class ([\w,]+) /gm)].flatMap((m) => m[1].split(",")));
+      for (const id of ids) if (!svg.includes(`data-id="${id}"`)) fail(`${p}: a diagram colours "${id}", which isn't in it`);
+    } catch (e) { fail(`${p}: a diagram can't be drawn: ${e.message}`); }
+  }
   for (const [, v] of text.matchAll(/(?:<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
 }
-console.log(`${names.size} animations and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);
+console.log(`${names.size} animations, ${diagrams} diagrams and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);
 process.exit(bad ? 1 : 0);

@@ -1,0 +1,6 @@
+---
+/** When to reach for something, and when to leave it alone. */
+import Trade from "./Trade.astro";
+interface Props { yes: string[]; no: string[] }
+---
+<Trade gain={Astro.props.yes} cost={Astro.props.no} gains="Use it when" costs="Leave it when" />

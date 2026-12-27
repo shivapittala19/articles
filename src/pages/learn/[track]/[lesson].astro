@@ -5,6 +5,7 @@ import Icon from "@/components/Icon.astro";
 import Problems from "@/components/Problems.astro";
 import { components } from "@/components/mdx";
 import { day, getTracks, type Lesson, type Track } from "@/content";
+import { rich } from "@/viz/draw.ts";
 import { site } from "@/site";
 
 export async function getStaticPaths() {
@@ -12,32 +13,43 @@ export async function getStaticPaths() {
 }
 const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
 const { Content, headings } = await render(lesson.entry);
-const { problems, needs, checked } = lesson.entry.data;
+const { problems, needs, checked, goals, takeaways, related, sources } = lesson.entry.data;
 const part = track.parts.find((p) => p.id === lesson.part)!;
 const before = needs.map((n) => {
   const found = track.lessons.find((l) => l.slug === n);
   if (!found) throw new Error(`${lesson.entry.id} needs "${n}", which is not a lesson in this track.`);
   return found;
 });
+const tracks = await getTracks();
+const more = related.map((r) => {
+  const [t, slug] = r.includes("/") ? r.split("/") : [track.id, r];
+  const found = tracks.find((x) => x.id === t)?.lessons.find((l) => l.slug === slug);
+  if (!found) throw new Error(`${lesson.entry.id} is related to "${r}", which doesn't exist.`);
+  return found;
+});
 const next = track.lessons[i + 1], prev = track.lessons[i - 1];
-const all = problems.length ? [...headings, { depth: 2, slug: "practice", text: "Practice" }] : headings;
+const all = [...headings, ...(takeaways.length ? [{ depth: 2, slug: "remember", text: "Remember" }] : []), ...(problems.length ? [{ depth: 2, slug: "practice", text: "Practice" }] : []), ...(sources.length ? [{ depth: 2, slug: "sources", text: "Sources" }] : [])];
+const long = track.lessons.length > 40;
 ---
 <Reading title={lesson.title} summary={lesson.summary} headings={all} crumbs={[{ href: "/learn", label: "Learn" }, { href: track.url, label: track.title }]} source={`${site.repo}/blob/main/content/learn/${lesson.entry.id}.mdx`}>
   <nav slot="side" aria-label={track.title}>
     {track.parts.map((p) => (
-      <div>
-        <p>{p.title}</p>
+      <details open={!long || p.id === lesson.part}>
+        <summary>{p.title}</summary>
         <ol>{p.lessons.map((l) => <li data-lesson={l.url}><a href={l.url} aria-current={l === lesson ? "page" : undefined}>{l.title}<Icon name="check" size={15} /></a></li>)}</ol>
-      </div>
+      </details>
     ))}
   </nav>
   <Fragment slot="facts">
+    {goals.length > 0 && <span>{part.title}</span>}
     <span>Lesson {i + 1} of {track.lessons.length}</span>
     <span>{lesson.minutes} min read</span>
     {checked && <span>Facts checked {day(checked)}</span>}
     {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
   </Fragment>
+  {goals.length > 0 && <div class="goals"><p>After this you can</p><ul>{goals.map((g) => <li set:html={rich(g)} />)}</ul></div>}
   <Content components={components} />
+  {takeaways.length > 0 && <><h2 id="remember">Remember</h2><ul>{takeaways.map((t) => <li set:html={rich(t)} />)}</ul></>}
   <Fragment slot="after">
     {problems.length > 0 && (
       <section>
@@ -46,6 +58,8 @@ const all = problems.length ? [...headings, { depth: 2, slug: "practice", text: 
         <Problems items={problems} />
       </section>
     )}
+    {sources.length > 0 && <section class="sources"><h2 id="sources">Sources</h2><ul>{sources.map(([name, url]) => <li><a href={url}>{name}</a> <span>{new URL(url).hostname.replace(/^www\./, "")}</span></li>)}</ul></section>}
+    {more.length > 0 && <section class="sources"><h2>Related</h2><ul>{more.map((l) => <li><a href={l.url}>{l.title}</a> <span>{l.summary}</span></li>)}</ul></section>}
     <div class="finish">
       <button type="button" class="btn" data-finish={lesson.url} aria-pressed="false"><Icon name="check" size={18} /><span>Mark as finished</span></button>
     </div>

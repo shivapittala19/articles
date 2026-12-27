@@ -24,6 +24,14 @@ const learn = defineCollection({
     /** Slugs of lessons in the same track to read first. */
     needs: z.array(z.string()).default([]),
     problems: z.array(problem).default([]),
+    /** What the reader can do afterwards, and what to remember. */
+    goals: z.array(z.string()).default([]),
+    takeaways: z.array(z.string()).default([]),
+    /** Lessons that go well with this one. A slug, or another-track/slug. */
+    related: z.array(z.string()).default([]),
+    sources: z.array(z.tuple([z.string(), z.url()])).default([]),
+    /** Used as the picture in lists when there is no cover. */
+    icon: z.string().optional(),
     /** When limits, prices and names were last checked. Shown on the page. */
     checked: z.coerce.date().optional(),
   }),

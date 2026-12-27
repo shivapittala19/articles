@@ -8,4 +8,7 @@ import Clouds from "./Clouds.astro";
 import ByCloud from "./ByCloud.astro";
 import Services from "./Services.astro";
 import Trade from "./Trade.astro";
-export const components = { Viz, Figure, Note, Check, Legend, Clouds, ByCloud, Services, Trade };
+import Fit from "./Fit.astro";
+import Diagram from "./Diagram.astro";
+import Estimate from "./Estimate.astro";
+export const components = { Viz, Figure, Note, Check, Legend, Clouds, ByCloud, Services, Trade, Fit, Diagram, Estimate };
