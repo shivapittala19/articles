@@ -1,0 +1,130 @@
+---
+title: "Strings"
+summary: "Arrays of characters, with a few surprises about cost."
+cover: { viz: strings/palindrome, step: 5 }
+needs: [arrays]
+problems:
+  - title: "Valid Anagram"
+    url: https://leetcode.com/problems/valid-anagram/
+    level: Easy
+    note: "Counting beats sorting."
+  - title: "Longest Common Prefix"
+    url: https://leetcode.com/problems/longest-common-prefix/
+    level: Easy
+    note: "Compare column by column, and stop early."
+  - title: "Is Subsequence"
+    url: https://leetcode.com/problems/is-subsequence/
+    level: Easy
+    note: "One pointer in each string."
+  - title: "Find the Index of the First Occurrence in a String"
+    url: https://leetcode.com/problems/find-the-index-of-the-first-occurrence-in-a-string/
+    level: Easy
+    note: "The simple way is fine for now. KMP comes later."
+  - title: "Palindromic Substrings"
+    url: https://leetcode.com/problems/palindromic-substrings/
+    level: Medium
+    note: "The same centres as the animation, but count them all."
+  - title: "Longest Palindromic Substring"
+    url: https://leetcode.com/problems/longest-palindromic-substring/
+    level: Medium
+    note: "Grow from every centre."
+  - title: "String to Integer (atoi)"
+    url: https://leetcode.com/problems/string-to-integer-atoi/
+    level: Medium
+    note: "Nothing clever, just every edge case."
+  - title: "Reverse Words in a String"
+    url: https://leetcode.com/problems/reverse-words-in-a-string/
+    level: Medium
+    note: "Watch the extra spaces."
+  - title: "Encode and Decode TinyURL"
+    url: https://leetcode.com/problems/encode-and-decode-tinyurl/
+    level: Medium
+    note: "Design your own mapping in both directions."
+  - title: "String Compression"
+    url: https://leetcode.com/problems/string-compression/
+    level: Medium
+    note: "A read pointer and a write pointer."
+---
+A string is an array of characters, so everything from the [arrays lesson](/learn/dsa/arrays) still applies. Two things make strings different: in most languages you can't change them, and comparing two of them isn't free.
+
+## Strings can't be changed
+
+In Python and Java, a string can't be edited after it is made. `s += "x"` builds a whole new string and copies everything across. Do that n times and you may copy 1 + 2 + 3 + … + n characters, which is O(n²).
+
+Collect the pieces in a list and join them once.
+
+```python
+def repeat_letters(s):
+    parts = []
+    for ch in s:
+        parts.append(ch * 2)
+    return "".join(parts)      # one copy at the end: O(n)
+```
+
+| Operation | Cost |
+|---|---|
+| `s[i]` | O(1) |
+| `len(s)` | O(1) |
+| `s + t` | O(len(s) + len(t)) |
+| `s[a:b]` | O(b − a) |
+| `s == t` | O(shorter length) in the worst case |
+| `t in s` | O(len(s) × len(t)) in the worst case, usually much faster |
+
+## Counting letters
+
+A huge number of string questions are really about **how many of each letter** there are. If order doesn't matter, throw it away and count.
+
+<Viz name="strings/anagram" />
+
+When the string has only lowercase letters, a list of 26 counts does the same job. `ord(ch) - ord("a")` turns a letter into a position from 0 to 25.
+
+```python
+def signature(word):
+    counts = [0] * 26
+    for ch in word:
+        counts[ord(ch) - ord("a")] += 1
+    return tuple(counts)       # the same for every anagram
+```
+
+A tuple can be a dictionary key, so this signature groups anagrams together in one pass.
+
+## Palindromes
+
+A palindrome reads the same in both directions. To **check** one, compare the two ends and move inwards.
+
+```python
+def is_palindrome(s):
+    left, right = 0, len(s) - 1
+    while left < right:
+        if s[left] != s[right]:
+            return False
+        left += 1
+        right -= 1
+    return True
+```
+
+To **find** the longest one inside a string, go the other way: start from the middle and grow outwards. A palindrome can be centred on a letter (`aba`) or on the gap between two letters (`abba`), so there are 2n − 1 centres to try.
+
+<Viz name="strings/palindrome" />
+
+## Substring or subsequence?
+
+These words sound alike and mean different things.
+
+- A **substring** is one unbroken piece. `ell` is a substring of `hello`.
+- A **subsequence** keeps the order but may skip letters. `hlo` is a subsequence of `hello`.
+
+A string of length n has about n²/2 substrings but 2ⁿ subsequences. So substring problems often fall to a [sliding window](/learn/dsa/sliding-window), while subsequence problems usually need [dynamic programming](/learn/dsa/dp-sequences).
+
+<Note kind="trap">
+Ask what counts as a character before you start. Upper and lower case, spaces, punctuation and accents all change the answer. `ch.isalnum()` and `s.lower()` handle the common cases.
+</Note>
+
+## Check yourself
+
+<Check q="Why is s[::-1] == s a fine palindrome check, and when is it not?">
+It is O(n) time and easy to read. It also builds a second copy of the string, so it uses O(n) space. If you're asked for O(1) space, use two pointers.
+</Check>
+<Check q="You need to group 10,000 words into anagrams. What key would you use?">
+Either the sorted letters, which costs O(k log k) for a word of length k, or the 26 counts, which costs O(k). Both give the same groups.
+</Check>

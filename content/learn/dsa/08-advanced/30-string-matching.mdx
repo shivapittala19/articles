@@ -1,0 +1,159 @@
+---
+title: "String matching"
+summary: "KMP, the Z-function and rolling hashes find patterns without starting over."
+cover: { viz: texts/kmp, step: 5, block: 0 }
+needs: [strings]
+problems:
+  - title: "Repeated Substring Pattern"
+    url: https://leetcode.com/problems/repeated-substring-pattern/
+    level: Easy
+    note: "The fail table answers it directly."
+  - title: "Longest Happy Prefix"
+    url: https://leetcode.com/problems/longest-happy-prefix/
+    level: Hard
+    note: "That is the fail table's last value."
+  - title: "Repeated DNA Sequences"
+    url: https://leetcode.com/problems/repeated-dna-sequences/
+    level: Medium
+    note: "Rolling hash, or a set of slices."
+  - title: "Shortest Palindrome"
+    url: https://leetcode.com/problems/shortest-palindrome/
+    level: Hard
+    note: "KMP on the string joined to its reverse."
+  - title: "Find the Longest Semi-Repetitive Substring"
+    url: https://leetcode.com/problems/find-the-longest-semi-repetitive-substring/
+    level: Medium
+    note: "A warm-up with a window."
+  - title: "Sum of Scores of Built Strings"
+    url: https://leetcode.com/problems/sum-of-scores-of-built-strings/
+    level: Hard
+    note: "The Z-function, exactly."
+  - title: "Longest Duplicate Substring"
+    url: https://leetcode.com/problems/longest-duplicate-substring/
+    level: Hard
+    note: "Binary search plus a rolling hash."
+  - title: "String Matching"
+    url: https://cses.fi/problemset/task/1753
+    level: Medium
+    note: "Count every occurrence."
+  - title: "Finding Borders"
+    url: https://cses.fi/problemset/task/1732
+    level: Medium
+    note: "Walk back through the fail table."
+---
+Find `abcab` inside a long text. The obvious way tries every starting position, and when a letter doesn't match, it goes back and starts again one step later. In the worst case that costs O(n × m).
+
+But a failed match isn't worthless. If you have just matched `abcab` and the next letter is wrong, you already know what the last few letters were. Why read them again?
+
+## KMP
+
+Before you look at the text, study the pattern. For each position, ask: **what is the longest beginning of the pattern that is also an ending of what I've matched so far?**
+
+For `abcab`, after matching all five letters, the ending `ab` is also the beginning `ab`. So if the next step fails, two letters are already matched.
+
+<Viz name="texts/kmp" />
+
+`i` never moves backwards. That makes it O(n + m).
+
+### Building the fail table
+
+Building the table is the same algorithm, with the pattern matched against itself.
+
+```python
+def build_fail(pat):
+    fail = [0] * len(pat)
+    k = 0
+    for i in range(1, len(pat)):
+        while k and pat[k] != pat[i]:
+            k = fail[k - 1]
+        if pat[k] == pat[i]:
+            k += 1
+        fail[i] = k
+    return fail
+
+def find_all(text, pat):
+    fail, k, out = build_fail(pat), 0, []
+    for i, ch in enumerate(text):
+        while k and pat[k] != ch:
+            k = fail[k - 1]
+        if pat[k] == ch:
+            k += 1
+        if k == len(pat):
+            out.append(i - k + 1)
+            k = fail[k - 1]          # keep going, overlaps included
+    return out
+```
+
+The table is useful by itself. If a string of length n is a smaller piece repeated, then `n - fail[-1]` is the length of that piece, and it divides n.
+
+## The Z-function
+
+`z[i]` is the number of letters, starting at position i, that match the **beginning** of the string. Many people find it easier to reason about than the fail table.
+
+```python
+def z_function(s):
+    n = len(s)
+    z = [0] * n
+    l = r = 0                        # the match that reaches furthest right
+    for i in range(1, n):
+        if i < r:
+            z[i] = min(r - i, z[i - l])     # copy what we already know
+        while i + z[i] < n and s[z[i]] == s[i + z[i]]:
+            z[i] += 1
+        if i + z[i] > r:
+            l, r = i, i + z[i]
+    return z
+```
+
+To search, run it on `pattern + "#" + text`, where `#` appears in neither. Every place where `z` equals the length of the pattern is a match.
+
+## Rolling hash
+
+Turn each piece of text into a number, so you can compare numbers instead of letters. This is the Rabin-Karp method.
+
+Treat the letters as digits. When the window slides, remove the digit on the left, shift, and add the new one on the right. That is O(1) for each step.
+
+```python
+def rabin_karp(text, pat):
+    n, m = len(text), len(pat)
+    if m > n:
+        return -1
+    base, mod = 256, (1 << 61) - 1
+    high = pow(base, m - 1, mod)
+    want = have = 0
+    for i in range(m):
+        want = (want * base + ord(pat[i])) % mod
+        have = (have * base + ord(text[i])) % mod
+    for i in range(n - m + 1):
+        if have == want and text[i:i + m] == pat:       # confirm it
+            return i
+        if i + m < n:
+            have = ((have - ord(text[i]) * high) * base + ord(text[i + m])) % mod
+    return -1
+```
+
+<Note kind="trap">
+Two different strings can share a hash. Either confirm each match letter by letter, as above, or use a large modulus with a random base and accept a tiny risk.
+</Note>
+
+Hashing shines when there are **many** patterns of the same length, or when you combine it with [binary search](/learn/dsa/binary-search). "Is there a repeated substring of length L?" goes yes, yes, yes, no, no as L grows, so you can search for the longest.
+
+## Which one?
+
+| Situation | Use |
+|---|---|
+| Everyday code | `in` or `find`. The built-in is excellent. |
+| One pattern, guaranteed linear time | KMP or Z |
+| Borders, periods, repeated pieces | KMP's fail table or Z |
+| Many patterns of one length | Rolling hash |
+| Many patterns of any length | [Trie](/learn/dsa/tries), extended to Aho-Corasick |
+| Many different questions about one text | Suffix array |
+
+## Check yourself
+
+<Check q="Why is KMP linear when there is a while loop inside the for loop?">
+`k` goes up by at most one for each letter of the text, and each turn of the while loop brings it down. It can't go down more often than it went up, so the total is at most 2n.
+</Check>
+<Check q="What is the fail table of aaaa?">
+`[0, 1, 2, 3]`. At each point, all but one of the letters form both a beginning and an ending.
+</Check>

@@ -1,0 +1,136 @@
+---
+title: "Two pointers"
+summary: "Two positions that move towards an answer, ruling something out with every step."
+cover: { viz: pointers/pairSum, step: 1 }
+needs: [arrays]
+problems:
+  - title: "Valid Palindrome"
+    url: https://leetcode.com/problems/valid-palindrome/
+    level: Easy
+    note: "Two ends moving inwards, skipping punctuation."
+  - title: "Two Sum II - Input Array Is Sorted"
+    url: https://leetcode.com/problems/two-sum-ii-input-array-is-sorted/
+    level: Medium
+    note: "The animation, one to one."
+  - title: "Merge Sorted Array"
+    url: https://leetcode.com/problems/merge-sorted-array/
+    level: Easy
+    note: "Fill from the back so nothing gets overwritten."
+  - title: "Move Zeroes"
+    url: https://leetcode.com/problems/move-zeroes/
+    level: Easy
+    note: "A read pointer and a write pointer."
+  - title: "Squares of a Sorted Array"
+    url: https://leetcode.com/problems/squares-of-a-sorted-array/
+    level: Easy
+    note: "The biggest squares are at the two ends."
+  - title: "Container With Most Water"
+    url: https://leetcode.com/problems/container-with-most-water/
+    level: Medium
+    note: "Always move the shorter wall. Work out why that is safe."
+  - title: "3Sum"
+    url: https://leetcode.com/problems/3sum/
+    level: Medium
+    note: "Fix one number, then run two pointers on the rest. Skip duplicates carefully."
+  - title: "Sort Colors"
+    url: https://leetcode.com/problems/sort-colors/
+    level: Medium
+    note: "The Dutch flag."
+  - title: "Remove Duplicates from Sorted Array II"
+    url: https://leetcode.com/problems/remove-duplicates-from-sorted-array-ii/
+    level: Medium
+    note: "Compare with what you wrote two places ago."
+  - title: "Trapping Rain Water"
+    url: https://leetcode.com/problems/trapping-rain-water/
+    level: Hard
+    note: "Hard until you see the picture."
+  - title: "Ferris Wheel"
+    url: https://cses.fi/problemset/task/1090
+    level: Easy
+    note: "Pair the heaviest with the lightest."
+---
+A double loop checks every pair, which is O(n²). Two pointers often check only n of those pairs, because each step proves that a whole group of them can't be the answer.
+
+## From both ends
+
+This works on **sorted** data. Put one pointer at each end. Their sum is too small or too big, and that tells you exactly which pointer to move.
+
+<Viz name="pointers/pairSum" />
+
+The reason it is safe matters more than the code. Say the sum is too small. The right pointer is already on the largest number left, so the left number can't reach the target with *anyone*. Throw it away. Each step removes one number for good, so there are at most n steps.
+
+## Three numbers
+
+To find three numbers that add up to zero, fix one and solve the rest with two pointers. Sorting costs O(n log n), and n passes of O(n) make O(n²) overall.
+
+```python
+def three_sum(nums):
+    nums.sort()
+    out = []
+    for i, x in enumerate(nums):
+        if i and x == nums[i - 1]:
+            continue                       # same first number, same answers
+        left, right = i + 1, len(nums) - 1
+        while left < right:
+            s = x + nums[left] + nums[right]
+            if s < 0:
+                left += 1
+            elif s > 0:
+                right -= 1
+            else:
+                out.append([x, nums[left], nums[right]])
+                left += 1
+                while left < right and nums[left] == nums[left - 1]:
+                    left += 1
+    return out
+```
+
+## In the same direction
+
+Two pointers can also travel together at different speeds. One reads everything. The other marks where the next good item should go.
+
+```python
+def remove_duplicates(nums):
+    if not nums:
+        return 0
+    write = 1
+    for read in range(1, len(nums)):
+        if nums[read] != nums[read - 1]:
+            nums[write] = nums[read]
+            write += 1
+    return write
+```
+
+## Three regions in one pass
+
+The Dutch national flag problem sorts an array that contains only 0, 1 and 2. Three pointers divide the array into finished zeros, finished ones, unknown, and finished twos. The unknown part shrinks until it is gone.
+
+<Viz name="pointers/flag" />
+
+The same partition idea sits at the heart of [quicksort](/learn/dsa/sorting).
+
+## Trapping rain water
+
+This is a favourite hard question, and two pointers make it short. The water above a bar is limited by the **lower** of the tallest walls on its two sides. If the left wall is lower, you already know enough to settle the left bar, whatever lies in between.
+
+<Viz name="pointers/rain" />
+
+## When to reach for it
+
+- The input is sorted, or sorting it wouldn't lose anything you need.
+- You're looking for a pair or triple with some total or difference.
+- You have to rearrange an array in place.
+- You're comparing two sorted lists step by step.
+
+<Note kind="trap">
+Sorting changes the positions. If the question asks for the original indexes, either sort pairs of `(value, index)`, or use a [hash map](/learn/dsa/hashing) instead.
+</Note>
+
+## Check yourself
+
+<Check q="In Container With Most Water, why move the shorter wall?">
+The shorter wall limits the height. Any narrower container that still uses it can't be taller and is certainly thinner, so it can't be better. That wall is finished.
+</Check>
+<Check q="Why doesn't the inward version work on unsorted data?">
+The argument for throwing a number away relies on the other pointer holding the largest or smallest value left. Without sorting, that isn't true.
+</Check>

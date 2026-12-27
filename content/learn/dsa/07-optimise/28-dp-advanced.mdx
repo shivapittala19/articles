@@ -1,0 +1,177 @@
+---
+title: "Advanced DP patterns"
+summary: "Intervals, states, subsets and trees. Four new shapes for the same idea."
+cover: { viz: dp/palSub, step: 9 }
+needs: [dp-sequences, bits]
+problems:
+  - title: "Longest Palindromic Subsequence"
+    url: https://leetcode.com/problems/longest-palindromic-subsequence/
+    level: Medium
+    note: "The animation."
+  - title: "Burst Balloons"
+    url: https://leetcode.com/problems/burst-balloons/
+    level: Hard
+    note: "Choose which one to burst last."
+  - title: "Minimum Cost to Cut a Stick"
+    url: https://leetcode.com/problems/minimum-cost-to-cut-a-stick/
+    level: Hard
+    note: "Another interval problem."
+  - title: "Best Time to Buy and Sell Stock with Cooldown"
+    url: https://leetcode.com/problems/best-time-to-buy-and-sell-stock-with-cooldown/
+    level: Medium
+    note: "Draw the states first."
+  - title: "Best Time to Buy and Sell Stock with Transaction Fee"
+    url: https://leetcode.com/problems/best-time-to-buy-and-sell-stock-with-transaction-fee/
+    level: Medium
+    note: "Two states are enough."
+  - title: "Best Time to Buy and Sell Stock IV"
+    url: https://leetcode.com/problems/best-time-to-buy-and-sell-stock-iv/
+    level: Hard
+    note: "The states times the number of trades."
+  - title: "House Robber III"
+    url: https://leetcode.com/problems/house-robber-iii/
+    level: Medium
+    note: "Robbing a tree."
+  - title: "Partition to K Equal Sum Subsets"
+    url: https://leetcode.com/problems/partition-to-k-equal-sum-subsets/
+    level: Medium
+    note: "A bitmask over the items."
+  - title: "Shortest Path Visiting All Nodes"
+    url: https://leetcode.com/problems/shortest-path-visiting-all-nodes/
+    level: Hard
+    note: "BFS over (node, visited set)."
+  - title: "Stone Game"
+    url: https://leetcode.com/problems/stone-game/
+    level: Medium
+    note: "Two players, both playing well."
+  - title: "Count Numbers with Unique Digits"
+    url: https://leetcode.com/problems/count-numbers-with-unique-digits/
+    level: Medium
+    note: "A gentle start to digit DP."
+  - title: "Hamiltonian Flights"
+    url: https://cses.fi/problemset/task/1690
+    level: Hard
+    note: "Count routes through every city."
+  - title: "Tree Matching"
+    url: https://cses.fi/problemset/task/1130
+    level: Medium
+    note: "DP on a tree."
+---
+Every DP is "states plus a rule". What changes is what a state describes. Once you know these four shapes, most hard DP problems turn out to be one of them.
+
+## 1. Intervals
+
+**The state is a piece of the input, from i to j.** The answer for a long piece comes from shorter pieces inside it.
+
+<Viz name="dp/palSub" />
+
+The order matters. Every shorter piece must be ready first, so loop over the **length** on the outside.
+
+Some interval problems need you to choose a split point. Then the usual question is: "which step happens **last**?" In Burst Balloons, if balloon k is the last to go between i and j, its neighbours at that moment are simply i and j. The two sides no longer affect each other.
+
+```python
+def burst(nums):
+    a = [1] + nums + [1]
+    n = len(a)
+    dp = [[0] * n for _ in range(n)]
+    for length in range(2, n):
+        for i in range(n - length):
+            j = i + length
+            for k in range(i + 1, j):              # k is burst last
+                dp[i][j] = max(dp[i][j], dp[i][k] + a[i] * a[k] * a[j] + dp[k][j])
+    return dp[0][n - 1]
+```
+
+Two ends and a split make O(n³), so expect n to be a few hundred at most.
+
+## 2. State machines
+
+**The state is the mode you're in.** For stock trading with a one-day cooldown, on any day you are in one of three modes.
+
+<Figure scene={[{ type: "graph", h: 150, nodes: [{ id: "free", x: 60, y: 60, tone: "range", note: "can buy" }, { id: "hold", x: 170, y: 60, tone: "look", note: "own a share" }, { id: "cool", x: 280, y: 60, tone: "extra", note: "just sold" }], edges: [{ a: "free", b: "hold", arrow: true }, { a: "hold", b: "cool", arrow: true }, { a: "cool", b: "free", arrow: true, bend: 100 }] }]} caption="Buying takes you from free to hold, selling from hold to cool, and one day of rest from cool back to free. You may also stay in free or in hold." />
+
+Each arrow becomes one line of code.
+
+```python
+def max_profit(prices):
+    free, hold, cool = 0, float("-inf"), float("-inf")
+    for p in prices:
+        free, hold, cool = max(free, cool), max(hold, free - p), hold + p
+    return max(free, cool)
+```
+
+Draw the picture first. The code is then almost automatic, and new rules such as fees or a limited number of trades only add arrows or copies of the picture.
+
+## 3. Bitmasks
+
+**The state is the set of things already used**, stored in the [bits](/learn/dsa/bits) of one number. It works when there are at most about 20 things.
+
+The classic example is the travelling salesman: visit every city once and return home. All that matters is which cities you've visited and where you are now. The order you visited them in doesn't matter.
+
+```python
+from functools import cache
+
+def tour(dist):
+    n = len(dist)
+    everyone = (1 << n) - 1
+    @cache
+    def best(seen, at):
+        if seen == everyone:
+            return dist[at][0]
+        return min(
+            dist[at][c] + best(seen | 1 << c, c)
+            for c in range(n) if not seen >> c & 1
+        )
+    return best(1, 0)
+```
+
+That is O(2ⁿ × n²). For 15 cities it means about 7 million steps, while trying every order would take over 87 billion.
+
+## 4. Trees
+
+**The state is a node, plus what you decided there.** Each node returns one answer for each decision, and its parent combines them.
+
+In House Robber III the houses form a [tree](/learn/dsa/binary-trees), and you can't rob both a parent and its child.
+
+```python
+def rob_tree(root):
+    def go(node):
+        if not node:
+            return 0, 0                          # (rob it, skip it)
+        lr, ls = go(node.left)
+        rr, rs = go(node.right)
+        rob = node.val + ls + rs                 # children must be skipped
+        skip = max(lr, ls) + max(rr, rs)         # children are free to choose
+        return rob, skip
+    return max(go(root))
+```
+
+## Two more to recognise
+
+**Digit DP** counts numbers up to N that have some property, such as no repeated digit. Build the number from left to right. The state is the position, whether you're still matching N exactly, and whatever the property needs you to remember.
+
+**Game DP** has two players who both play perfectly. Let the state be the best *lead* the player to move can get. Your opponent's lead then counts against you, so you subtract it.
+
+```python
+def best_lead(piles):
+    n = len(piles)
+    dp = piles[:]
+    for length in range(2, n + 1):
+        for i in range(n - length + 1):
+            j = i + length - 1
+            dp[i] = max(piles[i] - dp[i + 1], piles[j] - dp[i])
+    return dp[0]
+```
+
+## Finding the state when you're stuck
+
+Imagine you're halfway through, and a friend takes over. **What is the least you must tell them** so they can finish as well as possible? That is your state. Anything they don't need is making your table bigger for nothing.
+
+## Check yourself
+
+<Check q="In Burst Balloons, why not choose which balloon to burst first?">
+Bursting k first makes its two sides neighbours of each other, so they affect one another. If k is last, the sides are separated by a balloon that is still there, and they're independent.
+</Check>
+<Check q="Why does the bitmask DP not remember the order of the cities?">
+The cost of the rest of the trip depends only on where you are and which cities are left. Two different orders that end in the same place with the same set have the same future, so only the cheaper one matters.
+</Check>

@@ -1,0 +1,139 @@
+---
+title: "Greedy algorithms and intervals"
+summary: "Take the best option now and never look back. When is that safe?"
+cover: { viz: greedy/mergeSpans, step: 4 }
+needs: [sorting]
+problems:
+  - title: "Assign Cookies"
+    url: https://leetcode.com/problems/assign-cookies/
+    level: Easy
+    note: "The smallest cookie that is big enough."
+  - title: "Lemonade Change"
+    url: https://leetcode.com/problems/lemonade-change/
+    level: Easy
+    note: "Keep the more useful notes."
+  - title: "Merge Intervals"
+    url: https://leetcode.com/problems/merge-intervals/
+    level: Medium
+    note: "The second animation."
+  - title: "Non-overlapping Intervals"
+    url: https://leetcode.com/problems/non-overlapping-intervals/
+    level: Medium
+    note: "The meetings problem in disguise."
+  - title: "Insert Interval"
+    url: https://leetcode.com/problems/insert-interval/
+    level: Medium
+    note: "Before, during, after."
+  - title: "Jump Game"
+    url: https://leetcode.com/problems/jump-game/
+    level: Medium
+    note: "Track the furthest place you can reach."
+  - title: "Jump Game II"
+    url: https://leetcode.com/problems/jump-game-ii/
+    level: Medium
+    note: "Count how many times the reach has to grow."
+  - title: "Gas Station"
+    url: https://leetcode.com/problems/gas-station/
+    level: Medium
+    note: "If the total is enough, a start exists."
+  - title: "Partition Labels"
+    url: https://leetcode.com/problems/partition-labels/
+    level: Medium
+    note: "Know where each letter appears last."
+  - title: "Minimum Number of Arrows to Burst Balloons"
+    url: https://leetcode.com/problems/minimum-number-of-arrows-to-burst-balloons/
+    level: Medium
+    note: "Sort by where each one ends."
+  - title: "Candy"
+    url: https://leetcode.com/problems/candy/
+    level: Hard
+    note: "Two passes, one from each side."
+  - title: "Movie Festival"
+    url: https://cses.fi/problemset/task/1629
+    level: Easy
+    note: "The first animation with a large input."
+---
+A greedy algorithm makes the choice that looks best right now and never changes its mind. It is fast and short. It is also often **wrong**, so the real skill is knowing when to trust it.
+
+## A greedy choice that works
+
+One room, many meetings. How do you fit in as many as possible?
+
+You could try the shortest meeting first, or the one that starts earliest. Both fail on some inputs. The right choice is the meeting that **ends first**, because it leaves the most room for the others.
+
+<Viz name="greedy/meetings" />
+
+## A greedy choice that fails
+
+You have coins of 1, 3 and 4, and need to make 6. Taking the biggest coin each time gives 4 + 1 + 1, three coins. But 3 + 3 is only two.
+
+Taking the 4 felt right and ruled out the best answer. When an early choice can close off a better future, you need [dynamic programming](/learn/dsa/dp-basics).
+
+## How to convince yourself
+
+Use an **exchange argument**. Take any best solution that disagrees with your greedy choice. Swap your choice in. If the result is never worse, the greedy choice is safe.
+
+For the meetings: let the best schedule begin with some meeting M, and let G be the one that ends first. G ends no later than M, so replacing M with G can't clash with anything afterwards. The schedule is just as good. So starting with G is always fine, and the same argument repeats for the rest.
+
+If you can't find an argument, look for a small counterexample. Two or three items are usually enough to break a bad greedy idea.
+
+## Intervals
+
+Interval problems are nearly always "sort, then sweep". The question is what to sort by.
+
+| Task | Sort by | Then |
+|---|---|---|
+| Merge overlapping | Start | Stretch the last one, or begin a new one |
+| Fit in the most | End | Take it if it starts after the last one ends |
+| Fewest removed so none overlap | End | Everything minus the most you can fit |
+| Rooms needed at once | Events | Add 1 at a start, subtract 1 at an end |
+
+<Viz name="greedy/mergeSpans" />
+
+How many rooms do you need so that no meeting waits? Turn each meeting into two events and sweep through time.
+
+```python
+def rooms_needed(meetings):
+    events = []
+    for start, end in meetings:
+        events.append((start, 1))
+        events.append((end, -1))
+    busy = most = 0
+    for _, change in sorted(events):       # an end comes before a start at the same time
+        busy += change
+        most = max(most, busy)
+    return most
+```
+
+## The furthest reach
+
+In Jump Game, each number is the longest jump you can make from there. Can you get to the end? You don't need to choose jumps at all. Just track the furthest position that is reachable so far.
+
+```python
+def can_reach_end(nums):
+    reach = 0
+    for i, jump in enumerate(nums):
+        if i > reach:
+            return False             # stuck before getting here
+        reach = max(reach, i + jump)
+    return True
+```
+
+## When to reach for it
+
+- Scheduling, intervals and resources.
+- "The most items" or "the fewest groups", where sorting makes the next choice obvious.
+- You can say in one sentence why the choice never hurts.
+
+<Note kind="trap">
+Passing the sample tests proves very little for a greedy solution. Before you submit, write a brute force and compare the two on small random inputs.
+</Note>
+
+## Check yourself
+
+<Check q="Why does sorting meetings by length fail?">
+Take 1–5, 4–6 and 5–9. The shortest, 4–6, clashes with both others, so you get one meeting instead of two.
+</Check>
+<Check q="Do two meetings that touch, such as 1–4 and 4–6, overlap?">
+It depends on the problem, so check. In code it is the difference between `start >= free_at` and `start > free_at`.
+</Check>

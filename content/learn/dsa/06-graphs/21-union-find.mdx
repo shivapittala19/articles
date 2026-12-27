@@ -1,0 +1,138 @@
+---
+title: "Union-find"
+summary: "Keep track of groups that merge, and check instantly whether two things are connected."
+cover: { viz: graphs/dsu, step: 5 }
+needs: [graph-traversal]
+problems:
+  - title: "Number of Provinces"
+    url: https://leetcode.com/problems/number-of-provinces/
+    level: Medium
+    note: "Count the groups that are left."
+  - title: "Redundant Connection"
+    url: https://leetcode.com/problems/redundant-connection/
+    level: Medium
+    note: "The first edge that joins nothing new."
+  - title: "Satisfiability of Equality Equations"
+    url: https://leetcode.com/problems/satisfiability-of-equality-equations/
+    level: Medium
+    note: "Join the equals, then check the unequals."
+  - title: "Number of Operations to Make Network Connected"
+    url: https://leetcode.com/problems/number-of-operations-to-make-network-connected/
+    level: Medium
+    note: "Spare cables against missing links."
+  - title: "Accounts Merge"
+    url: https://leetcode.com/problems/accounts-merge/
+    level: Medium
+    note: "Join people through shared emails."
+  - title: "Most Stones Removed with Same Row or Column"
+    url: https://leetcode.com/problems/most-stones-removed-with-same-row-or-column/
+    level: Medium
+    note: "Rows and columns can be nodes too."
+  - title: "Smallest String With Swaps"
+    url: https://leetcode.com/problems/smallest-string-with-swaps/
+    level: Medium
+    note: "Sort inside each group."
+  - title: "Evaluate Division"
+    url: https://leetcode.com/problems/evaluate-division/
+    level: Medium
+    note: "Union-find that carries a ratio."
+  - title: "Swim in Rising Water"
+    url: https://leetcode.com/problems/swim-in-rising-water/
+    level: Hard
+    note: "Add cells in order of height until the ends connect."
+  - title: "Road Construction"
+    url: https://cses.fi/problemset/task/1676
+    level: Medium
+    note: "Track the number of groups and the largest one."
+---
+Friends introduce friends. When Asha meets Ravi, everyone Asha knows is now in the same group as everyone Ravi knows. At any moment, someone may ask whether two people are in the same group.
+
+You could run [BFS](/learn/dsa/graph-traversal) for each question, but that is O(V + E) every time. **Union-find** (also called a disjoint set, or DSU) answers in practically constant time, even as connections keep arriving.
+
+## The idea
+
+Give each group a representative, the **root**. Everyone points to someone in their group, and following the pointers always leads to the root.
+
+- `find(x)`: follow the pointers to the root.
+- `union(a, b)`: find both roots, and point one at the other.
+
+Two things are connected exactly when they have the same root.
+
+<Viz name="graphs/dsu" />
+
+## Two tricks that make it fast
+
+**Union by size.** Hang the smaller group under the larger one, so the trees never get tall.
+
+**Path compression.** After finding the root, point everything you passed straight at it. The next search is one step.
+
+Together, the average cost per operation is written O(α(n)). The function α grows so slowly that it stays below 5 for any input that could exist. Treat it as constant.
+
+## The code
+
+```python
+class DSU:
+    def __init__(self, n):
+        self.parent = list(range(n))
+        self.size = [1] * n
+        self.groups = n
+
+    def find(self, x):
+        while self.parent[x] != x:
+            self.parent[x] = self.parent[self.parent[x]]   # skip a step
+            x = self.parent[x]
+        return x
+
+    def union(self, a, b):
+        a, b = self.find(a), self.find(b)
+        if a == b:
+            return False
+        if self.size[a] < self.size[b]:
+            a, b = b, a
+        self.parent[b] = a
+        self.size[a] += self.size[b]
+        self.groups -= 1
+        return True
+```
+
+This `find` uses a loop, so it can't overflow the stack. It points each node at its grandparent as it goes, which has the same effect in the long run.
+
+`union` returns False when the two were already connected. In an undirected graph, that means the edge **closes a cycle**. [Kruskal's algorithm](/learn/dsa/minimum-spanning-trees) depends on exactly this.
+
+## Things that aren't numbers
+
+Give each new item the next free number, or use a dictionary for `parent`.
+
+```python
+def merge_accounts(accounts):
+    ids, owner = {}, {}
+    dsu = DSU(sum(len(a) for a in accounts))
+    for name, *emails in accounts:
+        for e in emails:
+            ids.setdefault(e, len(ids))
+            owner[e] = name
+            dsu.union(ids[emails[0]], ids[e])
+    groups = {}
+    for e in ids:
+        groups.setdefault(dsu.find(ids[e]), []).append(e)
+    return [[owner[es[0]], *sorted(es)] for es in groups.values()]
+```
+
+## What it can't do
+
+Union-find can join, but it can't **split**. If connections are removed, a common trick is to read the events **backwards**, so that every removal becomes an addition.
+
+It also only knows *whether* two things are connected, not the path between them. For that, use BFS.
+
+<Note kind="trap">
+Always join the **roots**, not the items. Writing `parent[b] = a` without calling `find` first cuts b away from the rest of its group.
+</Note>
+
+## Check yourself
+
+<Check q="You have n computers and some cables. When can you connect them all by moving cables?">
+You need at least n − 1 cables. If you have that many, the answer is the number of groups minus one, because each moved cable joins two groups.
+</Check>
+<Check q="When would you choose DFS over union-find to count groups?">
+When the whole graph is known from the start. DFS is just as fast and needs no extra structure. Union-find wins when edges arrive one at a time.
+</Check>

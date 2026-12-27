@@ -1,0 +1,160 @@
+---
+title: "Arrays and prefix sums"
+summary: "The simplest structure, and the first trick that turns repeated work into one subtraction."
+cover: { viz: arrays/prefix, step: 9, block: 0 }
+needs: [complexity]
+problems:
+  - title: "Find Pivot Index"
+    url: https://leetcode.com/problems/find-pivot-index/
+    level: Easy
+    note: "Left sum against right sum, without adding twice."
+  - title: "Range Sum Query - Immutable"
+    url: https://leetcode.com/problems/range-sum-query-immutable/
+    level: Easy
+    note: "Prefix sums, exactly as in the lesson."
+  - title: "Maximum Subarray"
+    url: https://leetcode.com/problems/maximum-subarray/
+    level: Medium
+    note: "Kadane's algorithm."
+  - title: "Best Time to Buy and Sell Stock"
+    url: https://leetcode.com/problems/best-time-to-buy-and-sell-stock/
+    level: Easy
+    note: "Track the lowest price so far."
+  - title: "Product of Array Except Self"
+    url: https://leetcode.com/problems/product-of-array-except-self/
+    level: Medium
+    note: "Prefix and suffix products, with no division."
+  - title: "Rotate Array"
+    url: https://leetcode.com/problems/rotate-array/
+    level: Medium
+    note: "Three reversals and no extra array."
+  - title: "Maximum Product Subarray"
+    url: https://leetcode.com/problems/maximum-product-subarray/
+    level: Medium
+    note: "Kadane again, but a negative number can flip the worst into the best."
+  - title: "Range Sum Query 2D - Immutable"
+    url: https://leetcode.com/problems/range-sum-query-2d-immutable/
+    level: Medium
+    note: "Prefix sums in two dimensions."
+  - title: "Corporate Flight Bookings"
+    url: https://leetcode.com/problems/corporate-flight-bookings/
+    level: Medium
+    note: "A difference array."
+  - title: "First Missing Positive"
+    url: https://leetcode.com/problems/first-missing-positive/
+    level: Hard
+    note: "Use the array itself as the notebook."
+  - title: "Maximum Subarray Sum"
+    url: https://cses.fi/problemset/task/1643
+    level: Medium
+    note: "Kadane with n up to 200,000."
+---
+An array keeps its items side by side in memory. Because every slot is the same size, the computer can work out where item 500 lives and jump straight there.
+
+<Figure scene={[{ type: "row", values: [12, 7, 31, 4, 19, 8], ptr: { start: 0, "start + 3": 3 }, tones: { 3: "look" } }]} caption="Reaching any position takes one calculation: the start, plus the position times the size of a slot." />
+
+That layout explains every cost.
+
+| Operation | Cost | Why |
+|---|---|---|
+| Read or write `a[i]` | O(1) | Jump straight there |
+| Add or remove at the end | O(1) amortised | Nothing else moves |
+| Insert or remove in the middle | O(n) | Everything after it shifts |
+| Search, unsorted | O(n) | You may have to look at everything |
+
+In Python, a `list` is a dynamic array. It holds references to its items and grows when it needs to.
+
+## Prefix sums
+
+Suppose you'll be asked for the sum of many different ranges. Adding up each one from scratch repeats the same additions again and again.
+
+Do the adding once. Let `prefix[i]` be the sum of the first `i` numbers. Then any range is one subtraction.
+
+<Viz name="arrays/prefix" />
+
+Building costs O(n), and every question after that is O(1).
+
+The same idea works for anything you can undo. Counts, XOR and products without zeros all work. Maximums don't, because you can't subtract a maximum back out.
+
+### In two dimensions
+
+For a grid, `P[r][c]` holds the sum of the rectangle above and to the left. To get any rectangle, take the big one, remove the strip above and the strip on the left, and add back the corner you removed twice.
+
+```python
+class Matrix:
+    def __init__(self, g):
+        rows, cols = len(g), len(g[0])
+        self.P = [[0] * (cols + 1) for _ in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                self.P[r + 1][c + 1] = g[r][c] + self.P[r][c + 1] + self.P[r + 1][c] - self.P[r][c]
+
+    def total(self, r1, c1, r2, c2):
+        P = self.P
+        return P[r2 + 1][c2 + 1] - P[r1][c2 + 1] - P[r2 + 1][c1] + P[r1][c1]
+```
+
+## Difference arrays
+
+This is the mirror image. You have many **updates** of the form "add x to everything from l to r", and you only read the result at the end.
+
+Mark where each change starts and where it stops. A running sum then fills in the rest.
+
+```python
+def apply_updates(n, updates):
+    diff = [0] * (n + 1)
+    for l, r, x in updates:
+        diff[l] += x          # starts here
+        diff[r + 1] -= x      # stops after r
+    out, run = [], 0
+    for d in diff[:n]:
+        run += d
+        out.append(run)
+    return out
+```
+
+Each update costs O(1), however long its range is.
+
+## Kadane's algorithm
+
+Find the block of neighbouring numbers with the largest sum. Checking every block is O(n²).
+
+Look at it from the position of one number, x. The best block **ending at x** is either x joined to the best block before it, or x on its own. If the total so far is negative, it can only hurt, so drop it.
+
+<Viz name="arrays/kadane" />
+
+This is the first example of a powerful habit: ask for the best answer *ending here*, and build it from the best answer ending one step earlier.
+
+<Note kind="trap">
+Start `best` with the first number, not with 0. If every number is negative, starting from 0 gives an answer that isn't a real block.
+</Note>
+
+## Changing an array in place
+
+Many problems ask for O(1) extra space. The usual method is a **write pointer**. Read every item with one pointer, and write the ones you keep with another.
+
+```python
+def remove_zeros(nums):
+    write = 0
+    for x in nums:
+        if x != 0:
+            nums[write] = x
+            write += 1
+    return write          # the first `write` items are the ones kept
+```
+
+## When to reach for it
+
+- "Sum of the range from l to r", asked many times: prefix sums.
+- "Add x to a whole range", many times, read once: a difference array.
+- "Best contiguous block": Kadane.
+- "Do it in place": a write pointer.
+
+## Check yourself
+
+<Check q="Why does prefix have one more item than nums?">
+`prefix[0] = 0` is the sum of nothing. Without it, a range that starts at position 0 would need its own special case.
+</Check>
+<Check q="Can prefix sums handle an array whose values keep changing?">
+Not well. One change affects every prefix after it, so each update costs O(n). If you need both fast updates and fast sums, use a [Fenwick tree](/learn/dsa/range-queries).
+</Check>

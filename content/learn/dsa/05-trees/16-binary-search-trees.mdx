@@ -1,0 +1,149 @@
+---
+title: "Binary search trees"
+summary: "Keep data in order while it changes, and still find anything quickly."
+cover: { viz: trees/search, step: 2 }
+needs: [binary-trees, binary-search]
+problems:
+  - title: "Search in a Binary Search Tree"
+    url: https://leetcode.com/problems/search-in-a-binary-search-tree/
+    level: Easy
+    note: "Go left or go right."
+  - title: "Insert into a Binary Search Tree"
+    url: https://leetcode.com/problems/insert-into-a-binary-search-tree/
+    level: Medium
+    note: "The animation."
+  - title: "Validate Binary Search Tree"
+    url: https://leetcode.com/problems/validate-binary-search-tree/
+    level: Medium
+    note: "Pass a range down. Checking only the children isn't enough."
+  - title: "Lowest Common Ancestor of a Binary Search Tree"
+    url: https://leetcode.com/problems/lowest-common-ancestor-of-a-binary-search-tree/
+    level: Medium
+    note: "The first node that sits between the two."
+  - title: "Kth Smallest Element in a BST"
+    url: https://leetcode.com/problems/kth-smallest-element-in-a-bst/
+    level: Medium
+    note: "An inorder walk that stops early."
+  - title: "Convert Sorted Array to Binary Search Tree"
+    url: https://leetcode.com/problems/convert-sorted-array-to-binary-search-tree/
+    level: Easy
+    note: "The middle becomes the root."
+  - title: "Delete Node in a BST"
+    url: https://leetcode.com/problems/delete-node-in-a-bst/
+    level: Medium
+    note: "Three cases. Take them one at a time."
+  - title: "Binary Search Tree Iterator"
+    url: https://leetcode.com/problems/binary-search-tree-iterator/
+    level: Medium
+    note: "An inorder walk you can pause."
+  - title: "Recover Binary Search Tree"
+    url: https://leetcode.com/problems/recover-binary-search-tree/
+    level: Medium
+    note: "Two values were swapped. Find where the order breaks."
+---
+A sorted array is quick to search and slow to change. A linked list is quick to change and slow to search. A binary search tree (BST) tries to give you both.
+
+The rule: for **every** node, everything on its left is smaller, and everything on its right is bigger.
+
+## Search and insert
+
+At each node, one comparison tells you which side to follow. The other side can be ignored entirely, just as in [binary search](/learn/dsa/binary-search).
+
+<Viz name="trees/search" />
+
+Each step goes down one level, so search, insert and delete all cost O(height).
+
+## Reading it in order
+
+An **inorder** walk visits the values from smallest to largest. That turns many BST questions into questions about a sorted list.
+
+```python
+def kth_smallest(root, k):
+    stack, node = [], root
+    while stack or node:
+        while node:                  # go as far left as possible
+            stack.append(node)
+            node = node.left
+        node = stack.pop()
+        k -= 1
+        if k == 0:
+            return node.val
+        node = node.right
+```
+
+## Checking that a tree is valid
+
+It is tempting to check only that each child is on the correct side of its parent. That misses mistakes further down.
+
+<Figure scene={[{ type: "graph", h: 180, nodes: [{ id: 0, text: 5, x: 170, y: 24, tone: "look" }, { id: 1, text: 2, x: 90, y: 86 }, { id: 2, text: 8, x: 250, y: 86 }, { id: 3, text: 4, x: 205, y: 148, tone: "clash", note: "4 is under 5's right" }, { id: 4, text: 9, x: 295, y: 148 }], edges: [{ a: 0, b: 1 }, { a: 0, b: 2 }, { a: 2, b: 3 }, { a: 2, b: 4 }] }]} caption="4 is smaller than its parent 8, which looks fine. But it sits on the right of 5, so the tree is not valid." />
+
+Pass down the range that each node must fit inside.
+
+```python
+def is_valid(node, low=float("-inf"), high=float("inf")):
+    if not node:
+        return True
+    if not low < node.val < high:
+        return False
+    return is_valid(node.left, low, node.val) and is_valid(node.right, node.val, high)
+```
+
+## Deleting a node
+
+There are three cases.
+
+1. **No children.** Remove it.
+2. **One child.** Put the child in its place.
+3. **Two children.** Find the smallest value on the right side. It is the next value in order, so copy it here and then delete it from down there.
+
+```python
+def delete(node, x):
+    if not node:
+        return None
+    if x < node.val:
+        node.left = delete(node.left, x)
+    elif x > node.val:
+        node.right = delete(node.right, x)
+    else:
+        if not node.left:
+            return node.right
+        if not node.right:
+            return node.left
+        nxt = node.right
+        while nxt.left:
+            nxt = nxt.left
+        node.val = nxt.val
+        node.right = delete(node.right, nxt.val)
+    return node
+```
+
+## When the tree leans over
+
+Insert 1, 2, 3, 4, 5 in that order and every value goes to the right. The tree becomes a chain, and every operation becomes O(n).
+
+**Self-balancing** trees prevent this. After each change they do small **rotations** that lift a deep node up without breaking the order.
+
+<Figure scene={[{ type: "graph", h: 170, nodes: [{ id: "a1", text: 1, x: 30, y: 26 }, { id: "a2", text: 2, x: 75, y: 82, tone: "look" }, { id: "a3", text: 3, x: 120, y: 138 }, { id: "b2", text: 2, x: 265, y: 46, tone: "look" }, { id: "b1", text: 1, x: 220, y: 108 }, { id: "b3", text: 3, x: 310, y: 108 }], edges: [{ a: "a1", b: "a2" }, { a: "a2", b: "a3" }, { a: "b2", b: "b1" }, { a: "b2", b: "b3" }] }]} caption="A left rotation. 2 moves up and 1 moves down. The order 1, 2, 3 is unchanged, but the tree is shorter." />
+
+You rarely write these yourself. It helps to know the names.
+
+| Tree | Used in |
+|---|---|
+| Red-black | `TreeMap` in Java, `map` in most C++ libraries |
+| AVL | Kept more strictly balanced, so lookups are slightly faster |
+| B-tree and B+ tree | Database indexes, where each node holds many keys to save disk reads |
+
+Python has no balanced tree built in. People usually use `bisect` on a sorted list, or the `sortedcontainers` package.
+
+## BST or hash map?
+
+A [hash map](/learn/dsa/hashing) is faster for plain lookups. Choose an ordered tree when you need the smallest, the largest, the next one after x, or everything between two values.
+
+## Check yourself
+
+<Check q="Why do databases use B-trees rather than binary trees?">
+Reading a block from disk is slow, but each block holds a lot. A B-tree node fills a block with many keys, so a tree with millions of entries is only three or four levels deep.
+</Check>
+<Check q="How do you find the next larger value after a node?">
+If it has a right subtree, take the smallest value in there. Otherwise, it is the closest ancestor for which this node lies on the left side.
+</Check>

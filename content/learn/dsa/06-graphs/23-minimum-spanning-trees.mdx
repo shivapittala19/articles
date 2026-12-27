@@ -1,0 +1,115 @@
+---
+title: "Minimum spanning trees"
+summary: "Connect everything for the lowest total cost."
+cover: { viz: graphs/kruskal, step: 4 }
+needs: [union-find, heaps]
+problems:
+  - title: "Min Cost to Connect All Points"
+    url: https://leetcode.com/problems/min-cost-to-connect-all-points/
+    level: Medium
+    note: "Every pair is an edge, which suits Prim."
+  - title: "Find Critical and Pseudo-Critical Edges in Minimum Spanning Tree"
+    url: https://leetcode.com/problems/find-critical-and-pseudo-critical-edges-in-minimum-spanning-tree/
+    level: Hard
+    note: "Force an edge in, then leave it out."
+  - title: "Remove Max Number of Edges to Keep Graph Fully Traversable"
+    url: https://leetcode.com/problems/remove-max-number-of-edges-to-keep-graph-fully-traversable/
+    level: Hard
+    note: "Union-find that keeps as few edges as it can."
+  - title: "Checking Existence of Edge Length Limited Paths"
+    url: https://leetcode.com/problems/checking-existence-of-edge-length-limited-paths/
+    level: Hard
+    note: "Sort the questions as well as the edges."
+  - title: "Road Reparation"
+    url: https://cses.fi/problemset/task/1675
+    level: Medium
+    note: "A direct MST with a large input."
+---
+You have to lay cable so that every building is connected, and each possible link has a price. You don't need a loop anywhere, because removing one edge of a loop keeps everything connected and saves money.
+
+So the answer is a tree that reaches every node: a **spanning tree**. With n nodes it has exactly n − 1 edges. The cheapest one is the **minimum spanning tree**, or MST.
+
+## Kruskal: cheapest edge first
+
+Sort the edges by price. Take each one unless it would connect two nodes that are **already connected**. [Union-find](/learn/dsa/union-find) answers that question instantly.
+
+<Viz name="graphs/kruskal" />
+
+Sorting is the slowest part, so it costs O(E log E).
+
+```python
+def kruskal(n, edges):
+    parent = list(range(n))
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    total = used = 0
+    for w, a, b in sorted(edges):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+            total += w
+            used += 1
+    return total if used == n - 1 else None     # None: it can't be connected
+```
+
+## Why is grabbing the cheapest safe?
+
+Split the nodes into any two groups. Something must cross between them, and the **cheapest crossing edge** is always a safe choice.
+
+Suppose a tree used a dearer crossing instead. Add the cheap one, and you get a loop that crosses the split twice. Remove the dearer crossing. Everything is still connected, and the total is no higher.
+
+This is the **cut property**. Both algorithms on this page rely on it.
+
+## Prim: grow from one place
+
+Start anywhere. Again and again, add the cheapest edge that reaches a **new** node. It looks almost exactly like [Dijkstra](/learn/dsa/shortest-paths).
+
+```python
+import heapq
+
+def prim(graph, start):
+    seen, total = set(), 0
+    heap = [(0, start)]
+    while heap:
+        w, node = heapq.heappop(heap)
+        if node in seen:
+            continue
+        seen.add(node)
+        total += w
+        for nxt, cost in graph[node]:
+            if nxt not in seen:
+                heapq.heappush(heap, (cost, nxt))     # only the edge, not a total
+    return total if len(seen) == len(graph) else None
+```
+
+<Note kind="trap">
+Prim pushes the price of **one edge**. Dijkstra pushes the **total distance** from the start. Mixing them up gives code that runs happily and returns the wrong answer.
+</Note>
+
+## Which one?
+
+| | Kruskal | Prim |
+|---|---|---|
+| Needs | Union-find, a list of edges | A heap, an adjacency list |
+| Cost | O(E log E) | O(E log V) |
+| Good when | There aren't too many edges | Nearly every pair is connected |
+
+When every pair of n points is an edge, use Prim with a plain array instead of a heap. It costs O(n²), which beats sorting n² edges.
+
+## An MST isn't a set of shortest paths
+
+An MST minimises the **total** cost of the network. The route between two particular nodes inside it may be far from the shortest. If you need shortest routes, use Dijkstra.
+
+It does promise something else that is useful. Between any two nodes, the MST path has the smallest possible **largest edge**. So "avoid the worst road" problems can be solved with an MST.
+
+## Check yourself
+
+<Check q="How would you find a maximum spanning tree?">
+Sort the edges from the most expensive to the cheapest, or negate every weight. Nothing else changes.
+</Check>
+<Check q="When is the MST unique?">
+Whenever all the weights are different. With ties, there may be several trees, but they all have the same total.
+</Check>

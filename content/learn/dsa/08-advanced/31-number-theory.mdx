@@ -1,0 +1,184 @@
+---
+title: "Maths for algorithms"
+summary: "Divisors, primes, remainders and counting. The small toolkit that keeps coming back."
+cover: { viz: maths/sieve, step: 3 }
+needs: [complexity, recursion]
+problems:
+  - title: "Greatest Common Divisor of Strings"
+    url: https://leetcode.com/problems/greatest-common-divisor-of-strings/
+    level: Easy
+    note: "Euclid in disguise."
+  - title: "Count Primes"
+    url: https://leetcode.com/problems/count-primes/
+    level: Medium
+    note: "The sieve."
+  - title: "Happy Number"
+    url: https://leetcode.com/problems/happy-number/
+    level: Easy
+    note: "It either reaches 1 or loops. You know how to detect a loop."
+  - title: "Ugly Number II"
+    url: https://leetcode.com/problems/ugly-number-ii/
+    level: Medium
+    note: "Three pointers merging three lists."
+  - title: "Super Pow"
+    url: https://leetcode.com/problems/super-pow/
+    level: Medium
+    note: "Powers under a modulus."
+  - title: "Factorial Trailing Zeroes"
+    url: https://leetcode.com/problems/factorial-trailing-zeroes/
+    level: Medium
+    note: "Count the fives."
+  - title: "Water and Jug Problem"
+    url: https://leetcode.com/problems/water-and-jug-problem/
+    level: Medium
+    note: "The GCD decides."
+  - title: "Random Pick with Weight"
+    url: https://leetcode.com/problems/random-pick-with-weight/
+    level: Medium
+    note: "Prefix sums and binary search."
+  - title: "Count Good Numbers"
+    url: https://leetcode.com/problems/count-good-numbers/
+    level: Medium
+    note: "Multiply the choices, with fast powers."
+  - title: "Exponentiation"
+    url: https://cses.fi/problemset/task/1095
+    level: Easy
+    note: "Fast power, many times."
+  - title: "Counting Divisors"
+    url: https://cses.fi/problemset/task/1713
+    level: Medium
+    note: "A sieve that counts."
+  - title: "Binomial Coefficients"
+    url: https://cses.fi/problemset/task/1079
+    level: Medium
+    note: "Factorials and inverses."
+---
+You don't need much maths for algorithms, but a handful of tools appear again and again.
+
+## Greatest common divisor
+
+The GCD of two numbers is the largest number that divides both. Euclid's method is over two thousand years old and still the best way: replace the larger number with the remainder.
+
+<Viz name="maths/gcd" />
+
+It works because anything that divides both a and b also divides `a - b`, and so it divides the remainder as well. The cost is O(log n).
+
+The **least common multiple** follows from it.
+
+```python
+from math import gcd
+
+def lcm(a, b):
+    return a // gcd(a, b) * b        # divide first to keep the numbers small
+```
+
+## Primes
+
+To test **one** number, try dividing by everything up to its square root. If n = a × b, the smaller of the two can't be more than √n.
+
+```python
+def is_prime(n):
+    if n < 2:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 1
+    return True
+```
+
+To find **all** the primes up to n, cross out multiples.
+
+<Viz name="maths/sieve" />
+
+### Breaking a number into primes
+
+Divide out each factor completely before moving on. Whatever is left at the end is itself prime.
+
+```python
+def factorize(n):
+    out, d = {}, 2
+    while d * d <= n:
+        while n % d == 0:
+            out[d] = out.get(d, 0) + 1
+            n //= d
+        d += 1
+    if n > 1:
+        out[n] = out.get(n, 0) + 1
+    return out
+```
+
+If n = 2³ × 5¹, a divisor uses 0 to 3 twos and 0 or 1 fives. So there are 4 × 2 = 8 divisors.
+
+## Working with remainders
+
+Huge answers are often asked for "modulo 10⁹ + 7". You can take the remainder at every step of adding, subtracting and multiplying, and the final result is the same.
+
+```python
+MOD = 10**9 + 7
+
+def fast_power(x, n, mod=MOD):
+    result = 1
+    x %= mod
+    while n:
+        if n & 1:
+            result = result * x % mod
+        x = x * x % mod
+        n >>= 1
+    return result
+```
+
+This reads n in [binary](/learn/dsa/bits) and takes O(log n) steps. Python's `pow(x, n, mod)` does the same.
+
+**Division is different.** You can't divide remainders directly. Multiply by the **inverse** instead. When the modulus is prime, the inverse of a is a raised to the power mod − 2, by Fermat's little theorem.
+
+<Note kind="trap">
+In C++, Java and JavaScript, `-3 % 5` is `-3`. In Python it is `2`. When you subtract under a modulus in those languages, add the modulus back: `((a - b) % m + m) % m`.
+</Note>
+
+## Counting
+
+- **Independent choices multiply.** 3 shirts and 4 trousers make 12 outfits.
+- **Orders of n things:** n!
+- **Choosing k from n, where order doesn't matter:** C(n, k) = n! / (k! × (n − k)!)
+
+For many C(n, k) questions under a modulus, prepare the factorials once.
+
+```python
+def make_choose(limit, mod=MOD):
+    fact = [1] * (limit + 1)
+    for i in range(1, limit + 1):
+        fact[i] = fact[i - 1] * i % mod
+    inv = [1] * (limit + 1)
+    inv[limit] = pow(fact[limit], mod - 2, mod)
+    for i in range(limit, 0, -1):
+        inv[i - 1] = inv[i] * i % mod
+    def choose(n, k):
+        if k < 0 or k > n:
+            return 0
+        return fact[n] * inv[k] % mod * inv[n - k] % mod
+    return choose
+```
+
+**Pigeonhole.** With 13 people, two share a birth month. If you have more things than boxes, some box holds at least two. It sounds too simple to be useful, but it proves why many loops must repeat.
+
+**Count the opposite.** "At least one" is often easier as "everything minus none".
+
+## Sums worth knowing
+
+| Sum | Result | Where it appears |
+|---|---|---|
+| 1 + 2 + … + n | n(n + 1) / 2 | A loop inside a shrinking loop |
+| 1 + 2 + 4 + … + 2ᵏ | 2ᵏ⁺¹ − 1 | Growing arrays, nodes in a full tree |
+| n + n/2 + n/4 + … | about 2n | Quickselect, building a heap |
+| n/1 + n/2 + n/3 + … + n/n | about n ln n | Looping over the multiples of every number |
+
+## Check yourself
+
+<Check q="Why does the sieve start crossing out at p × p?">
+Any smaller multiple, such as 3p, has a factor smaller than p. It was crossed out when that smaller factor had its turn.
+</Check>
+<Check q="How many zeros does 100! end with?">
+Each zero needs a 2 and a 5, and there are plenty of 2s. Count the fives: 100/5 = 20 numbers give one, and 100/25 = 4 of them give an extra one. That makes **24**.
+</Check>

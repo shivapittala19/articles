@@ -1,0 +1,163 @@
+---
+title: "Heaps and priority queues"
+summary: "Always know the smallest item, even while new ones keep arriving."
+cover: { viz: trees/heap, step: 3 }
+needs: [binary-trees]
+problems:
+  - title: "Last Stone Weight"
+    url: https://leetcode.com/problems/last-stone-weight/
+    level: Easy
+    note: "Repeatedly take the two largest."
+  - title: "Kth Largest Element in a Stream"
+    url: https://leetcode.com/problems/kth-largest-element-in-a-stream/
+    level: Easy
+    note: "Keep a heap of size k."
+  - title: "K Closest Points to Origin"
+    url: https://leetcode.com/problems/k-closest-points-to-origin/
+    level: Medium
+    note: "Top k with a custom key."
+  - title: "Top K Frequent Words"
+    url: https://leetcode.com/problems/top-k-frequent-words/
+    level: Medium
+    note: "Break ties carefully."
+  - title: "Task Scheduler"
+    url: https://leetcode.com/problems/task-scheduler/
+    level: Medium
+    note: "Always run whatever you have most of."
+  - title: "Reorganize String"
+    url: https://leetcode.com/problems/reorganize-string/
+    level: Medium
+    note: "The same greedy idea."
+  - title: "Merge k Sorted Lists"
+    url: https://leetcode.com/problems/merge-k-sorted-lists/
+    level: Hard
+    note: "A heap holding one item from each list."
+  - title: "Find Median from Data Stream"
+    url: https://leetcode.com/problems/find-median-from-data-stream/
+    level: Hard
+    note: "Two heaps, back to back."
+  - title: "IPO"
+    url: https://leetcode.com/problems/ipo/
+    level: Hard
+    note: "One heap for what you can afford, sorted by profit."
+  - title: "Smallest Range Covering Elements from K Lists"
+    url: https://leetcode.com/problems/smallest-range-covering-elements-from-k-lists/
+    level: Hard
+    note: "A heap for the minimum while you track the maximum."
+---
+A hospital doesn't treat patients in the order they arrive. It treats the most urgent first, and new patients keep coming in. A **priority queue** does the same: add anything at any time, and always take out the most important item next.
+
+A **heap** is the usual way to build one.
+
+## The shape and the rule
+
+A heap is a binary tree that is completely filled, level by level from the left. In a **min-heap**, every parent is smaller than or equal to its children. So the smallest item is always at the top.
+
+Nothing is promised about left against right. A heap is only partly sorted, and that is why it is cheap to maintain.
+
+<Viz name="trees/heap" />
+
+Because there are no gaps, the tree fits in a plain array. No arrows are needed.
+
+- The children of position i are at `2i + 1` and `2i + 2`.
+- Its parent is at `(i - 1) // 2`.
+
+| Operation | Cost |
+|---|---|
+| Look at the smallest | O(1) |
+| Push, pop | O(log n) |
+| Build from a list | O(n) |
+| Find any other item | O(n) |
+
+Building costs only O(n) because most nodes are near the bottom and have almost nowhere to sink.
+
+## In Python
+
+`heapq` works on an ordinary list, and it is always a min-heap.
+
+```python
+import heapq
+
+tasks = []
+heapq.heappush(tasks, (2, "write tests"))
+heapq.heappush(tasks, (1, "fix login"))
+priority, name = heapq.heappop(tasks)      # (1, "fix login")
+```
+
+For a max-heap, push negative numbers and flip the sign when you take them out.
+
+<Note kind="trap">
+When two tuples tie on the first value, Python compares the second. If that is an object with no order, such as a `ListNode`, it crashes. Add a counter in the middle: `(priority, count, node)`.
+</Note>
+
+## Top k
+
+To find the k **largest** items, keep a **min**-heap of size k. It sounds backwards. The top of the heap is the weakest of your current best, so it is the one to push out when something better comes along.
+
+```python
+def k_largest(nums, k):
+    heap = []
+    for x in nums:
+        heapq.heappush(heap, x)
+        if len(heap) > k:
+            heapq.heappop(heap)
+    return sorted(heap, reverse=True)
+```
+
+That is O(n log k) time and O(k) memory, so it works on a stream too large to store.
+
+## Merging k sorted lists
+
+The smallest remaining item must be at the front of one of the lists. Keep just those fronts in a heap.
+
+```python
+def merge_all(lists):
+    heap = [(lst[0], i, 0) for i, lst in enumerate(lists) if lst]
+    heapq.heapify(heap)
+    out = []
+    while heap:
+        value, i, j = heapq.heappop(heap)
+        out.append(value)
+        if j + 1 < len(lists[i]):
+            heapq.heappush(heap, (lists[i][j + 1], i, j + 1))
+    return out
+```
+
+With n items in total, that is O(n log k).
+
+## A running median
+
+Split the numbers into a lower half and an upper half. Keep the lower half in a max-heap and the upper half in a min-heap. The median is always at one or both of the tops.
+
+```python
+class Median:
+    def __init__(self):
+        self.low, self.high = [], []       # low is a max-heap, stored as negatives
+
+    def add(self, x):
+        heapq.heappush(self.low, -x)
+        heapq.heappush(self.high, -heapq.heappop(self.low))
+        if len(self.high) > len(self.low):
+            heapq.heappush(self.low, -heapq.heappop(self.high))
+
+    def median(self):
+        if len(self.low) > len(self.high):
+            return -self.low[0]
+        return (self.high[0] - self.low[0]) / 2
+```
+
+## When to reach for it
+
+- "The k largest, smallest, closest or most frequent".
+- "Repeatedly take the best one, then add something back".
+- Merging many sorted sources.
+- [Dijkstra's algorithm](/learn/dsa/shortest-paths) and [Prim's algorithm](/learn/dsa/minimum-spanning-trees).
+
+## Check yourself
+
+<Check q="Is a sorted array a valid min-heap?">
+Yes. Every parent comes before its children, so it is never larger. The opposite isn't true: a heap is usually not sorted.
+</Check>
+<Check q="How would you sort with a heap, and what does it cost?">
+Build the heap in O(n), then pop n times at O(log n) each. That is **heapsort**, O(n log n), and it can be done inside the original array.
+</Check>

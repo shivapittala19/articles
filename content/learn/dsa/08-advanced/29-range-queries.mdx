@@ -1,0 +1,196 @@
+---
+title: "Segment trees and Fenwick trees"
+summary: "Fast answers about any range, even while the numbers change."
+cover: { viz: ranges/segment, step: 9 }
+needs: [arrays, binary-trees, bits]
+problems:
+  - title: "Range Sum Query - Mutable"
+    url: https://leetcode.com/problems/range-sum-query-mutable/
+    level: Medium
+    note: "Write it with both trees."
+  - title: "My Calendar I"
+    url: https://leetcode.com/problems/my-calendar-i/
+    level: Medium
+    note: "Can you book without overlaps?"
+  - title: "The Skyline Problem"
+    url: https://leetcode.com/problems/the-skyline-problem/
+    level: Hard
+    note: "A classic with several solutions."
+  - title: "Falling Squares"
+    url: https://leetcode.com/problems/falling-squares/
+    level: Hard
+    note: "Raise a range to a new height."
+  - title: "Longest Increasing Subsequence II"
+    url: https://leetcode.com/problems/longest-increasing-subsequence-ii/
+    level: Hard
+    note: "LIS with a segment tree over values."
+  - title: "Block Placement Queries"
+    url: https://leetcode.com/problems/block-placement-queries/
+    level: Hard
+    note: "Hard, with updates and maximums together."
+  - title: "Static Range Minimum Queries"
+    url: https://cses.fi/problemset/task/1647
+    level: Medium
+    note: "A sparse table."
+  - title: "Dynamic Range Sum Queries"
+    url: https://cses.fi/problemset/task/1648
+    level: Medium
+    note: "A Fenwick tree."
+  - title: "Dynamic Range Minimum Queries"
+    url: https://cses.fi/problemset/task/1649
+    level: Medium
+    note: "A segment tree."
+  - title: "Range Updates and Sums"
+    url: https://cses.fi/problemset/task/1735
+    level: Hard
+    note: "Lazy updates."
+---
+[Prefix sums](/learn/dsa/arrays) answer any range in O(1), as long as nothing changes. Change one number, and up to n prefixes are wrong. A plain array has the opposite problem: updates are instant, and sums are slow.
+
+Both structures here give you O(log n) for **both**.
+
+| | Update one item | Ask about a range |
+|---|---|---|
+| Plain array | O(1) | O(n) |
+| Prefix sums | O(n) | O(1) |
+| Fenwick or segment tree | O(log n) | O(log n) |
+
+## Segment tree
+
+Build a tree over the array. Each leaf is one item, and each parent summarises its two children: their sum, minimum, maximum, or anything else you can combine.
+
+To answer a question about a range, start at the top. If a node lies **fully inside** the range, take its answer and go no deeper. If it lies **fully outside**, ignore it. If it is split, ask both children.
+
+<Viz name="ranges/segment" />
+
+There is a short version that needs no recursion. Leaves sit in the second half of an array, and the parent of `i` is `i // 2`.
+
+```python
+class SegmentTree:
+    def __init__(self, nums, combine=min, empty=float("inf")):
+        self.n, self.combine, self.empty = len(nums), combine, empty
+        self.t = [empty] * self.n + list(nums)
+        for i in range(self.n - 1, 0, -1):
+            self.t[i] = combine(self.t[2 * i], self.t[2 * i + 1])
+
+    def update(self, i, value):
+        i += self.n
+        self.t[i] = value
+        while i > 1:
+            i //= 2
+            self.t[i] = self.combine(self.t[2 * i], self.t[2 * i + 1])
+
+    def query(self, l, r):                    # both ends included
+        out = self.empty
+        l += self.n
+        r += self.n + 1
+        while l < r:
+            if l & 1:
+                out = self.combine(out, self.t[l])
+                l += 1
+            if r & 1:
+                r -= 1
+                out = self.combine(out, self.t[r])
+            l //= 2
+            r //= 2
+        return out
+```
+
+This works for sums, minimums, maximums and GCDs, where the order of combining doesn't matter.
+
+### Changing a whole range
+
+To add 5 to a million items, don't visit them. Leave a note at the few nodes that cover the range: "everything below me is owed 5". Pass the note down only when you need to look inside. This is **lazy propagation**, and it keeps range updates at O(log n).
+
+## Fenwick tree
+
+Also called a binary indexed tree (BIT). It only handles things you can subtract, such as sums, but it is tiny and fast.
+
+Each position stores the sum of a block that ends there. The length of the block is the position's **lowest set bit**, which is `i & -i`.
+
+<Viz name="ranges/fenwick" />
+
+```python
+class Fenwick:
+    def __init__(self, n):
+        self.tree = [0] * (n + 1)
+
+    def add(self, i, delta):                  # i counts from 0
+        i += 1
+        while i < len(self.tree):
+            self.tree[i] += delta
+            i += i & -i                       # the next block that contains i
+
+    def prefix(self, i):                      # the sum of items 0 to i
+        i += 1
+        total = 0
+        while i > 0:
+            total += self.tree[i]
+            i -= i & -i                       # the block before this one
+        return total
+
+    def range_sum(self, l, r):
+        return self.prefix(r) - (self.prefix(l - 1) if l else 0)
+```
+
+## Counting with a Fenwick tree
+
+A Fenwick tree over **values** instead of positions answers "how many numbers so far are smaller than x?". Going from right to left, that counts the smaller items after each number.
+
+```python
+def smaller_after(nums):
+    rank = {v: i for i, v in enumerate(sorted(set(nums)))}
+    fen = Fenwick(len(rank))
+    out = []
+    for x in reversed(nums):
+        r = rank[x]
+        out.append(fen.prefix(r - 1) if r else 0)
+        fen.add(r, 1)
+    return out[::-1]
+```
+
+Replacing values with their ranks is called **coordinate compression**. It lets the tree handle values up to a billion while staying as small as the list.
+
+## Sparse table: when nothing changes
+
+For minimums on data that never changes, you can do even better. Store the minimum of every block whose length is a power of two. Any range is covered by **two** such blocks. They may overlap, and for a minimum that does no harm.
+
+```python
+class SparseTable:
+    def __init__(self, nums):
+        self.t = [list(nums)]
+        k = 1
+        while 2 * k <= len(nums):
+            prev = self.t[-1]
+            self.t.append([min(prev[i], prev[i + k]) for i in range(len(prev) - k)])
+            k *= 2
+
+    def query(self, l, r):
+        j = (r - l + 1).bit_length() - 1
+        return min(self.t[j][l], self.t[j][r - (1 << j) + 1])
+```
+
+It takes O(n log n) to build and O(1) for each question.
+
+## Which one?
+
+| Situation | Use |
+|---|---|
+| Sums, no changes | Prefix sums |
+| Minimum or maximum, no changes | Sparse table |
+| Sums, with changes | Fenwick tree |
+| Minimum, maximum or anything unusual, with changes | Segment tree |
+| Changes to whole ranges | Segment tree with lazy propagation |
+
+<Note kind="trap">
+Fenwick trees count from 1 inside. Position 0 has no lowest set bit, so `add(0, x)` would loop for ever. The class above hides that by adding 1 on the way in.
+</Note>
+
+## Check yourself
+
+<Check q="Why can't a plain Fenwick tree answer the minimum of a range?">
+It finds a range by subtracting one prefix from another. You can't subtract a minimum: knowing the minimum of the first 10 and of the first 4 doesn't tell you the minimum of 5 to 10.
+</Check>
+<Check q="Why do overlapping blocks work for minimums but not sums?">
+Counting an item twice doesn't change a minimum. It does change a sum.
+</Check>

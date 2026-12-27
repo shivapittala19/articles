@@ -1,0 +1,176 @@
+---
+title: "Backtracking"
+summary: "Try a choice, go deeper, and take it back if it doesn't work out."
+cover: { viz: backtrack/queens, step: 14 }
+needs: [recursion]
+problems:
+  - title: "Subsets"
+    url: https://leetcode.com/problems/subsets/
+    level: Medium
+    note: "Take it or leave it."
+  - title: "Permutations"
+    url: https://leetcode.com/problems/permutations/
+    level: Medium
+    note: "Every order. Track what you've used."
+  - title: "Combination Sum"
+    url: https://leetcode.com/problems/combination-sum/
+    level: Medium
+    note: "You may reuse a number, so don't move on after taking it."
+  - title: "Letter Combinations of a Phone Number"
+    url: https://leetcode.com/problems/letter-combinations-of-a-phone-number/
+    level: Medium
+    note: "One level of the tree for each digit."
+  - title: "Generate Parentheses"
+    url: https://leetcode.com/problems/generate-parentheses/
+    level: Medium
+    note: "Only make choices that can still succeed."
+  - title: "Subsets II"
+    url: https://leetcode.com/problems/subsets-ii/
+    level: Medium
+    note: "Skip a duplicate at the same level."
+  - title: "Combination Sum II"
+    url: https://leetcode.com/problems/combination-sum-ii/
+    level: Medium
+    note: "The same skipping rule, with a target."
+  - title: "Word Search"
+    url: https://leetcode.com/problems/word-search/
+    level: Medium
+    note: "Backtracking on a grid. Mark, explore, unmark."
+  - title: "Palindrome Partitioning"
+    url: https://leetcode.com/problems/palindrome-partitioning/
+    level: Medium
+    note: "Choose where to cut next."
+  - title: "N-Queens"
+    url: https://leetcode.com/problems/n-queens/
+    level: Hard
+    note: "The animation, but find every solution."
+  - title: "Sudoku Solver"
+    url: https://leetcode.com/problems/sudoku-solver/
+    level: Hard
+    note: "Try, check, undo, on a bigger board."
+  - title: "Chessboard and Queens"
+    url: https://cses.fi/problemset/task/1624
+    level: Medium
+    note: "Queens with some squares blocked."
+---
+You're in a maze. At each fork you pick a path. If it leads to a dead end, you walk back to the last fork and try the next one. That is all backtracking is.
+
+It explores every possibility, but in an organised way, and it gives up early on paths that can't work.
+
+## The tree of choices
+
+Every backtracking problem is a tree. Each level is one decision, each branch is one option, and each path from the top to a leaf is one complete attempt.
+
+<Viz name="backtrack/subsets" />
+
+## The template
+
+```python
+def solve(path, choices):
+    if is_complete(path):
+        save(path[:])                # a copy!
+        return
+    for c in choices:
+        if not allowed(path, c):
+            continue                 # cut this branch off
+        path.append(c)               # choose
+        solve(path, choices)         # explore
+        path.pop()                   # undo
+```
+
+**Choose, explore, undo.** The undo step matters because every branch shares the same `path`. When a branch returns, everything must look exactly as it did before.
+
+<Note kind="trap">
+Write `out.append(path[:])`, not `out.append(path)`. Without the copy, you save the same list many times, and it ends up empty.
+</Note>
+
+## Three questions, three shapes
+
+**Subsets and combinations.** Order doesn't matter, so only look forward. A `start` position stops you from producing both `[1, 2]` and `[2, 1]`.
+
+```python
+def combinations(n, k):
+    out, path = [], []
+    def go(start):
+        if len(path) == k:
+            out.append(path[:])
+            return
+        for x in range(start, n + 1):
+            path.append(x)
+            go(x + 1)
+            path.pop()
+    go(1)
+    return out
+```
+
+**Permutations.** Order matters, so look at everything and skip what you have already used.
+
+```python
+def permutations(nums):
+    out, path, used = [], [], [False] * len(nums)
+    def go():
+        if len(path) == len(nums):
+            out.append(path[:])
+            return
+        for i, x in enumerate(nums):
+            if used[i]:
+                continue
+            used[i] = True
+            path.append(x)
+            go()
+            path.pop()
+            used[i] = False
+    go()
+    return out
+```
+
+**Duplicates in the input.** Sort first. Then, at each level, use each value only once.
+
+```python
+def unique_subsets(nums):
+    nums.sort()
+    out, path = [], []
+    def go(start):
+        out.append(path[:])
+        for i in range(start, len(nums)):
+            if i > start and nums[i] == nums[i - 1]:
+                continue                 # this level already tried this value
+            path.append(nums[i])
+            go(i + 1)
+            path.pop()
+    go(0)
+    return out
+```
+
+## Cutting branches early
+
+Speed comes from spotting failure as soon as possible. This is called **pruning**. In N-Queens, we check each queen as we place it, so one bad square rules out every board below it.
+
+<Viz name="backtrack/queens" />
+
+Three ways to prune more:
+
+- Check the rule **before** you go deeper, not at the leaf.
+- Sort the choices, so that once one is too big you can stop the whole loop.
+- Decide the most restricted thing first. In Sudoku, fill the cell with the fewest options.
+
+## What it costs
+
+Backtracking is exponential by nature: O(2ⁿ) for subsets and O(n!) for permutations, times the cost of copying each result. That's fine when n is around 10 to 20. If n is much larger, the problem probably wants [dynamic programming](/learn/dsa/dp-basics) or a [greedy](/learn/dsa/greedy) idea.
+
+## When to reach for it
+
+- "List **all**…", "generate every…"
+- "Is there **any** arrangement that…" with a small n.
+- Puzzles with rules: Sudoku, crosswords, queens.
+
+If you only need to **count** the ways, or find the **best** one, and the same situation can be reached along several paths, use dynamic programming instead.
+
+## Check yourself
+
+<Check q="In combination sum you may reuse a number. What changes in the recursive call?">
+Pass `i` instead of `i + 1`, so the same number can be chosen again at the next level.
+</Check>
+<Check q="In word search, why must a cell be unmarked when you leave it?">
+A different path may need that cell. The mark only means "used by the path I'm on now".
+</Check>

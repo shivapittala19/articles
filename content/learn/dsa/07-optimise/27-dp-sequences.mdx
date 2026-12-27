@@ -1,0 +1,151 @@
+---
+title: "DP on strings and sequences"
+summary: "Compare two strings, or find order hidden inside one list."
+cover: { viz: dp/lcs, step: 9 }
+needs: [dp-grids-knapsack]
+problems:
+  - title: "Longest Common Subsequence"
+    url: https://leetcode.com/problems/longest-common-subsequence/
+    level: Medium
+    note: "The animation."
+  - title: "Edit Distance"
+    url: https://leetcode.com/problems/edit-distance/
+    level: Medium
+    note: "The most useful DP of all."
+  - title: "Delete Operation for Two Strings"
+    url: https://leetcode.com/problems/delete-operation-for-two-strings/
+    level: Medium
+    note: "LCS in disguise."
+  - title: "Longest Increasing Subsequence"
+    url: https://leetcode.com/problems/longest-increasing-subsequence/
+    level: Medium
+    note: "Do O(n²) first, then O(n log n)."
+  - title: "Number of Longest Increasing Subsequence"
+    url: https://leetcode.com/problems/number-of-longest-increasing-subsequence/
+    level: Medium
+    note: "Carry a count as well as a length."
+  - title: "Russian Doll Envelopes"
+    url: https://leetcode.com/problems/russian-doll-envelopes/
+    level: Hard
+    note: "Sort cleverly, then LIS."
+  - title: "Interleaving String"
+    url: https://leetcode.com/problems/interleaving-string/
+    level: Medium
+    note: "How much of each string is used up?"
+  - title: "Distinct Subsequences"
+    url: https://leetcode.com/problems/distinct-subsequences/
+    level: Hard
+    note: "Count the ways to match."
+  - title: "Wildcard Matching"
+    url: https://leetcode.com/problems/wildcard-matching/
+    level: Hard
+    note: "A star matches any run of letters."
+  - title: "Regular Expression Matching"
+    url: https://leetcode.com/problems/regular-expression-matching/
+    level: Hard
+    note: "A star repeats the letter before it."
+  - title: "Edit Distance"
+    url: https://cses.fi/problemset/task/1639
+    level: Medium
+    note: "With inputs large enough to need a table."
+  - title: "Increasing Subsequence"
+    url: https://cses.fi/problemset/task/1145
+    level: Medium
+    note: "Only O(n log n) will pass."
+---
+`git diff`, spell checkers and DNA matching all rest on the same small table. One string runs along the top, the other runs down the side, and each cell compares the beginning of one with the beginning of the other.
+
+## Longest common subsequence
+
+What is the longest run of letters that appears in both words, in the same order, with gaps allowed?
+
+- **State:** `dp[i][j]` is the answer for the first i letters of a and the first j letters of b.
+- **If the last letters match:** use both, and add one to the answer without them.
+- **If not:** at least one of them is useless. Drop each in turn, and keep the better result.
+
+<Viz name="dp/lcs" />
+
+The cost is O(n × m), one step for each cell.
+
+## Edit distance
+
+How many single-letter changes turn one word into another? You may insert, delete or replace a letter. The table is the same, with a new rule.
+
+```python
+def edit_distance(a, b):
+    n, m = len(a), len(b)
+    dp = [[0] * (m + 1) for _ in range(n + 1)]
+    for i in range(n + 1):
+        dp[i][0] = i                              # delete everything
+    for j in range(m + 1):
+        dp[0][j] = j                              # insert everything
+    for i in range(1, n + 1):
+        for j in range(1, m + 1):
+            if a[i - 1] == b[j - 1]:
+                dp[i][j] = dp[i - 1][j - 1]       # free
+            else:
+                dp[i][j] = 1 + min(
+                    dp[i - 1][j],                 # delete from a
+                    dp[i][j - 1],                 # insert into a
+                    dp[i - 1][j - 1],             # replace
+                )
+    return dp[n][m]
+```
+
+Most two-string problems follow this shape: match the last letters, or try each way of dropping one.
+
+## Longest increasing subsequence
+
+Now there is one list. Find the longest sequence that keeps rising, skipping whatever you like.
+
+- **State:** `dp[i]` is the longest rising sequence that **ends at** position i.
+- **Rule:** look at every earlier, smaller number, and extend the best of them.
+
+<Viz name="dp/lis" />
+
+"Ends at i" is the important phrase. If the state were "the best within the first i items", you wouldn't know the last value, so you couldn't tell what may follow it.
+
+### Faster, with binary search
+
+Keep a list called `tails`. `tails[k]` is the **smallest** number that can end a rising sequence of length k + 1. A smaller ending is always better, because more numbers can follow it.
+
+For each new number, either it extends the longest sequence, or it improves one of the endings. The list stays sorted, so [binary search](/learn/dsa/binary-search) finds the place.
+
+```python
+from bisect import bisect_left
+
+def lis_length(nums):
+    tails = []
+    for x in nums:
+        i = bisect_left(tails, x)
+        if i == len(tails):
+            tails.append(x)          # longer than anything before
+        else:
+            tails[i] = x             # same length, better ending
+    return len(tails)
+```
+
+That is O(n log n).
+
+<Note kind="trap">
+`tails` has the right **length**, but it isn't usually a real subsequence of the input. To recover the sequence itself, store where each item came from, as the animation does.
+</Note>
+
+## Using less memory
+
+Each row of these tables needs only the row above it. Keeping two rows cuts the memory from O(n × m) to O(m). You lose the ability to walk back and read off the actual answer, so keep the full table if you need more than the number.
+
+## When to reach for it
+
+- Two strings and "in common", "convert", "match" or "interleave": a two-dimensional table.
+- One list and "longest rising", "longest chain" or "stack the most": LIS, usually after sorting.
+- Substrings instead of subsequences: check whether a [sliding window](/learn/dsa/sliding-window) or [KMP](/learn/dsa/string-matching) is enough first.
+
+## Check yourself
+
+<Check q="How do you get the number of deletions that make two words equal from their LCS?">
+Everything outside the LCS has to go: `len(a) + len(b) - 2 * lcs`.
+</Check>
+<Check q="Russian dolls: envelopes fit only if both width and height are smaller. Why sort height from high to low when widths are equal?">
+So that two envelopes of the same width can't both appear in a rising sequence of heights. Then a plain LIS on the heights gives the right answer.
+</Check>

@@ -1,0 +1,152 @@
+---
+title: "Sliding window"
+summary: "Keep a running answer for a stretch of data, and update it as the stretch moves."
+cover: { viz: windows/unique, step: 4 }
+needs: [two-pointers, hashing]
+problems:
+  - title: "Maximum Average Subarray I"
+    url: https://leetcode.com/problems/maximum-average-subarray-i/
+    level: Easy
+    note: "A window of fixed size."
+  - title: "Longest Substring Without Repeating Characters"
+    url: https://leetcode.com/problems/longest-substring-without-repeating-characters/
+    level: Medium
+    note: "The animation."
+  - title: "Minimum Size Subarray Sum"
+    url: https://leetcode.com/problems/minimum-size-subarray-sum/
+    level: Medium
+    note: "Shrink while the window is still good."
+  - title: "Permutation in String"
+    url: https://leetcode.com/problems/permutation-in-string/
+    level: Medium
+    note: "A fixed window of letter counts."
+  - title: "Find All Anagrams in a String"
+    url: https://leetcode.com/problems/find-all-anagrams-in-a-string/
+    level: Medium
+    note: "The same, but report every match."
+  - title: "Fruit Into Baskets"
+    url: https://leetcode.com/problems/fruit-into-baskets/
+    level: Medium
+    note: "At most two kinds in the window."
+  - title: "Max Consecutive Ones III"
+    url: https://leetcode.com/problems/max-consecutive-ones-iii/
+    level: Medium
+    note: "At most k zeros in the window."
+  - title: "Longest Repeating Character Replacement"
+    url: https://leetcode.com/problems/longest-repeating-character-replacement/
+    level: Medium
+    note: "Window size minus the most common letter."
+  - title: "Subarrays with K Different Integers"
+    url: https://leetcode.com/problems/subarrays-with-k-different-integers/
+    level: Hard
+    note: "Exactly k is \"at most k\" minus \"at most k − 1\"."
+  - title: "Minimum Window Substring"
+    url: https://leetcode.com/problems/minimum-window-substring/
+    level: Hard
+    note: "The one that brings it all together."
+  - title: "Sliding Window Sum"
+    url: https://cses.fi/problemset/task/3220
+    level: Easy
+    note: "Fixed window, large input."
+---
+Picture a train window. As the train moves, a little scenery enters on one side and a little leaves on the other. You don't need to look at everything again to know what you can see now.
+
+## A window of fixed size
+
+To find the best total of any k neighbours, don't add up k numbers each time. Add the one that enters and subtract the one that leaves.
+
+<Viz name="windows/fixed" />
+
+That takes O(n × k) down to O(n).
+
+## A window that grows and shrinks
+
+Often the size isn't given. You want the **longest** stretch that follows some rule, or the **shortest** one that meets a goal.
+
+1. Move `right` forward to take in one more item.
+2. If the window now breaks the rule, move `left` forward until it is fine again.
+3. Record the answer.
+
+<Viz name="windows/unique" />
+
+It looks like a loop inside a loop, but `left` never moves back. Across the whole run it takes at most n steps, so the total is O(n).
+
+## Two templates
+
+**Longest window that is allowed.** Shrink while it is broken, then record.
+
+```python
+def longest_ones(nums, k):
+    """Longest run of 1s if you may flip at most k zeros."""
+    left = zeros = best = 0
+    for right, x in enumerate(nums):
+        zeros += x == 0
+        while zeros > k:
+            zeros -= nums[left] == 0
+            left += 1
+        best = max(best, right - left + 1)
+    return best
+```
+
+**Shortest window that is good enough.** Record while it is good, and keep shrinking.
+
+```python
+def shortest_at_least(nums, target):
+    """Shortest block of positive numbers with a sum of at least target."""
+    left = total = 0
+    best = len(nums) + 1
+    for right, x in enumerate(nums):
+        total += x
+        while total >= target:
+            best = min(best, right - left + 1)
+            total -= nums[left]
+            left += 1
+    return best if best <= len(nums) else 0
+```
+
+The only real difference is **where you record**: after the shrinking loop, or inside it.
+
+## Counting windows
+
+If a window from `left` to `right` is allowed, and every smaller piece of it is allowed too, then there are `right - left + 1` allowed windows ending at `right`. Add that number at each step.
+
+"Exactly k" is awkward, because adding an item can move you in or out of it. Count "at most k" and subtract "at most k − 1".
+
+```python
+def at_most(nums, k):
+    count, left, total = {}, 0, 0
+    for right, x in enumerate(nums):
+        count[x] = count.get(x, 0) + 1
+        while len(count) > k:
+            y = nums[left]
+            count[y] -= 1
+            if count[y] == 0:
+                del count[y]
+            left += 1
+        total += right - left + 1
+    return total
+
+def exactly(nums, k):
+    return at_most(nums, k) - at_most(nums, k - 1)
+```
+
+## When to reach for it
+
+Look for all three of these.
+
+- The answer is an **unbroken** stretch of an array or string.
+- You're asked for the longest, the shortest, or how many.
+- Making the window bigger only pushes the rule one way. More letters can only add repeats, and more positive numbers can only raise the sum.
+
+<Note kind="trap">
+Negative numbers break the third point. Adding one can *lower* the sum, so shrinking no longer makes sense. For "subarray sum equals k" with negatives, use [prefix sums and a map](/learn/dsa/hashing).
+</Note>
+
+## Check yourself
+
+<Check q="Why must minimum-window problems record inside the shrinking loop?">
+Every position inside that loop is still a good window, and each one is shorter than the last. After the loop ends, the window is no longer good.
+</Check>
+<Check q="Your window keeps a dictionary of counts and tests len(count). What bug is waiting?">
+Letters whose count has dropped to zero still sit in the dictionary and still get counted. Delete the key when it reaches zero.
+</Check>

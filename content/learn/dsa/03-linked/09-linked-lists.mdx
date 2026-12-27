@@ -1,0 +1,156 @@
+---
+title: "Linked lists"
+summary: "Items joined by arrows. Easy to rewire, slow to search."
+cover: { viz: lists/reverse, step: 6 }
+needs: [recursion]
+problems:
+  - title: "Reverse Linked List"
+    url: https://leetcode.com/problems/reverse-linked-list/
+    level: Easy
+    note: "Until you can do it without thinking."
+  - title: "Merge Two Sorted Lists"
+    url: https://leetcode.com/problems/merge-two-sorted-lists/
+    level: Easy
+    note: "A dummy head makes it clean."
+  - title: "Middle of the Linked List"
+    url: https://leetcode.com/problems/middle-of-the-linked-list/
+    level: Easy
+    note: "Fast and slow pointers."
+  - title: "Linked List Cycle"
+    url: https://leetcode.com/problems/linked-list-cycle/
+    level: Easy
+    note: "They must meet. Why?"
+  - title: "Remove Nth Node From End of List"
+    url: https://leetcode.com/problems/remove-nth-node-from-end-of-list/
+    level: Medium
+    note: "Give one pointer a head start of n."
+  - title: "Linked List Cycle II"
+    url: https://leetcode.com/problems/linked-list-cycle-ii/
+    level: Medium
+    note: "Find where the loop begins."
+  - title: "Reorder List"
+    url: https://leetcode.com/problems/reorder-list/
+    level: Medium
+    note: "Middle, reverse, merge: three small skills in one."
+  - title: "Copy List with Random Pointer"
+    url: https://leetcode.com/problems/copy-list-with-random-pointer/
+    level: Medium
+    note: "A map from old nodes to new ones."
+  - title: "Add Two Numbers"
+    url: https://leetcode.com/problems/add-two-numbers/
+    level: Medium
+    note: "School addition, digit by digit."
+  - title: "LRU Cache"
+    url: https://leetcode.com/problems/lru-cache/
+    level: Medium
+    note: "A hash map and a doubly linked list. A classic."
+  - title: "Reverse Nodes in k-Group"
+    url: https://leetcode.com/problems/reverse-nodes-in-k-group/
+    level: Hard
+    note: "Careful bookkeeping."
+---
+In an array, items sit side by side. In a linked list, each item can be anywhere in memory, and each one holds an arrow to the next.
+
+<Figure scene={[{ type: "graph", h: 62, nodes: [{ id: 0, text: 7, x: 40, y: 28, box: true, note: "head" }, { id: 1, text: 3, x: 125, y: 28, box: true }, { id: 2, text: 9, x: 210, y: 28, box: true }, { id: 3, text: 5, x: 295, y: 28, box: true, note: "tail" }], edges: [{ a: 0, b: 1, arrow: true }, { a: 1, b: 2, arrow: true }, { a: 2, b: 3, arrow: true }] }]} caption="You only hold on to the head. Everything else is reached by following arrows." />
+
+```python
+class ListNode:
+    def __init__(self, val=0, next=None):
+        self.val = val
+        self.next = next
+```
+
+| Operation | Array | Linked list |
+|---|---|---|
+| Read item number i | O(1) | O(n), walk from the head |
+| Insert or remove at the front | O(n) | O(1) |
+| Insert after a node you already hold | O(n) | O(1) |
+| Memory per item | Just the item | The item and its arrow |
+
+Arrays win for most everyday work. Linked lists matter when you constantly add and remove at places you're already holding, such as inside a cache.
+
+## Reversing a list
+
+This is the most useful skill here, because so many harder problems contain it. The danger is losing the rest of the list the moment you flip an arrow, so save the next node **first**.
+
+<Viz name="lists/reverse" />
+
+## The dummy head
+
+Deleting or inserting at the front is a special case, because there is no node before the head. Put a fake node in front, and the special case disappears.
+
+```python
+def remove_value(head, target):
+    dummy = ListNode(0, head)
+    cur = dummy
+    while cur.next:
+        if cur.next.val == target:
+            cur.next = cur.next.next     # skip over it
+        else:
+            cur = cur.next
+    return dummy.next
+```
+
+The same trick makes merging tidy.
+
+```python
+def merge(a, b):
+    dummy = tail = ListNode()
+    while a and b:
+        if a.val <= b.val:
+            tail.next, a = a, a.next
+        else:
+            tail.next, b = b, b.next
+        tail = tail.next
+    tail.next = a or b                   # whatever is left
+    return dummy.next
+```
+
+## Fast and slow pointers
+
+Send two pointers down the same list, one moving twice as fast.
+
+**Finding the middle.** When fast reaches the end, slow is halfway.
+
+```python
+def middle(head):
+    slow = fast = head
+    while fast and fast.next:
+        slow = slow.next
+        fast = fast.next.next
+    return slow
+```
+
+**Finding a loop.** If the list loops, fast can never reach an end. Inside the loop it closes in on slow by one node every turn, so they must meet.
+
+<Viz name="lists/cycle" />
+
+**Finding where the loop starts.** After they meet, put one pointer back at the head. Move both one step at a time. They meet again exactly at the start of the loop.
+
+```python
+def cycle_start(head):
+    slow = fast = head
+    while fast and fast.next:
+        slow, fast = slow.next, fast.next.next
+        if slow is fast:
+            slow = head
+            while slow is not fast:
+                slow, fast = slow.next, fast.next
+            return slow
+    return None
+```
+
+Here is why. When they met, fast had walked twice as far as slow, so the extra distance is a whole number of laps. That makes the distance from the head to the loop equal to the distance from the meeting point to the loop, give or take full laps.
+
+<Note kind="trap">
+Before you write `node.next.next`, make sure `node` and `node.next` both exist. Nearly every linked list bug is a missing check or an arrow changed too early. Draw three boxes on paper and it becomes obvious.
+</Note>
+
+## Check yourself
+
+<Check q="How do you delete a node when you're given only that node, and it isn't the last one?">
+Copy the next node's value into it, then skip the next node. The list now looks as if your node had been removed.
+</Check>
+<Check q="Why does an LRU cache need both a map and a list?">
+The map finds an entry in O(1) but has no useful order. The doubly linked list keeps entries in order of use and can move one to the front in O(1), but can't search. Together they do both.
+</Check>

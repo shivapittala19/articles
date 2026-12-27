@@ -1,0 +1,155 @@
+---
+title: "DP on grids and knapsacks"
+summary: "Two families that cover a surprising number of problems."
+cover: { viz: dp/knapsack, step: 14 }
+needs: [dp-basics]
+problems:
+  - title: "Unique Paths"
+    url: https://leetcode.com/problems/unique-paths/
+    level: Medium
+    note: "The animation without walls."
+  - title: "Unique Paths II"
+    url: https://leetcode.com/problems/unique-paths-ii/
+    level: Medium
+    note: "The animation, walls included."
+  - title: "Minimum Path Sum"
+    url: https://leetcode.com/problems/minimum-path-sum/
+    level: Medium
+    note: "Replace the sum with a minimum."
+  - title: "Triangle"
+    url: https://leetcode.com/problems/triangle/
+    level: Medium
+    note: "Work from the bottom up."
+  - title: "Maximal Square"
+    url: https://leetcode.com/problems/maximal-square/
+    level: Medium
+    note: "What is the biggest square that ends at this corner?"
+  - title: "Partition Equal Subset Sum"
+    url: https://leetcode.com/problems/partition-equal-subset-sum/
+    level: Medium
+    note: "Can some items fill half the total?"
+  - title: "Target Sum"
+    url: https://leetcode.com/problems/target-sum/
+    level: Medium
+    note: "A little algebra turns it into a subset sum."
+  - title: "Coin Change II"
+    url: https://leetcode.com/problems/coin-change-ii/
+    level: Medium
+    note: "Unlimited items, and order doesn't matter."
+  - title: "Ones and Zeroes"
+    url: https://leetcode.com/problems/ones-and-zeroes/
+    level: Medium
+    note: "A bag with two limits."
+  - title: "Last Stone Weight II"
+    url: https://leetcode.com/problems/last-stone-weight-ii/
+    level: Medium
+    note: "Split into two piles that are as equal as possible."
+  - title: "Dungeon Game"
+    url: https://leetcode.com/problems/dungeon-game/
+    level: Hard
+    note: "Go backwards."
+  - title: "Book Shop"
+    url: https://cses.fi/problemset/task/1158
+    level: Medium
+    note: "The standard knapsack."
+---
+Once one number isn't enough to describe where you are, the table gets a second dimension. In a grid, the two numbers are the row and the column. In a knapsack, they are how many items you've considered and how much room is left.
+
+## Paths through a grid
+
+You may move only right or down. How many ways are there to reach the far corner?
+
+You can only arrive at a cell from above or from the left. So the ways to reach it are the ways to reach those two, added together.
+
+<Viz name="dp/paths" />
+
+Change the question and only the rule changes.
+
+| Question | Rule for each cell |
+|---|---|
+| How many paths? | above + left |
+| Cheapest path? | cost here + min(above, left) |
+| Biggest square of 1s ending here? | 1 + min(above, left, diagonal) |
+
+```python
+def min_path(grid):
+    rows, cols = len(grid), len(grid[0])
+    dp = [float("inf")] * (cols + 1)
+    dp[1] = 0
+    for r in range(rows):
+        for c in range(1, cols + 1):
+            dp[c] = grid[r][c - 1] + min(dp[c], dp[c - 1])
+        dp[0] = float("inf")
+    return dp[cols]
+```
+
+This keeps only one row. Before `dp[c]` is updated it still holds the value from **above**, while `dp[c - 1]` already holds the value from the **left**.
+
+## The 0/1 knapsack
+
+Your bag holds 7 kg. Each item has a weight and a value, and you may take it **once** or not at all. What is the most value you can carry?
+
+- **State:** `dp[i][w]` is the best value using the first i items in a bag that holds w.
+- **Choice:** skip item i, or take it and pay its weight.
+
+<Viz name="dp/knapsack" />
+
+With n items and capacity W, that is O(n × W).
+
+### One row is enough
+
+Each row only looks at the row above. If you go through the capacities **from large to small**, you can reuse a single row, because the smaller capacities still hold the old values.
+
+```python
+def knapsack(items, cap):
+    dp = [0] * (cap + 1)
+    for weight, value in items:
+        for w in range(cap, weight - 1, -1):      # backwards: each item once
+            dp[w] = max(dp[w], dp[w - weight] + value)
+    return dp[cap]
+```
+
+<Note kind="trap">
+The direction matters. If you go forwards, `dp[w - weight]` may already include this item, so you can take it again and again. That is a bug here, and exactly what you want in the next section.
+</Note>
+
+## Unlimited items
+
+If each item may be used as often as you like, go **forwards**. This counts the ways to make an amount from coins.
+
+```python
+def count_ways(coins, amount):
+    dp = [1] + [0] * amount
+    for c in coins:                               # coins on the outside
+        for a in range(c, amount + 1):            # forwards: reuse allowed
+            dp[a] += dp[a - c]
+    return dp[amount]
+```
+
+The order of the loops matters too. With coins on the outside, 1 + 2 and 2 + 1 count once, as a **combination**. With amounts on the outside, they count twice, as different **orders**.
+
+## Spotting a hidden knapsack
+
+"Split these numbers into two groups with equal sums" doesn't mention a bag. But it asks whether some of the items add up to exactly half the total. That is a knapsack in which the value doesn't matter.
+
+```python
+def can_split(nums):
+    total = sum(nums)
+    if total % 2:
+        return False
+    reachable = {0}
+    for x in nums:
+        reachable |= {s + x for s in reachable}
+    return total // 2 in reachable
+```
+
+Look for three signs: a list of items, a limit or exact total, and a yes or no decision for each item.
+
+## Check yourself
+
+<Check q="Knapsack is O(n × W). Why isn't that considered fast in theory?">
+W is a number, and writing a number down takes only log W digits. Add one digit to W, and the work grows ten times. This is called pseudo-polynomial time. It's fine when W is small.
+</Check>
+<Check q="How do you find out which items were taken?">
+Keep the full table. Start from the last cell. If its value differs from the cell above, the item was taken, so subtract its weight. Move up a row and repeat.
+</Check>

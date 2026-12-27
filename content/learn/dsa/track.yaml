@@ -1,0 +1,28 @@
+title: Data structures and algorithms
+summary: From your first loop to segment trees. Every idea is drawn step by step, explained in plain words, and followed by problems to solve.
+order: 1
+parts:
+  01-foundations:
+    title: Foundations
+    summary: How to measure an algorithm, and the two ideas everything else is built on.
+  02-lines:
+    title: Arrays and strings
+    summary: Many interview questions start here. A handful of techniques turn slow double loops into single passes.
+  03-linked:
+    title: Lists, stacks and queues
+    summary: Structures where the order you add and remove things does the work for you.
+  04-search-sort:
+    title: Sorting and searching
+    summary: Put things in order, then use that order to throw away half the work at every step.
+  05-trees:
+    title: Recursion and trees
+    summary: Explore every choice, then organise data so that you rarely have to.
+  06-graphs:
+    title: Graphs
+    summary: Maps, networks, dependencies and friendships. One pair of traversals sits under all of it.
+  07-optimise:
+    title: Greedy and dynamic programming
+    summary: Finding the best answer without trying every one of them.
+  08-advanced:
+    title: Advanced tools
+    summary: Specialised structures for when the usual ones are a little too slow.

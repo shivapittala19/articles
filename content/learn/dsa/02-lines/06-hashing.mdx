@@ -1,0 +1,149 @@
+---
+title: "Hash maps and sets"
+summary: "Spend a little memory to answer \"have I seen this before?\" in one step."
+cover: { viz: hashing/twoSum, step: 9 }
+needs: [arrays]
+problems:
+  - title: "Two Sum"
+    url: https://leetcode.com/problems/two-sum/
+    level: Easy
+    note: "The animation is the solution. Write it from memory."
+  - title: "Ransom Note"
+    url: https://leetcode.com/problems/ransom-note/
+    level: Easy
+    note: "Count what you have, then spend it."
+  - title: "Isomorphic Strings"
+    url: https://leetcode.com/problems/isomorphic-strings/
+    level: Easy
+    note: "One map in each direction."
+  - title: "Group Anagrams"
+    url: https://leetcode.com/problems/group-anagrams/
+    level: Medium
+    note: "Find a key that all anagrams share."
+  - title: "Top K Frequent Elements"
+    url: https://leetcode.com/problems/top-k-frequent-elements/
+    level: Medium
+    note: "Count, then bucket by count."
+  - title: "Valid Sudoku"
+    url: https://leetcode.com/problems/valid-sudoku/
+    level: Medium
+    note: "One set for each row, column and box."
+  - title: "Longest Consecutive Sequence"
+    url: https://leetcode.com/problems/longest-consecutive-sequence/
+    level: Medium
+    note: "O(n) without sorting. Only start counting at the beginning of a run."
+  - title: "Subarray Sum Equals K"
+    url: https://leetcode.com/problems/subarray-sum-equals-k/
+    level: Medium
+    note: "Prefix sums plus a map. Learn this one by heart."
+  - title: "Contiguous Array"
+    url: https://leetcode.com/problems/contiguous-array/
+    level: Medium
+    note: "Turn 0 into −1, and it becomes the previous problem."
+  - title: "Insert Delete GetRandom O(1)"
+    url: https://leetcode.com/problems/insert-delete-getrandom-o1/
+    level: Medium
+    note: "A map and a list working together."
+  - title: "Sum of Two Values"
+    url: https://cses.fi/problemset/task/1640
+    level: Easy
+    note: "Two Sum with a large input."
+---
+Is this username taken? Have I visited this page? How many times did this word appear? A **hash map** answers all of these in O(1) on average, whether it holds ten items or ten million.
+
+A hash map stores pairs of key and value. A **hash set** stores only keys. In Python they are `dict` and `set`.
+
+## How it works
+
+Take an ordinary array. To store a key, turn it into a number (its **hash**), and use the remainder to pick a slot. To find the key later, do the same calculation and look in that slot.
+
+<Viz name="hashing/buckets" />
+
+Two keys can land in the same slot. That is a **collision**, and it is normal. As long as the table has plenty of slots and the hash spreads keys evenly, each slot stays short.
+
+When the table gets too full, it moves everything into a bigger one. That is slow, but rare, so the average cost stays O(1).
+
+| Operation | Average | Worst |
+|---|---|---|
+| Insert, find, delete | O(1) | O(n), if everything collides |
+| Find the smallest key | O(n) | O(n) |
+| Visit everything | O(n) | O(n) |
+
+<Note>
+Keys must not change after you store them, or they would be sitting in the wrong slot. That is why Python accepts strings, numbers and tuples as keys, but not lists.
+</Note>
+
+## The pattern: remember what you have passed
+
+Look at the double loop for finding two numbers that add up to a target. The inner loop only answers one question: "is the number I need somewhere behind me?" A map answers that in one step.
+
+<Viz name="hashing/twoSum" />
+
+Whenever you see an inner loop that **searches**, try replacing it with a map.
+
+## Counting
+
+```python
+from collections import Counter
+
+def first_unique(s):
+    count = Counter(s)
+    for i, ch in enumerate(s):
+        if count[ch] == 1:
+            return i
+    return -1
+```
+
+## Grouping
+
+Choose a key that is the same for everything that belongs together.
+
+```python
+from collections import defaultdict
+
+def group_anagrams(words):
+    groups = defaultdict(list)
+    for w in words:
+        groups["".join(sorted(w))].append(w)
+    return list(groups.values())
+```
+
+## Prefix sums with a map
+
+How many blocks of neighbouring numbers add up to k? A block from i to j has the sum `prefix[j] - prefix[i]`. So at each j, you want to know how many earlier prefixes equal `prefix[j] - k`. That is another "have I seen this before?" question.
+
+```python
+def count_subarrays(nums, k):
+    seen = defaultdict(int)
+    seen[0] = 1                      # the empty prefix
+    run = answer = 0
+    for x in nums:
+        run += x
+        answer += seen[run - k]
+        seen[run] += 1
+    return answer
+```
+
+This handles negative numbers, which a [sliding window](/learn/dsa/sliding-window) can't.
+
+<Note kind="trap">
+Forgetting `seen[0] = 1` loses every block that starts at the very first number.
+</Note>
+
+## When to reach for it
+
+- "Seen before", "duplicate", "first time": a set.
+- "How many of each": a counter.
+- "Find the partner of x": a map from value to position.
+- "Group the ones that…": a map from a shared key to a list.
+
+If you also need things **in order**, such as the smallest or the next largest, a hash map can't help. Use a [heap](/learn/dsa/heaps) or a [search tree](/learn/dsa/binary-search-trees).
+
+## Check yourself
+
+<Check q="In Two Sum, why do we check the map before storing the current number?">
+So that a number can't be paired with itself. With target 6 and a single 3, storing first would find that same 3.
+</Check>
+<Check q="Longest consecutive sequence has a while loop inside a for loop. How is it O(n)?">
+You only start the inner loop at the beginning of a run, when `x - 1` isn't in the set. Each number is then walked over once in total.
+</Check>

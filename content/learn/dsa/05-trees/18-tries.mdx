@@ -1,0 +1,135 @@
+---
+title: "Tries"
+summary: "A tree of letters that makes searching by prefix instant."
+cover: { viz: trees/trie, step: 6 }
+needs: [binary-trees, hashing]
+problems:
+  - title: "Implement Trie (Prefix Tree)"
+    url: https://leetcode.com/problems/implement-trie-prefix-tree/
+    level: Medium
+    note: "The animation as a class."
+  - title: "Longest Word in Dictionary"
+    url: https://leetcode.com/problems/longest-word-in-dictionary/
+    level: Medium
+    note: "Walk only through complete words."
+  - title: "Design Add and Search Words Data Structure"
+    url: https://leetcode.com/problems/design-add-and-search-words-data-structure/
+    level: Medium
+    note: "A dot means \"try every child\"."
+  - title: "Replace Words"
+    url: https://leetcode.com/problems/replace-words/
+    level: Medium
+    note: "Stop at the first complete word."
+  - title: "Search Suggestions System"
+    url: https://leetcode.com/problems/search-suggestions-system/
+    level: Medium
+    note: "Autocomplete."
+  - title: "Map Sum Pairs"
+    url: https://leetcode.com/problems/map-sum-pairs/
+    level: Medium
+    note: "Store totals in the nodes."
+  - title: "Word Search II"
+    url: https://leetcode.com/problems/word-search-ii/
+    level: Hard
+    note: "A trie and backtracking, together."
+  - title: "Palindrome Pairs"
+    url: https://leetcode.com/problems/palindrome-pairs/
+    level: Hard
+    note: "Hard. Look for the reversed word."
+  - title: "Word Combinations"
+    url: https://cses.fi/problemset/task/1731
+    level: Hard
+    note: "A trie plus DP."
+---
+Type "ca" on your phone and it offers "call", "can" and "car". It isn't scanning every word in the dictionary. It follows `c`, then `a`, and everything beneath that point is a suggestion.
+
+A **trie** (usually said "try") stores words as paths. Words with the same beginning share the same nodes.
+
+<Viz name="trees/trie" />
+
+A node doesn't need to store its letter or its word. Its **position** says what the prefix is. It only needs links to its children, and a mark that says "a word ends here".
+
+## The code
+
+```python
+class Trie:
+    def __init__(self):
+        self.root = {}
+
+    def insert(self, word):
+        node = self.root
+        for ch in word:
+            node = node.setdefault(ch, {})
+        node["$"] = True                 # a word ends here
+
+    def _walk(self, text):
+        node = self.root
+        for ch in text:
+            if ch not in node:
+                return None
+            node = node[ch]
+        return node
+
+    def search(self, word):
+        node = self._walk(word)
+        return node is not None and "$" in node
+
+    def starts_with(self, prefix):
+        return self._walk(prefix) is not None
+```
+
+Nested dictionaries keep it short. In an interview you might write a small `Node` class instead. The idea is the same.
+
+<Note kind="trap">
+Without the end mark, a trie that contains "card" would also claim to contain "car". The prefix exists, but nobody stored it as a word.
+</Note>
+
+## What it costs
+
+For a word of length L, inserting and searching are both O(L), **however many words are stored**.
+
+| Question | Hash set of words | Trie |
+|---|---|---|
+| Is this exact word stored? | O(L) | O(L) |
+| Does any word start with this? | O(n × L), check them all | O(L) |
+| List every word with this prefix | O(n × L) | O(L + the size of the results) |
+| Memory | Lower | Higher, though prefixes are shared |
+
+If you only need exact matches, a [hash set](/learn/dsa/hashing) is simpler and lighter.
+
+## Wildcards
+
+If `.` can match any letter, a dot simply means "try every child". That is a small piece of [backtracking](/learn/dsa/backtracking).
+
+```python
+def match(node, word, i=0):
+    if i == len(word):
+        return "$" in node
+    if word[i] == ".":
+        return any(match(kid, word, i + 1) for ch, kid in node.items() if ch != "$")
+    return word[i] in node and match(node[word[i]], word, i + 1)
+```
+
+## Searching a grid for many words
+
+Looking for a thousand words in a letter grid, one word at a time, repeats a lot of work. Put all the words in a trie and explore the grid once. The moment your path is not a prefix of **any** word, turn back. The trie prunes for every word at the same time.
+
+## Tries made of bits
+
+A number can be a word too, spelled with 0s and 1s from the highest bit down. To find the partner that gives x the largest XOR, walk down and take the **opposite** bit whenever it exists. This solves the maximum XOR problem from the [bits lesson](/learn/dsa/bits) in O(n × 32).
+
+## When to reach for it
+
+- Autocomplete, spell checking, or anything "starts with".
+- Many words searched against the same text or grid.
+- Maximum XOR of pairs.
+- Routing tables, which match the longest prefix of an address.
+
+## Check yourself
+
+<Check q="How do you delete a word without breaking others that share its path?">
+Remove the end mark. Then walk back up and remove nodes that have no children and no mark, stopping at the first one that is still needed.
+</Check>
+<Check q="How would you show the three most popular suggestions instantly?">
+Store the best three words in every node when you insert. Reading them is then O(length of the prefix), at the cost of more memory and slower inserts.
+</Check>

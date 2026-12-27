@@ -1,0 +1,107 @@
+---
+title: "Which technique should I use?"
+summary: "Clues that point to a method, and a calm way through a problem you've never seen."
+cover: { viz: trees/traverse, step: 12 }
+needs: [complexity]
+---
+Knowing thirty techniques is one skill. Looking at a new problem and knowing **which one** to try is another. It comes from noticing clues.
+
+## Clues in the question
+
+| The question says | Try |
+|---|---|
+| Sorted array, find something | [Binary search](/learn/dsa/binary-search), [two pointers](/learn/dsa/two-pointers) |
+| Longest or shortest **unbroken** stretch | [Sliding window](/learn/dsa/sliding-window) |
+| Sum of many ranges | [Prefix sums](/learn/dsa/arrays) |
+| Sum of ranges, and values change | [Fenwick or segment tree](/learn/dsa/range-queries) |
+| Seen before, count, group | [Hash map](/learn/dsa/hashing) |
+| Next greater, next smaller | [Monotonic stack](/learn/dsa/stacks) |
+| Nested, matching, undo | [Stack](/learn/dsa/stacks) |
+| The k largest, smallest or closest | [Heap](/learn/dsa/heaps) |
+| Minimise the largest, or maximise the smallest | [Binary search on the answer](/learn/dsa/binary-search) |
+| All combinations, every arrangement | [Backtracking](/learn/dsa/backtracking) |
+| Fewest steps or moves | [BFS](/learn/dsa/graph-traversal) |
+| Cheapest route, with weights | [Dijkstra](/learn/dsa/shortest-paths) |
+| Prerequisites, depends on | [Topological sort](/learn/dsa/topological-sort) |
+| Are these connected? Groups that merge | [Union-find](/learn/dsa/union-find) |
+| Connect everything as cheaply as possible | [Minimum spanning tree](/learn/dsa/minimum-spanning-trees) |
+| How many ways, or best value, with choices | [Dynamic programming](/learn/dsa/dp-basics) |
+| Overlapping times or ranges | [Sort and sweep](/learn/dsa/greedy) |
+| Starts with, autocomplete | [Trie](/learn/dsa/tries) |
+| Appears once, others twice | [XOR](/learn/dsa/bits) |
+
+## Clues in the limits
+
+The size of the input rules out whole families before you start. Look at the largest n.
+
+- **20 or less:** exponential is fine. Try backtracking or a bitmask.
+- **A few hundred:** O(n³). Think of interval DP or Floyd-Warshall.
+- **A few thousand:** O(n²). Think of two-dimensional DP or checking every pair.
+- **100,000 or more:** you need O(n log n) or better. Think of sorting, heaps, windows and maps.
+- **A billion or more:** O(log n) or a formula. Binary search on the answer, or maths.
+
+## A routine for new problems
+
+1. **Say it back.** Explain the problem in your own words. Check the smallest input, the largest input, duplicates, negatives and empty cases.
+2. **Work an example by hand.** Use one that is small but not trivial. Notice what your own brain does.
+3. **Find the brute force.** Say what it costs. Now you have something that works.
+4. **Look for the waste.** What is being worked out twice? What are you searching for inside a loop?
+5. **Match a technique.** Use the two lists of clues above.
+6. **Say the plan before you type.** If you can't say it in three sentences, it isn't ready.
+7. **Trace your code.** Run your small example through it line by line, on paper.
+
+Step 4 does most of the work. Nearly every technique in this course is a way to **remember** something or to **rule something out**.
+
+| The waste | The cure |
+|---|---|
+| Searching again and again | A map or a set |
+| Adding up the same range | Prefix sums |
+| Finding the smallest again and again | A heap |
+| Solving the same smaller problem | DP |
+| Checking pairs that can't work | Sorting and two pointers |
+| Looking at every item in sorted data | Binary search |
+
+## When you're stuck
+
+- Would **sorting** it help?
+- What if you went **backwards**, from the end or from the answer?
+- Can you solve an **easier version**, with one item, two items, or no duplicates?
+- What do you wish you knew at each step? Can you keep it as you go?
+- Is it secretly a **graph**?
+
+Give yourself about 30 minutes. If you have no new ideas by then, read the solution. Close it, and write it yourself from memory. Come back to the same problem a few days later. Solving something a second time is where most of the learning happens.
+
+## A plan for this course
+
+| Stage | Lessons | Aim |
+|---|---|---|
+| First pass | Foundations, arrays and strings, lists and stacks | Easy problems without help |
+| Second pass | Searching, recursion, trees | Medium problems in about 30 minutes |
+| Third pass | Graphs, greedy, DP | Recognise the pattern within 5 minutes |
+| When you need them | Advanced tools | Know they exist and what they solve |
+
+Two problems a day, with one old one repeated, beats ten in a weekend.
+
+<Note>
+Keep a short log of every problem you got wrong: the name, the technique, and **the one thing you missed**. Read it before an interview. It is the best cheatsheet you'll ever have, because you wrote it about yourself.
+</Note>
+
+## Check yourself
+
+Name the technique before you open each answer.
+
+<Check q="You have 100,000 delivery times. Find the shortest run of days whose total is at least T.">
+**Sliding window.** It is an unbroken stretch, the numbers are positive, and you want the shortest.
+</Check>
+<Check q="A lift can carry W kg. What is the fewest trips for 18 people?">
+**Bitmask DP.** At 18 people, 2¹⁸ is about 260,000 states. For each group, store the fewest trips and how full the last one is.
+</Check>
+<Check q="Ship n packages in order within D days. What is the smallest ship that will do?">
+**Binary search on the answer.** If a ship of size x works, every larger one does too. Checking one size is a simple loop.
+</Check>
+<Check q="You're given pairs of words that mean the same. Do these two sentences mean the same?">
+**Union-find.** "Means the same" joins words into groups, and you check whether each pair of words shares a group.
+</Check>
+<Check q="From a list of flights with prices, find the cheapest trip with at most 2 stops.">
+**Bellman-Ford with 3 rounds.** The limit on the number of edges is the clue. Plain Dijkstra ignores it.
+</Check>

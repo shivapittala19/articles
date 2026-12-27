@@ -1,0 +1,117 @@
+---
+title: "Queues and deques"
+summary: "First in, first out, and the two-ended version that solves sliding maximums."
+cover: { viz: queues/windowMax, step: 6 }
+needs: [stacks, sliding-window]
+problems:
+  - title: "Implement Queue using Stacks"
+    url: https://leetcode.com/problems/implement-queue-using-stacks/
+    level: Easy
+    note: "Two stacks. The cost evens out."
+  - title: "Number of Recent Calls"
+    url: https://leetcode.com/problems/number-of-recent-calls/
+    level: Easy
+    note: "Drop old calls from the front."
+  - title: "Design Circular Queue"
+    url: https://leetcode.com/problems/design-circular-queue/
+    level: Medium
+    note: "The ring from the animation."
+  - title: "Time Needed to Buy Tickets"
+    url: https://leetcode.com/problems/time-needed-to-buy-tickets/
+    level: Easy
+    note: "Simulate it, then find a formula."
+  - title: "Dota2 Senate"
+    url: https://leetcode.com/problems/dota2-senate/
+    level: Medium
+    note: "Two queues taking turns."
+  - title: "Sliding Window Maximum"
+    url: https://leetcode.com/problems/sliding-window-maximum/
+    level: Hard
+    note: "The deque animation."
+  - title: "Jump Game VI"
+    url: https://leetcode.com/problems/jump-game-vi/
+    level: Medium
+    note: "A window maximum hiding inside a DP."
+  - title: "Shortest Subarray with Sum at Least K"
+    url: https://leetcode.com/problems/shortest-subarray-with-sum-at-least-k/
+    level: Hard
+    note: "Works even with negative numbers."
+  - title: "Sliding Window Minimum"
+    url: https://cses.fi/problemset/task/3221
+    level: Medium
+    note: "The same idea with a large input."
+---
+A queue is a line at a counter. People join at the back and leave from the front. First in, first out.
+
+Queues keep things **fair and in order**, so you find them wherever work arrives faster than it can be handled: print jobs, message brokers and web servers. In algorithms, their most important job is [breadth-first search](/learn/dsa/graph-traversal).
+
+## Use a deque, not a list
+
+`list.pop(0)` removes the first item and then shifts everything else along, which is O(n). A **deque** (say "deck", short for double-ended queue) does it in O(1) at both ends.
+
+```python
+from collections import deque
+
+line = deque()
+line.append("Asha")        # join at the back
+line.append("Ravi")
+first = line.popleft()     # leave from the front
+```
+
+## How to build one in a fixed array
+
+Don't move the items. Move the **ends**. When the tail runs off the end of the array, wrap it round to the start with `%`.
+
+<Viz name="queues/ring" />
+
+This is called a ring buffer. Audio players and network cards use it because it never needs new memory.
+
+## A queue from two stacks
+
+This is a good puzzle and a good lesson in amortised cost. Push onto one stack. To take from the front, pour the first stack into the second, which reverses the order.
+
+```python
+class Queue:
+    def __init__(self):
+        self.inbox, self.outbox = [], []
+
+    def push(self, x):
+        self.inbox.append(x)
+
+    def pop(self):
+        if not self.outbox:
+            while self.inbox:
+                self.outbox.append(self.inbox.pop())
+        return self.outbox.pop()
+```
+
+One `pop` can cost O(n), but each item is poured only once in its life. Averaged over many operations, it is O(1).
+
+## The monotonic deque
+
+What is the largest number in every window of size k? Checking each window costs O(n × k).
+
+Keep a deque of candidates. If a new number is at least as big as one already waiting, the older one can never win again: it is smaller *and* it leaves sooner. Throw it out.
+
+<Viz name="queues/windowMax" />
+
+The front is always the current maximum. It is the [monotonic stack](/learn/dsa/stacks) with one addition: items can also expire from the front.
+
+## When to reach for it
+
+- Handle things in the order they arrived: a queue.
+- Explore level by level, or find the fewest steps: a queue, through BFS.
+- The largest or smallest value in a moving window: a monotonic deque.
+
+<Note kind="trap">
+In the sliding maximum, store **positions**, not values. You need them to know when the front has slid out of the window.
+</Note>
+
+## Check yourself
+
+<Check q="In a ring buffer, head equals tail both when it's empty and when it's full. How do you tell them apart?">
+Keep a separate `size`, as the animation does. The other common answer is to leave one slot unused.
+</Check>
+<Check q="Why is it safe to drop an older, equal value from the deque?">
+The newer one has the same value and stays in the window longer, so the older one can never be needed.
+</Check>

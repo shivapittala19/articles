@@ -1,0 +1,217 @@
+---
+title: "Bridges, components and flow"
+summary: "Find the weak points of a network, its tightly linked groups, and how much it can carry."
+cover: { viz: graphs/bridges, step: 9 }
+needs: [graph-traversal, topological-sort]
+problems:
+  - title: "Critical Connections in a Network"
+    url: https://leetcode.com/problems/critical-connections-in-a-network/
+    level: Hard
+    note: "Bridges, exactly as in the animation."
+  - title: "Reconstruct Itinerary"
+    url: https://leetcode.com/problems/reconstruct-itinerary/
+    level: Hard
+    note: "Use every edge once: an Euler path."
+  - title: "Maximum Employees to Be Invited to a Meeting"
+    url: https://leetcode.com/problems/maximum-employees-to-be-invited-to-a-meeting/
+    level: Hard
+    note: "One arrow out of each node."
+  - title: "Count Visited Nodes in a Directed Graph"
+    url: https://leetcode.com/problems/count-visited-nodes-in-a-directed-graph/
+    level: Hard
+    note: "Cycles, with trees hanging off them."
+  - title: "Maximum Students Taking Exam"
+    url: https://leetcode.com/problems/maximum-students-taking-exam/
+    level: Hard
+    note: "Matching, or a bitmask DP."
+  - title: "Planets and Kingdoms"
+    url: https://cses.fi/problemset/task/1683
+    level: Hard
+    note: "Strongly connected components."
+  - title: "Flight Routes Check"
+    url: https://cses.fi/problemset/task/1682
+    level: Medium
+    note: "Is the whole graph one component?"
+  - title: "Mail Delivery"
+    url: https://cses.fi/problemset/task/1691
+    level: Hard
+    note: "An Euler circuit."
+  - title: "Download Speed"
+    url: https://cses.fi/problemset/task/1694
+    level: Hard
+    note: "Maximum flow."
+  - title: "School Dance"
+    url: https://cses.fi/problemset/task/1696
+    level: Hard
+    note: "Matching with flow."
+  - title: "Company Queries II"
+    url: https://cses.fi/problemset/task/1688
+    level: Medium
+    note: "Lowest common ancestors by jumping."
+---
+These come up less often than BFS or Dijkstra. When they do, it's hard to invent them on the spot. Aim to **recognise** each problem and know the idea. You can always look up the details.
+
+## Bridges
+
+Which single cable would split the network if it failed? Such an edge is a **bridge**.
+
+During a DFS, number the nodes in the order you reach them. For each node, also work out its **low** value: the earliest node that it, or anything below it, can get back to by using one extra edge.
+
+If something below you can't get back to you or earlier without using the edge you came down, then that edge is the only connection. It is a bridge.
+
+<Viz name="graphs/bridges" />
+
+One DFS finds them all, in O(V + E). A small change finds **articulation points**, the *nodes* whose failure would split the network.
+
+## Strongly connected components
+
+In a directed graph, a **strongly connected component** (SCC) is a group in which everyone can reach everyone else. Think of web pages that all lead to each other.
+
+<Figure scene={[{ type: "graph", h: 165, nodes: [{ id: "A", x: 40, y: 34, tone: "range" }, { id: "B", x: 120, y: 34, tone: "range" }, { id: "C", x: 80, y: 122, tone: "range" }, { id: "D", x: 215, y: 34, tone: "extra" }, { id: "E", x: 215, y: 122, tone: "extra" }, { id: "F", x: 305, y: 78, tone: "done" }], edges: [{ a: "A", b: "B", arrow: true }, { a: "B", b: "C", arrow: true }, { a: "C", b: "A", arrow: true }, { a: "B", b: "D", arrow: true }, { a: "D", b: "E", arrow: true, bend: 26 }, { a: "E", b: "D", arrow: true, bend: 26 }, { a: "E", b: "F", arrow: true }] }]} caption="Three components. If you shrink each one to a single node, what remains never has a cycle." />
+
+**Kosaraju's algorithm** runs DFS twice.
+
+1. Run DFS and write down the nodes as they finish.
+2. Reverse every arrow.
+3. Go through the nodes from last finished to first. Each DFS on the reversed graph collects exactly one component.
+
+```python
+def strong_components(graph, n):
+    order, seen = [], [False] * n
+    def forward(u):
+        seen[u] = True
+        for v in graph[u]:
+            if not seen[v]:
+                forward(v)
+        order.append(u)
+    for u in range(n):
+        if not seen[u]:
+            forward(u)
+
+    back = [[] for _ in range(n)]
+    for u in range(n):
+        for v in graph[u]:
+            back[v].append(u)
+
+    groups, seen = [], [False] * n
+    def collect(u, group):
+        seen[u] = True
+        group.append(u)
+        for v in back[u]:
+            if not seen[v]:
+                collect(v, group)
+    for u in reversed(order):
+        if not seen[u]:
+            groups.append([])
+            collect(u, groups[-1])
+    return groups
+```
+
+Shrinking each component to one node leaves a DAG, so [topological order](/learn/dsa/topological-sort) and DP work again. That is often the whole point.
+
+## Euler paths
+
+Can you draw a shape without lifting your pen or repeating a line? You need a path that uses every **edge** exactly once.
+
+For a connected, undirected graph, count the nodes with an odd number of edges.
+
+- **None:** yes, and you finish where you started.
+- **Exactly two:** yes, starting at one and finishing at the other.
+- **Any other number:** impossible.
+
+To find the path, walk until you're stuck, and write each node down as you back out of it. The reversed list is the answer.
+
+```python
+def euler_path(graph, start):
+    """graph: node -> list of next nodes. Uses up the lists."""
+    stack, path = [start], []
+    while stack:
+        u = stack[-1]
+        if graph.get(u):
+            stack.append(graph[u].pop())
+        else:
+            path.append(stack.pop())
+    return path[::-1]
+```
+
+Visiting every **node** once (a Hamiltonian path) sounds similar but is far harder. For that, use the [bitmask DP](/learn/dsa/dp-advanced).
+
+## Maximum flow
+
+Each pipe has a limit. How much water can move from the source to the sink?
+
+Keep finding a path with room to spare, and push as much as its tightest pipe allows. The clever part is that you may also push flow **back** along a pipe, which undoes an earlier choice.
+
+```python
+from collections import deque
+
+def max_flow(cap, s, t):
+    """cap[u][v] is the capacity. The matrix is changed as flow is pushed."""
+    n, total = len(cap), 0
+    while True:
+        parent = [-1] * n
+        parent[s] = s
+        queue = deque([s])
+        while queue and parent[t] == -1:
+            u = queue.popleft()
+            for v in range(n):
+                if parent[v] == -1 and cap[u][v] > 0:
+                    parent[v] = u
+                    queue.append(v)
+        if parent[t] == -1:
+            return total                       # no path left
+        room, v = float("inf"), t
+        while v != s:
+            room = min(room, cap[parent[v]][v])
+            v = parent[v]
+        v = t
+        while v != s:
+            u = parent[v]
+            cap[u][v] -= room
+            cap[v][u] += room                  # this can be undone later
+            v = u
+        total += room
+```
+
+This is the Edmonds-Karp algorithm.
+
+**Max-flow min-cut:** the most you can push equals the cheapest set of pipes whose removal separates the source from the sink. So flow also answers "what is the cheapest way to cut this network?".
+
+**Matching:** assigning people to jobs is a flow problem in which every pipe has capacity 1.
+
+## Jumping up a tree
+
+To find a node's 1,000th ancestor quickly, store its ancestors at distances 1, 2, 4, 8 and so on. Any distance is a sum of powers of two, so you need only O(log n) jumps. This is **binary lifting**, and it also finds lowest common ancestors in O(log n) each.
+
+```python
+class Ancestors:
+    def __init__(self, parent):               # the root's parent is -1
+        self.up = [parent]
+        for _ in range(max(1, len(parent).bit_length()) - 1):
+            last = self.up[-1]
+            self.up.append([last[p] if p != -1 else -1 for p in last])
+
+    def kth(self, node, k):
+        level = 0
+        while k and node != -1:
+            if level == len(self.up):
+                return -1                     # further than the tree is tall
+            if k & 1:
+                node = self.up[level][node]
+            k >>= 1
+            level += 1
+        return node
+```
+
+<Note kind="trap">
+These DFS versions recurse once per node on a long path. For large inputs in Python, raise the recursion limit or rewrite them with your own stack.
+</Note>
+
+## Check yourself
+
+<Check q="Can an edge that lies on a cycle be a bridge?">
+No. If you remove it, the rest of the cycle still connects its two ends.
+</Check>
+<Check q="How do you find the fewest edges to add so that a DAG of components becomes one strongly connected graph?">
+Count the components with no arrows in and the ones with no arrows out. The answer is the larger of the two counts. If there is only one component to begin with, the answer is zero.
+</Check>

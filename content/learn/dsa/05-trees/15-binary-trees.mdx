@@ -1,0 +1,159 @@
+---
+title: "Binary trees"
+summary: "One small recursive idea that solves almost every tree problem."
+cover: { viz: trees/traverse, step: 6 }
+needs: [recursion, queues]
+problems:
+  - title: "Maximum Depth of Binary Tree"
+    url: https://leetcode.com/problems/maximum-depth-of-binary-tree/
+    level: Easy
+    note: "One line, once you trust the recursion."
+  - title: "Invert Binary Tree"
+    url: https://leetcode.com/problems/invert-binary-tree/
+    level: Easy
+    note: "Swap, then recurse."
+  - title: "Same Tree"
+    url: https://leetcode.com/problems/same-tree/
+    level: Easy
+    note: "Two trees walked together."
+  - title: "Symmetric Tree"
+    url: https://leetcode.com/problems/symmetric-tree/
+    level: Easy
+    note: "The same, but mirrored."
+  - title: "Binary Tree Level Order Traversal"
+    url: https://leetcode.com/problems/binary-tree-level-order-traversal/
+    level: Medium
+    note: "The queue animation."
+  - title: "Binary Tree Right Side View"
+    url: https://leetcode.com/problems/binary-tree-right-side-view/
+    level: Medium
+    note: "The last node on each level."
+  - title: "Diameter of Binary Tree"
+    url: https://leetcode.com/problems/diameter-of-binary-tree/
+    level: Easy
+    note: "Return one thing, record another."
+  - title: "Balanced Binary Tree"
+    url: https://leetcode.com/problems/balanced-binary-tree/
+    level: Easy
+    note: "Heights again, with an early exit."
+  - title: "Path Sum III"
+    url: https://leetcode.com/problems/path-sum-iii/
+    level: Medium
+    note: "Prefix sums on a tree."
+  - title: "Lowest Common Ancestor of a Binary Tree"
+    url: https://leetcode.com/problems/lowest-common-ancestor-of-a-binary-tree/
+    level: Medium
+    note: "Ask each side what it found."
+  - title: "Construct Binary Tree from Preorder and Inorder Traversal"
+    url: https://leetcode.com/problems/construct-binary-tree-from-preorder-and-inorder-traversal/
+    level: Medium
+    note: "Preorder gives the root, inorder gives the split."
+  - title: "Binary Tree Maximum Path Sum"
+    url: https://leetcode.com/problems/binary-tree-maximum-path-sum/
+    level: Hard
+    note: "The diameter idea, with values."
+  - title: "Serialize and Deserialize Binary Tree"
+    url: https://leetcode.com/problems/serialize-and-deserialize-binary-tree/
+    level: Hard
+    note: "Write down the gaps too."
+---
+A tree starts at one node, the **root**. Each node can have children, and no node has two parents. In a **binary** tree, each node has at most two children: left and right.
+
+<Figure scene={[{ type: "graph", h: 180, nodes: [{ id: 0, text: 8, x: 170, y: 24, tone: "look", note: "root" }, { id: 1, text: 3, x: 90, y: 86 }, { id: 2, text: 10, x: 250, y: 86 }, { id: 3, text: 1, x: 45, y: 148, tone: "done", note: "leaf" }, { id: 4, text: 6, x: 135, y: 148, tone: "done", note: "leaf" }, { id: 5, text: 14, x: 295, y: 148, tone: "done", note: "leaf" }], edges: [{ a: 0, b: 1 }, { a: 0, b: 2 }, { a: 1, b: 3 }, { a: 1, b: 4 }, { a: 2, b: 5 }] }]} caption="A node with no children is a leaf. This tree has three levels, so its height is 3 if you count nodes." />
+
+```python
+class TreeNode:
+    def __init__(self, val=0, left=None, right=None):
+        self.val = val
+        self.left = left
+        self.right = right
+```
+
+Each child is the top of a smaller tree. So trees and recursion fit together perfectly.
+
+## Three orders, one walk
+
+A depth-first walk passes every node three times: on the way in, between its two sides, and on the way out. The three classic orders differ only in **when** you do your work. Change the order below and run it again.
+
+<Viz name="trees/traverse" />
+
+| Order | When you visit | Good for |
+|---|---|---|
+| Preorder | Before the children | Copying or saving a tree |
+| Inorder | Between them | Reading a search tree in sorted order |
+| Postorder | After the children | Heights, sizes, deleting |
+
+## Level by level
+
+To visit nodes by depth, use a queue. Note its length at the start of each level, and take exactly that many.
+
+<Viz name="trees/levels" />
+
+## The question to ask
+
+For nearly every tree problem, ask this.
+
+> If my left and right children could each hand me one answer, what would I need to finish my own?
+
+For the depth, you need the depth of each side. Take the larger and add one.
+
+```python
+def depth(node):
+    if not node:
+        return 0
+    return 1 + max(depth(node.left), depth(node.right))
+```
+
+## Return one thing, record another
+
+The **diameter** is the longest path between any two nodes. It might not pass through the root. The trick is to separate two jobs.
+
+- **Return** to the parent what the parent can use: the longest path going *down* from here.
+- **Record** the best complete path that *bends* here: the left side plus the right side.
+
+```python
+def diameter(root):
+    best = 0
+    def down(node):
+        nonlocal best
+        if not node:
+            return 0
+        left, right = down(node.left), down(node.right)
+        best = max(best, left + right)       # record the bend
+        return 1 + max(left, right)          # return only one side
+    down(root)
+    return best
+```
+
+The parent can't use a path that bends, because it would have to visit this node twice. Several well-known hard problems are this exact pattern.
+
+## Lowest common ancestor
+
+Which is the deepest node that has both p and q beneath it? Ask each side whether it found one of them.
+
+```python
+def lca(node, p, q):
+    if not node or node is p or node is q:
+        return node
+    left, right = lca(node.left, p, q), lca(node.right, p, q)
+    if left and right:
+        return node              # one on each side: it splits here
+    return left or right
+```
+
+## What it costs
+
+Visiting every node is O(n). The recursion uses O(height) memory. A bushy tree has height about log n, but a tree that is really just a chain has height n.
+
+<Note kind="trap">
+Depth counted in **nodes** and depth counted in **edges** differ by one. Check which one the problem means. With `return 0` for a missing node, you're counting nodes.
+</Note>
+
+## Check yourself
+
+<Check q="You have the preorder and inorder lists of a tree with no repeated values. Can you rebuild it?">
+Yes. The first item of the preorder is the root. Find it in the inorder: everything to its left is the left subtree, and everything to its right is the right subtree. Then repeat.
+</Check>
+<Check q="Why isn't preorder alone enough?">
+The list `[1, 2]` could be a root with a left child or a root with a right child. If you also write down the missing children, preorder alone is enough.
+</Check>

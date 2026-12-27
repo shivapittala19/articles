@@ -1,0 +1,123 @@
+---
+title: "Topological sort"
+summary: "Put tasks in an order that respects what depends on what."
+cover: { viz: graphs/topo, step: 3 }
+needs: [graph-traversal]
+problems:
+  - title: "Course Schedule"
+    url: https://leetcode.com/problems/course-schedule/
+    level: Medium
+    note: "Can everything be finished?"
+  - title: "Course Schedule II"
+    url: https://leetcode.com/problems/course-schedule-ii/
+    level: Medium
+    note: "In what order?"
+  - title: "Find Eventual Safe States"
+    url: https://leetcode.com/problems/find-eventual-safe-states/
+    level: Medium
+    note: "Reverse the arrows, then peel."
+  - title: "Minimum Height Trees"
+    url: https://leetcode.com/problems/minimum-height-trees/
+    level: Medium
+    note: "Peel the leaves, layer by layer."
+  - title: "Find All Possible Recipes from Given Supplies"
+    url: https://leetcode.com/problems/find-all-possible-recipes-from-given-supplies/
+    level: Medium
+    note: "Ingredients are the arrows."
+  - title: "Parallel Courses III"
+    url: https://leetcode.com/problems/parallel-courses-iii/
+    level: Hard
+    note: "Add up times along the longest chain."
+  - title: "Longest Increasing Path in a Matrix"
+    url: https://leetcode.com/problems/longest-increasing-path-in-a-matrix/
+    level: Hard
+    note: "The order hides inside the numbers."
+  - title: "Build a Matrix With Conditions"
+    url: https://leetcode.com/problems/build-a-matrix-with-conditions/
+    level: Hard
+    note: "Two separate orders."
+  - title: "Longest Flight Route"
+    url: https://cses.fi/problemset/task/1680
+    level: Medium
+    note: "A longest path, which only works without cycles."
+---
+You put on socks before shoes, and a build tool compiles a library before the program that uses it. Draw an arrow from each thing to whatever must come after it. A **topological order** lists everything so that every arrow points forwards.
+
+This is only possible when there is **no cycle**. If A needs B and B needs A, nobody can start. A directed graph without cycles is called a **DAG** (directed acyclic graph).
+
+## Kahn's algorithm
+
+Start with everything that needs nothing. When something is done, cross it off the list of everything that was waiting for it. Whatever now needs nothing is ready.
+
+<Viz name="graphs/topo" />
+
+The number of arrows pointing at a node is its **in-degree**. Each node and each edge is handled once, so it is O(V + E).
+
+It also **detects cycles for free**. The nodes of a cycle all wait for each other, so none of them ever reaches zero. If the order comes out shorter than the graph, there is a cycle.
+
+## With DFS
+
+A node finishes in DFS only after everything it leads to has finished. So write each node down when it **finishes**, then reverse the list.
+
+```python
+def topo_dfs(graph, nodes):
+    seen, order = set(), []
+    def visit(u):
+        seen.add(u)
+        for v in graph.get(u, []):
+            if v not in seen:
+                visit(v)
+        order.append(u)              # everything after u is already written
+    for u in nodes:
+        if u not in seen:
+            visit(u)
+    return order[::-1]
+```
+
+This version assumes that there is no cycle. Kahn's is usually the safer choice.
+
+## How long will it all take?
+
+Suppose each task takes some time, and tasks with nothing left to wait for can run **side by side**. A task can start when the slowest of its requirements is done.
+
+```python
+from collections import deque
+
+def finish_time(graph, needs, time):
+    needs = dict(needs)
+    done = {u: time[u] for u in needs if needs[u] == 0}
+    queue = deque(done)
+    start = {u: 0 for u in needs}
+    while queue:
+        u = queue.popleft()
+        for v in graph.get(u, []):
+            start[v] = max(start[v], done[u])
+            needs[v] -= 1
+            if needs[v] == 0:
+                done[v] = start[v] + time[v]
+                queue.append(v)
+    return max(done.values())
+```
+
+This finds the **longest path**, which project planners call the critical path. For general graphs the longest path is a very hard problem. In a DAG it is easy, because the topological order means everything you depend on is already settled.
+
+That makes topological order the natural order for [dynamic programming](/learn/dsa/dp-basics) on a graph.
+
+## When to reach for it
+
+- "Prerequisites", "depends on", "must come before".
+- Build systems, package installers, spreadsheet formulas, database migrations.
+- Longest chains in anything without cycles.
+
+<Note kind="trap">
+Check the direction of the arrows. In Course Schedule, the pair `[a, b]` means b comes **first**, so the arrow goes from b to a. Getting it backwards gives you a perfectly reversed order.
+</Note>
+
+## Check yourself
+
+<Check q="Is there only one valid order?">
+Usually there are several. If the queue ever holds more than one node, you could pick either. The order is unique only when the queue never has more than one.
+</Check>
+<Check q="How would you get the smallest order alphabetically?">
+Replace the queue with a [heap](/learn/dsa/heaps), so you always take the smallest ready node. That makes it O((V + E) log V) at most.
+</Check>

@@ -1,0 +1,151 @@
+---
+title: "Sorting"
+summary: "How sorting works, why n log n is the limit, and how to use it well."
+cover: { viz: sorting/quick, step: 5 }
+needs: [recursion, two-pointers]
+problems:
+  - title: "Sort an Array"
+    url: https://leetcode.com/problems/sort-an-array/
+    level: Medium
+    note: "Write merge sort, then quicksort. Built-in sort not allowed."
+  - title: "Relative Sort Array"
+    url: https://leetcode.com/problems/relative-sort-array/
+    level: Easy
+    note: "A custom order."
+  - title: "Largest Number"
+    url: https://leetcode.com/problems/largest-number/
+    level: Medium
+    note: "A comparison you have to invent."
+  - title: "Sort List"
+    url: https://leetcode.com/problems/sort-list/
+    level: Medium
+    note: "Merge sort suits linked lists perfectly."
+  - title: "Kth Largest Element in an Array"
+    url: https://leetcode.com/problems/kth-largest-element-in-an-array/
+    level: Medium
+    note: "Quickselect: quicksort that only looks at one side."
+  - title: "Wiggle Sort II"
+    url: https://leetcode.com/problems/wiggle-sort-ii/
+    level: Medium
+    note: "Sort, then interleave with care."
+  - title: "Count of Smaller Numbers After Self"
+    url: https://leetcode.com/problems/count-of-smaller-numbers-after-self/
+    level: Hard
+    note: "Count while you merge."
+  - title: "Reverse Pairs"
+    url: https://leetcode.com/problems/reverse-pairs/
+    level: Hard
+    note: "The same trick with a twist."
+  - title: "Distinct Numbers"
+    url: https://cses.fi/problemset/task/1621
+    level: Easy
+    note: "Sorting puts equal things next to each other."
+  - title: "Restaurant Customers"
+    url: https://cses.fi/problemset/task/1619
+    level: Easy
+    note: "Sort arrivals and departures as events."
+---
+In real work you'll call `sorted()`. It's still worth knowing what happens inside, because the ideas behind sorting (divide in half, partition around a value) solve many other problems too.
+
+## Insertion sort
+
+This is how most people sort playing cards. Keep the left part sorted, and slide each new card into its place.
+
+<Viz name="sorting/insertion" />
+
+It is O(n²) in the worst case but close to O(n) when the data is nearly sorted. For a dozen items it beats the clever algorithms, which is why real libraries use it for small pieces.
+
+## Merge sort
+
+Two sorted lists are easy to combine: compare the two fronts and take the smaller, again and again. So split the list in half, sort each half the same way, and merge.
+
+<Viz name="sorting/merge" />
+
+This pattern is called **divide and conquer**. Halving gives log n levels, and each level does n steps of merging, so it is O(n log n) every time. The price is O(n) extra memory.
+
+## Quicksort
+
+Pick one value, the **pivot**. Move everything smaller to its left and everything else to its right. The pivot is now in its final position. Repeat on each side.
+
+<Viz name="sorting/quick" />
+
+It works in place and is very fast in practice. But if the pivot is always the smallest or largest value, one side stays empty and it falls to O(n²). Already sorted input does exactly that when you always choose the last item. Choosing a **random** pivot makes this very unlikely.
+
+### Quickselect
+
+To find just the k-th smallest item, you don't need to sort both sides. After partitioning, only one side can contain it.
+
+```python
+import random
+
+def kth_smallest(nums, k):              # k counts from 1
+    pivot = random.choice(nums)
+    small = [x for x in nums if x < pivot]
+    same = [x for x in nums if x == pivot]
+    if k <= len(small):
+        return kth_smallest(small, k)
+    if k <= len(small) + len(same):
+        return pivot
+    big = [x for x in nums if x > pivot]
+    return kth_smallest(big, k - len(small) - len(same))
+```
+
+The work roughly halves each time: n + n/2 + n/4 + … is about 2n, so it is O(n) on average.
+
+## Comparing them
+
+| Algorithm | Average | Worst | Extra space | Stable? |
+|---|---|---|---|---|
+| Insertion | O(n²) | O(n²) | O(1) | Yes |
+| Merge | O(n log n) | O(n log n) | O(n) | Yes |
+| Quick | O(n log n) | O(n²) | O(log n) | No |
+| [Heap](/learn/dsa/heaps) | O(n log n) | O(n log n) | O(1) | No |
+| Counting | O(n + k) | O(n + k) | O(n + k) | Yes |
+
+A **stable** sort keeps equal items in their original order. That lets you sort by name, then by city, and still have the names in order within each city. Python's sort is stable.
+
+## Can you beat n log n?
+
+Not by comparing. n items can be in n! different orders, and each comparison has only two outcomes, so you need at least log₂(n!) of them. That is about n log n.
+
+You can beat it when you know more about the data. If the values are small whole numbers, **count** them instead.
+
+```python
+def counting_sort(nums, biggest):
+    count = [0] * (biggest + 1)
+    for x in nums:
+        count[x] += 1
+    out = []
+    for value, times in enumerate(count):
+        out.extend([value] * times)
+    return out
+```
+
+## Sorting as a first step
+
+Often you don't want sorted data. You want what sorting makes easy.
+
+- Duplicates end up side by side.
+- The closest pair of values must be neighbours.
+- [Two pointers](/learn/dsa/two-pointers) and [binary search](/learn/dsa/binary-search) become possible.
+- [Greedy](/learn/dsa/greedy) choices need a "best first" order.
+
+Use `key` to say what to sort by.
+
+```python
+people = [("Asha", 31), ("Ravi", 25), ("Meera", 31)]
+by_age_then_name = sorted(people, key=lambda p: (-p[1], p[0]))
+```
+
+<Note kind="trap">
+`nums.sort()` changes the list and returns `None`. `sorted(nums)` leaves it alone and returns a new list. Writing `nums = nums.sort()` throws your data away.
+</Note>
+
+## Check yourself
+
+<Check q="Why is merge sort a natural fit for linked lists?">
+Merging only rewires arrows, so it needs no extra array. Quicksort and heapsort rely on jumping to any position, which a linked list can't do quickly.
+</Check>
+<Check q="How can merge sort count inversions, the pairs that are in the wrong order?">
+While merging, if you take an item from the right half, it's smaller than everything still waiting in the left half. Add that many inversions. The rest of the algorithm doesn't change.
+</Check>

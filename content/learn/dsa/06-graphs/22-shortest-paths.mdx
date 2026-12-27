@@ -1,0 +1,170 @@
+---
+title: "Shortest paths"
+summary: "Dijkstra, Bellman-Ford and Floyd-Warshall, and how to choose between them."
+cover: { viz: graphs/dijkstra, step: 4 }
+needs: [graph-traversal, heaps]
+problems:
+  - title: "Network Delay Time"
+    url: https://leetcode.com/problems/network-delay-time/
+    level: Medium
+    note: "Plain Dijkstra."
+  - title: "Path With Minimum Effort"
+    url: https://leetcode.com/problems/path-with-minimum-effort/
+    level: Medium
+    note: "The cost of a path is its worst step."
+  - title: "Path with Maximum Probability"
+    url: https://leetcode.com/problems/path-with-maximum-probability/
+    level: Medium
+    note: "Multiply instead of add, and take the largest."
+  - title: "Cheapest Flights Within K Stops"
+    url: https://leetcode.com/problems/cheapest-flights-within-k-stops/
+    level: Medium
+    note: "Bellman-Ford with a limited number of rounds."
+  - title: "Find the City With the Smallest Number of Neighbors at a Threshold Distance"
+    url: https://leetcode.com/problems/find-the-city-with-the-smallest-number-of-neighbors-at-a-threshold-distance/
+    level: Medium
+    note: "Floyd-Warshall on a small graph."
+  - title: "Minimum Cost to Make at Least One Valid Path in a Grid"
+    url: https://leetcode.com/problems/minimum-cost-to-make-at-least-one-valid-path-in-a-grid/
+    level: Hard
+    note: "Weights of 0 and 1: use a deque."
+  - title: "Number of Ways to Arrive at Destination"
+    url: https://leetcode.com/problems/number-of-ways-to-arrive-at-destination/
+    level: Medium
+    note: "Count paths as you go."
+  - title: "Minimum Obstacle Removal to Reach Corner"
+    url: https://leetcode.com/problems/minimum-obstacle-removal-to-reach-corner/
+    level: Hard
+    note: "0-1 BFS again."
+  - title: "Shortest Routes I"
+    url: https://cses.fi/problemset/task/1671
+    level: Medium
+    note: "Dijkstra with a large input."
+  - title: "Shortest Routes II"
+    url: https://cses.fi/problemset/task/1672
+    level: Medium
+    note: "All pairs."
+  - title: "Cycle Finding"
+    url: https://cses.fi/problemset/task/1197
+    level: Hard
+    note: "Print a negative cycle."
+---
+[BFS](/learn/dsa/graph-traversal) finds the path with the fewest edges. But three short roads may be quicker than one long one. Once edges have **weights**, you need something more.
+
+Every algorithm here is built on one small step, called **relaxing** an edge: if going through a to reach b is shorter than the best way known so far, update it.
+
+## Dijkstra
+
+Always work on the closest node you haven't finished. Nothing can improve it later, because every other route would have to go through a node that is already further away.
+
+<Viz name="graphs/dijkstra" />
+
+A [heap](/learn/dsa/heaps) hands you the closest node each time. The cost is O((V + E) log V).
+
+```python
+import heapq
+
+def dijkstra(graph, start):
+    dist = {start: 0}
+    heap = [(0, start)]
+    while heap:
+        d, node = heapq.heappop(heap)
+        if d > dist[node]:
+            continue                       # an old, longer entry
+        for nxt, w in graph[node]:
+            if d + w < dist.get(nxt, float("inf")):
+                dist[nxt] = d + w
+                heapq.heappush(heap, (d + w, nxt))
+    return dist
+```
+
+We never update entries inside the heap. We push a better one and skip the old one when it turns up.
+
+<Note kind="trap">
+Dijkstra is **wrong with negative weights**. Its whole argument is that going further can't make a path shorter, and a negative edge breaks that.
+</Note>
+
+## Bellman-Ford
+
+With negative weights, stop being clever. Relax **every** edge, and do it n − 1 times. A shortest path never needs more than n − 1 edges, so by then every distance is right.
+
+<Viz name="graphs/bellman" />
+
+It costs O(V × E), which is slower. In return, it handles negative weights and detects **negative cycles**, where you could go round for ever and keep getting cheaper.
+
+It also has a useful side effect. If you relax from a copy of the previous round, then after k rounds you know the cheapest path that uses **at most k edges**.
+
+```python
+def cheapest_with_limit(n, flights, src, dst, max_edges):
+    dist = [float("inf")] * n
+    dist[src] = 0
+    for _ in range(max_edges):
+        new = dist[:]                      # only use last round's values
+        for a, b, w in flights:
+            new[b] = min(new[b], dist[a] + w)
+        dist = new
+    return dist[dst] if dist[dst] < float("inf") else -1
+```
+
+## Floyd-Warshall
+
+To get the shortest path between **every** pair, allow one more middle stop at a time. Is going from i to j cheaper if you may pass through k?
+
+```python
+def all_pairs(dist):
+    """dist[i][j] is the edge weight, inf if there is none, and 0 when i == j."""
+    n = len(dist)
+    for k in range(n):                     # k must be the outer loop
+        for i in range(n):
+            for j in range(n):
+                dist[i][j] = min(dist[i][j], dist[i][k] + dist[k][j])
+    return dist
+```
+
+It costs O(V³), so it suits graphs of up to about 400 nodes. It is only five lines and handles negative edges.
+
+## Weights of only 0 and 1
+
+You don't need a heap. Use a deque: put nodes reached by a 0 edge at the **front**, and nodes reached by a 1 edge at the **back**. The deque stays sorted by itself, so the cost is O(V + E). This is called 0-1 BFS.
+
+```python
+from collections import deque
+
+def zero_one_bfs(graph, start):
+    dist = {start: 0}
+    queue = deque([start])
+    while queue:
+        u = queue.popleft()
+        for v, w in graph[u]:
+            if dist[u] + w < dist.get(v, float("inf")):
+                dist[v] = dist[u] + w
+                queue.appendleft(v) if w == 0 else queue.append(v)
+    return dist
+```
+
+## Which one?
+
+| Situation | Use | Cost |
+|---|---|---|
+| No weights | BFS | O(V + E) |
+| Weights 0 and 1 | 0-1 BFS | O(V + E) |
+| Weights are never negative | Dijkstra | O((V + E) log V) |
+| Some weights are negative | Bellman-Ford | O(V × E) |
+| At most k edges | Bellman-Ford, k rounds | O(k × E) |
+| Every pair, small graph | Floyd-Warshall | O(V³) |
+| No cycles | [Topological order](/learn/dsa/topological-sort), then relax | O(V + E) |
+
+If you have a target and can estimate the distance that remains, **A\*** adds that estimate to Dijkstra's priority so the search heads towards the goal. Maps and games use it.
+
+## Changing what "length" means
+
+Dijkstra works whenever extending a path can never make it better. The cost can be the **largest** step on the way, or a product of probabilities that you want to be as large as possible. Change how you combine and compare, and keep everything else.
+
+## Check yourself
+
+<Check q="Could you add a constant to every edge to remove the negatives, then run Dijkstra?">
+No. A path with five edges would get the constant five times, and a path with two edges only twice. That can change which path is shortest.
+</Check>
+<Check q="Why must k be the outer loop in Floyd-Warshall?">
+After round k, the table holds the best paths that pass only through nodes 0 to k. Each round relies on the previous one being finished for every pair.
+</Check>

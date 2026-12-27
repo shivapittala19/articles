@@ -1,0 +1,129 @@
+---
+title: "Time and space complexity"
+summary: "How to tell whether your code will be fast enough before you run it."
+cover: { viz: foundations/growth, step: 3 }
+problems:
+  - title: "Running Sum of 1d Array"
+    url: https://leetcode.com/problems/running-sum-of-1d-array/
+    level: Easy
+    note: "One loop. Say the time and space out loud before you submit."
+  - title: "Missing Number"
+    url: https://leetcode.com/problems/missing-number/
+    level: Easy
+    note: "Solve it three ways: sorting, a set, and a sum. Compare the costs."
+  - title: "Contains Duplicate"
+    url: https://leetcode.com/problems/contains-duplicate/
+    level: Easy
+    note: "The brute force is O(n²). What do you give up to reach O(n)?"
+  - title: "Majority Element"
+    url: https://leetcode.com/problems/majority-element/
+    level: Easy
+    note: "Try for O(n) time first, then O(1) space."
+  - title: "Missing Number"
+    url: https://cses.fi/problemset/task/1083
+    level: Easy
+    note: "The same idea with n up to 200,000, so an O(n²) answer is too slow."
+---
+Suppose two programs give the same correct answer. One takes a tenth of a second and the other takes three hours. **Complexity** is how you tell them apart before you run anything.
+
+We don't measure seconds, because a faster laptop would change the result. We count **steps**, and ask one question: when the input doubles, what happens to the work?
+
+## See the difference
+
+Move through the sizes and watch which rows turn red.
+
+<Viz name="foundations/growth" />
+
+At ten items, nothing matters. At a million, the choice of algorithm is the only thing that matters.
+
+## Big O in plain words
+
+Big O describes how the work grows, ignoring details that stop mattering for large inputs. Two rules cover most cases.
+
+1. **Drop constants.** `3n` and `n` both double when the input doubles, so both are O(n).
+2. **Keep only the biggest term.** In `n² + n`, once n is 1,000 the `n²` part is a million and the `n` part is a thousand. We call it O(n²).
+
+| Name | Big O | When n doubles | Where you meet it |
+|---|---|---|---|
+| Constant | O(1) | Nothing changes | Reading `a[5]`, looking up a dictionary key |
+| Logarithmic | O(log n) | One more step | Binary search |
+| Linear | O(n) | Twice the work | One loop |
+| Linearithmic | O(n log n) | A little over twice | Good sorting algorithms |
+| Quadratic | O(n²) | Four times | A loop inside a loop |
+| Exponential | O(2ⁿ) | The work is squared | Trying every subset |
+| Factorial | O(n!) | Far worse still | Trying every order |
+
+## How to read it off your code
+
+**Steps in a row add up.** Two loops one after another cost n + n, which is still O(n).
+
+**Steps inside each other multiply.** A loop inside a loop costs n × n.
+
+```python
+def has_pair(nums, target):
+    n = len(nums)
+    for i in range(n):              # n times
+        for j in range(i + 1, n):   # up to n times each
+            if nums[i] + nums[j] == target:
+                return True
+    return False
+```
+
+The inner loop gets shorter each time. The total is n(n − 1)/2 steps, which is half of n², and we drop the half. So this is O(n²).
+
+**Halving gives a logarithm.** If each step throws away half of what is left, you need log₂ n steps. For a million items, that is about 20.
+
+```python
+def halvings(n):
+    steps = 0
+    while n > 1:
+        n //= 2
+        steps += 1
+    return steps
+```
+
+<Note kind="trap">
+A single line can hide a loop. `x in my_list`, `my_list.insert(0, x)`, `my_list[1:]` and `s += "a"` on a string can each cost O(n). Put one of them inside a loop and you may have written O(n²) without noticing.
+</Note>
+
+## Space counts too
+
+Space complexity is the **extra** memory you use, not counting the input itself.
+
+- A few variables: O(1).
+- A set or list that can hold every item: O(n).
+- A recursive function: O(depth), because each waiting call takes up memory. The [next lesson](/learn/dsa/recursion) shows why.
+
+You can often trade one for the other. Remembering things in a set costs memory and saves time. Many of the best solutions in this course are exactly that trade.
+
+## Best, worst and average
+
+Searching a list from the front might succeed on the first item or the last. Unless you say otherwise, Big O means the **worst case**, because that is the promise you can rely on.
+
+**Amortised** cost is an average over many operations. Appending to a Python list is usually instant. Now and then the list runs out of room and copies everything to a bigger space. Those copies are rare enough that the average is still O(1) per append.
+
+## Work backwards from the limits
+
+Problems usually tell you how big the input can be. That is a strong hint about the solution they expect. A rough guide is that simple code manages around 10⁷ to 10⁸ steps in a second. Python is at the lower end.
+
+| Largest n | You can afford | Think of |
+|---|---|---|
+| 10 | O(n!) | Every order |
+| 20 | O(2ⁿ) | Every subset, bitmask DP |
+| 500 | O(n³) | Three loops, interval DP |
+| 5,000 | O(n²) | Two loops, 2D DP |
+| 200,000 | O(n log n) | Sorting, heaps, binary search |
+| 10 million | O(n) | One pass, two pointers |
+| 10¹⁸ | O(log n) | Halving, or a formula |
+
+## Check yourself
+
+<Check q="Two loops one after another, then a loop inside a loop. What is the total?">
+O(n) + O(n) + O(n²). The biggest term wins, so it is **O(n²)**.
+</Check>
+<Check q="A loop where i doubles each time: 1, 2, 4, 8, up to n. How many steps?">
+Doubling up to n is the same as halving down from n. That is **O(log n)**.
+</Check>
+<Check q="Is an O(n) solution always faster than an O(n²) one?">
+No. Big O hides constants, so for small inputs the O(n²) version can win. Python's own sort uses insertion sort, which is O(n²), for very short runs. Big O tells you who wins once the input is large.
+</Check>

@@ -1,0 +1,132 @@
+---
+title: "Recursion"
+summary: "Solve a problem by trusting a smaller version of itself."
+cover: { viz: foundations/fibTree, step: 14 }
+needs: [complexity]
+problems:
+  - title: "Fibonacci Number"
+    url: https://leetcode.com/problems/fibonacci-number/
+    level: Easy
+    note: "Write it plainly first, then add a cache and compare."
+  - title: "Power of Two"
+    url: https://leetcode.com/problems/power-of-two/
+    level: Easy
+    note: "A tiny base case and a tiny step."
+  - title: "Pow(x, n)"
+    url: https://leetcode.com/problems/powx-n/
+    level: Medium
+    note: "Halve the exponent instead of subtracting one."
+  - title: "Reverse String"
+    url: https://leetcode.com/problems/reverse-string/
+    level: Easy
+    note: "Do it with recursion, then notice how much stack it uses."
+  - title: "K-th Symbol in Grammar"
+    url: https://leetcode.com/problems/k-th-symbol-in-grammar/
+    level: Medium
+    note: "Ask what your parent in the row above was."
+  - title: "Find the Winner of the Circular Game"
+    url: https://leetcode.com/problems/find-the-winner-of-the-circular-game/
+    level: Medium
+    note: "A famous puzzle that collapses to one line once you see the smaller problem."
+  - title: "Tower of Hanoi"
+    url: https://cses.fi/problemset/task/2165
+    level: Medium
+    note: "Move n − 1 disks, move one, move n − 1 again."
+---
+A recursive function calls itself on a smaller input. It sounds circular, but it works for the same reason a queue of people can count itself: each person asks the one behind, "how many are behind you?", and adds one to the answer.
+
+Every recursive function has two parts.
+
+1. A **base case**: an input so small that you already know the answer.
+2. A **recursive case**: do a little work, and hand a *smaller* input to the same function.
+
+If the base case is missing, or the input doesn't get smaller, the calls never stop.
+
+## What the computer does
+
+Each call that hasn't finished waits on the **call stack**. The newest call sits on top and must finish first.
+
+<Viz name="foundations/callstack" />
+
+Notice that nothing is added on the way down. All the adding happens on the way back up, as each call returns.
+
+## The leap of faith
+
+Don't trace every call in your head. Instead, ask three questions.
+
+1. What is the smallest input, and what is its answer?
+2. If I *had* the answer for a slightly smaller input, how would I finish?
+3. Does every call move towards the smallest input?
+
+Try it on reversing a string. The smallest string is empty, and its reverse is empty. If I had the reverse of everything except the first letter, I would put the first letter at the end.
+
+```python
+def reverse(s):
+    if s == "":
+        return ""
+    return reverse(s[1:]) + s[0]
+```
+
+## Counting the cost
+
+Multiply **how many calls** there are by **the work inside each one**.
+
+- One call that shrinks the input by one: n calls, so usually O(n).
+- One call that halves the input: log n calls.
+- Two calls that shrink by one: the calls double at every level, so O(2ⁿ).
+
+The space is the deepest the stack gets, not the total number of calls.
+
+Halving is worth looking for. To work out x¹⁰⁰⁰ you don't need a thousand multiplications, because x¹⁰⁰⁰ is x⁵⁰⁰ times itself.
+
+```python
+def power(x, n):
+    if n == 0:
+        return 1
+    half = power(x, n // 2)
+    if n % 2 == 0:
+        return half * half
+    return half * half * x
+```
+
+That takes about 10 calls instead of 1,000.
+
+## When recursion repeats itself
+
+Fibonacci looks harmless, but the same questions keep coming back.
+
+<Viz name="foundations/fibTree" />
+
+The fix is to remember each answer the first time you find it.
+
+```python
+from functools import cache
+
+@cache
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+```
+
+Now each value from 0 to n is worked out once, so it is O(n). This is called **memoisation**, and it is the front door to [dynamic programming](/learn/dsa/dp-basics).
+
+<Note kind="trap">
+Python stops at about 1,000 waiting calls and raises `RecursionError`. For deeper inputs, raise the limit with `sys.setrecursionlimit`, or rewrite the function with a loop and your own stack.
+</Note>
+
+## Recursion or a loop?
+
+Anything recursive can be written with a loop, and the other way round. Use a loop when you're simply walking along a line. Use recursion when the problem **branches**: trees, folders inside folders, or trying several choices. The stack then keeps track of where you were, so you don't have to.
+
+## Check yourself
+
+<Check q="What happens if the base case of total() checks i == len(nums) - 1 instead?">
+It would work for most lists if it returned the last number, but an empty list would never reach the base case. Pick the smallest input that can really happen, which is usually the empty one.
+</Check>
+<Check q="A function calls itself three times, each on half the input, and does O(1) other work. Roughly how many calls?">
+There are log₂ n levels, and the number of calls triples at each. That is 3^(log₂ n), which equals n^(log₂ 3), or about **n^1.58**.
+</Check>
+<Check q="Why does fib use only O(n) space when it makes O(2ⁿ) calls?">
+Finished calls leave the stack. Only one path from the top to a leaf is waiting at any moment, and the longest path has n calls.
+</Check>

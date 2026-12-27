@@ -1,0 +1,138 @@
+---
+title: "Stacks"
+summary: "Last in, first out. Perfect for anything nested, and for finding the next bigger thing."
+cover: { viz: stacks/nextGreater, step: 5 }
+needs: [arrays]
+problems:
+  - title: "Valid Parentheses"
+    url: https://leetcode.com/problems/valid-parentheses/
+    level: Easy
+    note: "The animation."
+  - title: "Min Stack"
+    url: https://leetcode.com/problems/min-stack/
+    level: Medium
+    note: "Store the minimum so far next to each value."
+  - title: "Evaluate Reverse Polish Notation"
+    url: https://leetcode.com/problems/evaluate-reverse-polish-notation/
+    level: Medium
+    note: "Numbers wait on the stack for an operator."
+  - title: "Next Greater Element I"
+    url: https://leetcode.com/problems/next-greater-element-i/
+    level: Easy
+    note: "A monotonic stack plus a map."
+  - title: "Daily Temperatures"
+    url: https://leetcode.com/problems/daily-temperatures/
+    level: Medium
+    note: "How long until it gets warmer?"
+  - title: "Decode String"
+    url: https://leetcode.com/problems/decode-string/
+    level: Medium
+    note: "Push what you were doing whenever you go one level deeper."
+  - title: "Asteroid Collision"
+    url: https://leetcode.com/problems/asteroid-collision/
+    level: Medium
+    note: "Only some neighbours can crash."
+  - title: "Car Fleet"
+    url: https://leetcode.com/problems/car-fleet/
+    level: Medium
+    note: "Sort by position, then stack the arrival times."
+  - title: "Next Greater Element II"
+    url: https://leetcode.com/problems/next-greater-element-ii/
+    level: Medium
+    note: "Go round the array twice."
+  - title: "Largest Rectangle in Histogram"
+    url: https://leetcode.com/problems/largest-rectangle-in-histogram/
+    level: Hard
+    note: "The hardest use of the same idea."
+  - title: "Basic Calculator"
+    url: https://leetcode.com/problems/basic-calculator/
+    level: Hard
+    note: "Brackets, signs and a stack."
+---
+Think of a stack of plates. You add to the top and take from the top. The last one in is the first one out.
+
+In Python a list is already a stack. `append` pushes, `pop` takes the top, and `stack[-1]` looks at it. All three are O(1).
+
+## Nested things
+
+The most recent thing you opened must be the first one you close. That is true of brackets, HTML tags, function calls and the undo button, and it is exactly what a stack remembers.
+
+<Viz name="stacks/brackets" />
+
+<Note kind="trap">
+Two checks are easy to forget. Is the stack empty before you pop? And is it empty at the **end**? The string `((` never fails inside the loop, but it isn't valid.
+</Note>
+
+## Working out an expression
+
+In `3 4 + 2 *`, the operator comes after its numbers, so there are never any brackets. Push numbers. When an operator arrives, pop two, combine them, and push the result.
+
+```python
+def eval_rpn(tokens):
+    ops = {
+        "+": lambda a, b: a + b,
+        "-": lambda a, b: a - b,
+        "*": lambda a, b: a * b,
+        "/": lambda a, b: int(a / b),    # rounds towards zero
+    }
+    stack = []
+    for t in tokens:
+        if t in ops:
+            b, a = stack.pop(), stack.pop()     # the second number comes off first
+            stack.append(ops[t](a, b))
+        else:
+            stack.append(int(t))
+    return stack[0]
+```
+
+## The monotonic stack
+
+For each number, find the next one to its right that is bigger. The obvious way looks ahead from every number, which is O(n²).
+
+Instead, keep a stack of numbers that are **still waiting** for an answer. When a bigger number arrives, it answers everyone smaller at the top of the stack, and they leave.
+
+<Viz name="stacks/nextGreater" />
+
+The waiting values always go down from the bottom to the top. If a bigger one ever arrived on top of a smaller one, the smaller one would already have its answer.
+
+One loop is inside another, but each item is pushed once and popped at most once. That makes it O(n).
+
+| You want | Keep the stack | Pop while the top is |
+|---|---|---|
+| Next greater | Decreasing | Smaller than the new item |
+| Next smaller | Increasing | Bigger than the new item |
+| Previous greater | Decreasing | Smaller or equal, then read the top |
+| Previous smaller | Increasing | Bigger or equal, then read the top |
+
+## Largest rectangle in a histogram
+
+For each bar, how far can a rectangle of that height stretch? Until it meets a **shorter** bar on either side. That is "previous smaller" and "next smaller", and one stack finds both.
+
+```python
+def largest_rectangle(heights):
+    stack, best = [], 0                     # positions, heights rising
+    for i, h in enumerate(heights + [0]):   # the 0 flushes everything out
+        while stack and heights[stack[-1]] > h:
+            height = heights[stack.pop()]
+            left = stack[-1] if stack else -1
+            best = max(best, height * (i - left - 1))
+        stack.append(i)
+    return best
+```
+
+When a bar is popped, the new bar is the first shorter one on its right, and the one below it on the stack is the first shorter one on its left.
+
+## When to reach for it
+
+- Matching pairs, nesting, undo: a plain stack.
+- "Next greater", "days until warmer", "how far can this stretch": a monotonic stack.
+- A recursive solution that goes too deep: keep your own stack.
+
+## Check yourself
+
+<Check q="Why store positions rather than values in a monotonic stack?">
+From a position you can always look up the value, but not the other way round. Many problems ask for a distance, and that needs positions.
+</Check>
+<Check q="How does a min-stack return the minimum in O(1), even after pops?">
+Each entry stores the smallest value at the time it was pushed. When you pop, the entry beneath already knows the minimum for what is left.
+</Check>

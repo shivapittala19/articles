@@ -1,0 +1,183 @@
+---
+title: "Graphs, BFS and DFS"
+summary: "How to store connections, and the two ways to explore them."
+cover: { viz: graphs/bfs, step: 3 }
+needs: [queues, binary-trees]
+problems:
+  - title: "Find if Path Exists in Graph"
+    url: https://leetcode.com/problems/find-if-path-exists-in-graph/
+    level: Easy
+    note: "Either traversal works. Write both."
+  - title: "Flood Fill"
+    url: https://leetcode.com/problems/flood-fill/
+    level: Easy
+    note: "A grid is a graph."
+  - title: "Number of Islands"
+    url: https://leetcode.com/problems/number-of-islands/
+    level: Medium
+    note: "The animation."
+  - title: "Max Area of Island"
+    url: https://leetcode.com/problems/max-area-of-island/
+    level: Medium
+    note: "Count while you fill."
+  - title: "Clone Graph"
+    url: https://leetcode.com/problems/clone-graph/
+    level: Medium
+    note: "A map from old nodes to new ones."
+  - title: "Rotting Oranges"
+    url: https://leetcode.com/problems/rotting-oranges/
+    level: Medium
+    note: "BFS from many starting points at once."
+  - title: "01 Matrix"
+    url: https://leetcode.com/problems/01-matrix/
+    level: Medium
+    note: "Start from all the zeros together."
+  - title: "Pacific Atlantic Water Flow"
+    url: https://leetcode.com/problems/pacific-atlantic-water-flow/
+    level: Medium
+    note: "Go backwards, from the sea uphill."
+  - title: "Surrounded Regions"
+    url: https://leetcode.com/problems/surrounded-regions/
+    level: Medium
+    note: "Start from the border."
+  - title: "Shortest Path in Binary Matrix"
+    url: https://leetcode.com/problems/shortest-path-in-binary-matrix/
+    level: Medium
+    note: "BFS gives the fewest steps."
+  - title: "Is Graph Bipartite"
+    url: https://leetcode.com/problems/is-graph-bipartite/
+    level: Medium
+    note: "Colour as you go."
+  - title: "Word Ladder"
+    url: https://leetcode.com/problems/word-ladder/
+    level: Hard
+    note: "The graph is hidden. Each word is a node."
+  - title: "Labyrinth"
+    url: https://cses.fi/problemset/task/1193
+    level: Medium
+    note: "BFS that also prints the route."
+---
+A graph is a set of things and the connections between them: cities and roads, people and friendships, web pages and links. The things are **nodes** (or vertices). The connections are **edges**.
+
+- **Directed** edges go one way, like following someone. **Undirected** edges go both ways, like a friendship.
+- **Weighted** edges carry a number, such as a distance or a price.
+- A **cycle** is a path that comes back to where it started.
+
+A tree is just a connected graph with no cycles.
+
+## Storing a graph
+
+For each node, keep a list of its neighbours. This is an **adjacency list**, and it is the right choice nearly every time.
+
+```python
+from collections import defaultdict
+
+def build(edges, directed=False):
+    graph = defaultdict(list)
+    for a, b in edges:
+        graph[a].append(b)
+        if not directed:
+            graph[b].append(a)
+    return graph
+```
+
+| | Adjacency list | Matrix |
+|---|---|---|
+| Memory | O(V + E) | O(V²) |
+| Is a joined to b? | O(number of a's neighbours) | O(1) |
+| Visit all neighbours | O(number of neighbours) | O(V) |
+
+V is the number of nodes and E is the number of edges.
+
+## Breadth-first search
+
+BFS spreads out like a ripple. It visits everything one step away, then everything two steps away, and so on. A **queue** keeps that order.
+
+<Viz name="graphs/bfs" />
+
+So in an **unweighted** graph, BFS finds the shortest path. When edges have different weights, you need [Dijkstra](/learn/dsa/shortest-paths).
+
+## Depth-first search
+
+DFS follows one path as far as it can, then backs up to the last place with an unexplored option. The call stack keeps track of the way back.
+
+<Viz name="graphs/dfs" />
+
+Both cost O(V + E), because each node is handled once and each edge is looked at once from each end.
+
+<Note kind="trap">
+Mark a node as seen when you **add** it to the queue, not when you take it out. Otherwise the same node can be added many times before its turn comes.
+</Note>
+
+## Which one?
+
+| Use BFS for | Use DFS for |
+|---|---|
+| The fewest steps | Does a path exist? |
+| The nearest something | Finding cycles |
+| Spreading in rounds | Exploring every path |
+| | [Topological order](/learn/dsa/topological-sort), [bridges](/learn/dsa/advanced-graphs) |
+
+## Grids are graphs
+
+You don't need to build anything. Each cell is a node, and its neighbours are the cells next to it.
+
+<Viz name="graphs/islands" />
+
+## Several starting points
+
+"How far is each cell from the **nearest** exit?" Don't run BFS once per cell. Put all the exits in the queue at the start, and let them spread at the same time.
+
+```python
+from collections import deque
+
+def distance_to_nearest(grid, target):
+    rows, cols = len(grid), len(grid[0])
+    dist = [[-1] * cols for _ in range(rows)]
+    queue = deque()
+    for r in range(rows):
+        for c in range(cols):
+            if grid[r][c] == target:
+                dist[r][c] = 0
+                queue.append((r, c))
+    while queue:
+        r, c = queue.popleft()
+        for nr, nc in ((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)):
+            if 0 <= nr < rows and 0 <= nc < cols and dist[nr][nc] == -1:
+                dist[nr][nc] = dist[r][c] + 1
+                queue.append((nr, nc))
+    return dist
+```
+
+## Finding a cycle
+
+**Undirected:** during DFS, if you meet a node you have already seen, and it isn't the one you just came from, there is a cycle.
+
+**Directed:** that isn't enough, because two paths can meet at a node without making a loop. Use three states. A cycle exists only if you reach a node that is **still in progress**.
+
+```python
+def has_cycle(graph, n):
+    NEW, ACTIVE, DONE = 0, 1, 2
+    state = [NEW] * n
+    def visit(u):
+        state[u] = ACTIVE
+        for v in graph[u]:
+            if state[v] == ACTIVE or (state[v] == NEW and visit(v)):
+                return True
+        state[u] = DONE
+        return False
+    return any(state[u] == NEW and visit(u) for u in range(n))
+```
+
+## Hidden graphs
+
+Many problems never say "graph". Turning a combination lock, changing one letter of a word, pouring water between jugs: each **situation** is a node, and each **move** is an edge. If you're asked for the fewest moves, it is BFS.
+
+## Check yourself
+
+<Check q="The graph might be in several disconnected pieces. What do you change?">
+Loop over every node, and start a new traversal from each one that hasn't been seen. The number of times you start is the number of pieces.
+</Check>
+<Check q="How do you recover the actual path from BFS, not just its length?">
+When you first reach a node, store which node you came from. At the end, follow those links back from the target to the start, and reverse the result.
+</Check>

@@ -1,0 +1,160 @@
+---
+title: "Dynamic programming"
+summary: "Solve each small question once, write the answer down, and build up."
+cover: { viz: dp/robber, step: 4, block: 1 }
+needs: [recursion]
+problems:
+  - title: "Climbing Stairs"
+    url: https://leetcode.com/problems/climbing-stairs/
+    level: Easy
+    note: "Fibonacci in disguise."
+  - title: "Min Cost Climbing Stairs"
+    url: https://leetcode.com/problems/min-cost-climbing-stairs/
+    level: Easy
+    note: "The same, with prices."
+  - title: "House Robber"
+    url: https://leetcode.com/problems/house-robber/
+    level: Medium
+    note: "The first animation."
+  - title: "House Robber II"
+    url: https://leetcode.com/problems/house-robber-ii/
+    level: Medium
+    note: "The street is a circle. Solve it twice."
+  - title: "Coin Change"
+    url: https://leetcode.com/problems/coin-change/
+    level: Medium
+    note: "The second animation."
+  - title: "Decode Ways"
+    url: https://leetcode.com/problems/decode-ways/
+    level: Medium
+    note: "Mind the zeros."
+  - title: "Word Break"
+    url: https://leetcode.com/problems/word-break/
+    level: Medium
+    note: "Can the first i letters be split?"
+  - title: "Perfect Squares"
+    url: https://leetcode.com/problems/perfect-squares/
+    level: Medium
+    note: "Coin change, where the coins are squares."
+  - title: "Maximum Profit in Job Scheduling"
+    url: https://leetcode.com/problems/maximum-profit-in-job-scheduling/
+    level: Hard
+    note: "DP plus binary search."
+  - title: "Dice Combinations"
+    url: https://cses.fi/problemset/task/1633
+    level: Easy
+    note: "Count the ways to reach a total."
+  - title: "Minimizing Coins"
+    url: https://cses.fi/problemset/task/1634
+    level: Easy
+    note: "Coin change with a large input."
+---
+Dynamic programming (DP) has a frightening name and a simple idea. If you keep solving the same small problem, solve it **once** and write the answer down.
+
+You have seen the need for it already. In the [recursion lesson](/learn/dsa/recursion), plain Fibonacci made the same calls over and over. Remembering them took it from O(2ⁿ) to O(n).
+
+DP works when two things are true.
+
+1. **Repeated questions.** The same smaller problem comes up many times.
+2. **Best from best.** The best answer to the big problem is built from best answers to smaller ones.
+
+## Five steps, every time
+
+1. **State.** What does `dp[i]` mean? Say it in one full sentence.
+2. **Choice.** What could the last step have been?
+3. **Rule.** Write `dp[i]` using smaller states.
+4. **Start.** Which answers do you know without any work?
+5. **Order.** Make sure the smaller answers are ready before you need them.
+
+Step 1 is the hard one. If you can't say the sentence clearly, the rule won't come.
+
+## Example: house robber
+
+You can't rob two houses next to each other. What is the most you can take?
+
+- **State:** `best(i)` is the most you can take from the first i houses.
+- **Choice:** the last house is either taken or skipped.
+- **Rule:** `best(i) = max(best(i - 1), best(i - 2) + money)`.
+- **Start:** no houses, no money.
+
+<Viz name="dp/robber" />
+
+## Three ways to write it
+
+**Top-down.** Write the plain recursion, then add a cache. This is the easiest place to begin.
+
+```python
+from functools import cache
+
+def rob(houses):
+    @cache
+    def best(i):
+        if i <= 0:
+            return 0
+        return max(best(i - 1), best(i - 2) + houses[i - 1])
+    return best(len(houses))
+```
+
+**Bottom-up.** Fill a table from small to large. There is no recursion limit, and it is usually faster.
+
+```python
+def rob_table(houses):
+    dp = [0] * (len(houses) + 2)
+    for i, money in enumerate(houses):
+        dp[i + 2] = max(dp[i + 1], dp[i] + money)
+    return dp[-1]
+```
+
+**With less memory.** If the rule only looks back two places, keep only two values.
+
+```python
+def rob_small(houses):
+    before, last = 0, 0
+    for money in houses:
+        before, last = last, max(last, before + money)
+    return last
+```
+
+## Example: coin change
+
+What is the fewest coins that add up to an amount? Think about the **last** coin. If it was a 4, then the rest is the best way to make `amount - 4`. Try every coin as the last one.
+
+<Viz name="dp/coins" />
+
+There are `amount` states with `len(coins)` choices each, so the cost is their product. That is the general formula.
+
+> Cost = the number of states × the work for each state
+
+## Counting instead of choosing
+
+To count **how many ways**, replace `min` or `max` with a sum, and start with one way to do nothing.
+
+```python
+def climb(n):
+    """Ways to climb n stairs, taking 1 or 2 at a time."""
+    a, b = 1, 1
+    for _ in range(n - 1):
+        a, b = b, a + b
+    return b
+```
+
+## DP, greedy or backtracking?
+
+| | Looks at | Use it when |
+|---|---|---|
+| [Greedy](/learn/dsa/greedy) | One choice, never revisited | You can prove the local choice is safe |
+| DP | Every choice, each state once | Choices interact, but states repeat |
+| [Backtracking](/learn/dsa/backtracking) | Every full path | You need all the solutions, or nothing repeats |
+
+<Note kind="trap">
+Use a value that can't be a real answer for "impossible". In coin change that is infinity. If you start with 0, impossible amounts look free and poison everything built on them.
+</Note>
+
+## Check yourself
+
+<Check q="The houses stand in a circle, so the first and last are neighbours. What now?">
+You can't take both. So solve the street without the first house, solve it again without the last, and keep the better result.
+</Check>
+<Check q="What is the state for word break?">
+`dp[i]` is true if the first i letters can be split into words. It is true if, for some j before i, `dp[j]` is true and the piece from j to i is a word.
+</Check>

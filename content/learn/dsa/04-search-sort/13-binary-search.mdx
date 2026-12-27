@@ -1,0 +1,157 @@
+---
+title: "Binary search"
+summary: "Halve what is left at every step, on lists and on answers."
+cover: { viz: search/binary, step: 3 }
+needs: [complexity]
+problems:
+  - title: "Binary Search"
+    url: https://leetcode.com/problems/binary-search/
+    level: Easy
+    note: "Get the boundaries right without looking."
+  - title: "Search Insert Position"
+    url: https://leetcode.com/problems/search-insert-position/
+    level: Easy
+    note: "The first position that is not smaller."
+  - title: "Sqrt(x)"
+    url: https://leetcode.com/problems/sqrtx/
+    level: Easy
+    note: "Search over answers."
+  - title: "Find First and Last Position of Element in Sorted Array"
+    url: https://leetcode.com/problems/find-first-and-last-position-of-element-in-sorted-array/
+    level: Medium
+    note: "Two boundary searches."
+  - title: "Search a 2D Matrix"
+    url: https://leetcode.com/problems/search-a-2d-matrix/
+    level: Medium
+    note: "Treat the grid as one long list."
+  - title: "Find Minimum in Rotated Sorted Array"
+    url: https://leetcode.com/problems/find-minimum-in-rotated-sorted-array/
+    level: Medium
+    note: "Which half is out of order?"
+  - title: "Search in Rotated Sorted Array"
+    url: https://leetcode.com/problems/search-in-rotated-sorted-array/
+    level: Medium
+    note: "One half is always sorted."
+  - title: "Find Peak Element"
+    url: https://leetcode.com/problems/find-peak-element/
+    level: Medium
+    note: "It doesn't even need sorted data."
+  - title: "Koko Eating Bananas"
+    url: https://leetcode.com/problems/koko-eating-bananas/
+    level: Medium
+    note: "The second animation."
+  - title: "Capacity To Ship Packages Within D Days"
+    url: https://leetcode.com/problems/capacity-to-ship-packages-within-d-days/
+    level: Medium
+    note: "The same shape in different clothes."
+  - title: "Split Array Largest Sum"
+    url: https://leetcode.com/problems/split-array-largest-sum/
+    level: Hard
+    note: "\"Smallest possible maximum\" nearly always means this."
+  - title: "Median of Two Sorted Arrays"
+    url: https://leetcode.com/problems/median-of-two-sorted-arrays/
+    level: Hard
+    note: "A famous hard one. Search for the cut."
+  - title: "Factory Machines"
+    url: https://cses.fi/problemset/task/1620
+    level: Medium
+    note: "Search over time."
+---
+Think of a number from 1 to 100. If I guess 50 and you say "higher", half the possibilities vanish. Seven guesses are always enough. For a billion numbers, thirty are enough.
+
+## Searching a sorted list
+
+<Viz name="search/binary" />
+
+Each look halves the range, so it is O(log n). The list **must be sorted**. Otherwise "too small" tells you nothing about the left side.
+
+<Note kind="trap">
+The three classic bugs are using `lo < hi` when the range includes both ends, writing `lo = mid` when it should be `mid + 1` (which can loop for ever), and mixing two styles. Pick one style and stick to it.
+</Note>
+
+## Finding a boundary
+
+The more useful form isn't "where is x?" but "where does **no** turn into **yes**?".
+
+<Figure scene={[{ type: "row", label: "is nums[i] at least 5?", values: ["no", "no", "no", "yes", "yes", "yes", "yes"], tones: { 0: "clash", 1: "clash", 2: "clash", 3: "done", 4: "done", 5: "done", 6: "done" }, ptr: { first: 3 } }]} caption="If the answers go no, no, no, yes, yes, you can binary search for the first yes." />
+
+```python
+def first_true(lo, hi, ok):
+    """Smallest x in lo..hi with ok(x), or hi if none before it."""
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ok(mid):
+            hi = mid          # mid might be the answer, so keep it
+        else:
+            lo = mid + 1      # mid is certainly not
+    return lo
+```
+
+This one function covers most binary search problems. You only change `ok`.
+
+```python
+def lower_bound(nums, x):
+    return first_true(0, len(nums), lambda i: nums[i] >= x)
+
+def upper_bound(nums, x):
+    return first_true(0, len(nums), lambda i: nums[i] > x)
+```
+
+The number of times x appears is `upper_bound - lower_bound`. Python has these built in as `bisect_left` and `bisect_right`.
+
+## Searching for the answer itself
+
+Here is the leap that makes binary search powerful. The thing you search doesn't have to be a list. It can be every **possible answer**, as long as they go no, no, no, yes, yes.
+
+Koko has h hours to eat several piles of bananas. What is the slowest speed that works? If speed 6 works, so does 7. If 3 is too slow, so is 2. That is a boundary.
+
+<Viz name="search/answer" />
+
+The recipe is always the same.
+
+1. What is the smallest and largest the answer could be?
+2. Write `ok(x)`: does the answer x work? This is usually a simple loop.
+3. Check that once it works, it keeps working.
+4. Find the first x that works.
+
+The cost is O(log(range)) checks, multiplied by the cost of one check.
+
+## Rotated lists
+
+`[4, 5, 6, 7, 0, 1, 2]` was sorted and then rotated. Cut it anywhere, and **at least one half is still sorted**. You can tell which by comparing its ends, and you can tell whether the target lies inside that half.
+
+```python
+def search_rotated(nums, target):
+    lo, hi = 0, len(nums) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if nums[mid] == target:
+            return mid
+        if nums[lo] <= nums[mid]:                    # the left half is sorted
+            if nums[lo] <= target < nums[mid]:
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        else:                                        # the right half is sorted
+            if nums[mid] < target <= nums[hi]:
+                lo = mid + 1
+            else:
+                hi = mid - 1
+    return -1
+```
+
+## When to reach for it
+
+- The data is sorted, or partly sorted.
+- "Find the minimum speed, size or time so that…"
+- "Minimise the maximum" or "maximise the minimum".
+- The input is far too big to look at one by one.
+
+## Check yourself
+
+<Check q="Why is hi = mid correct in first_true, but hi = mid - 1 correct in the plain search?">
+In `first_true`, mid may be the answer, so it has to stay in the range. In the plain search, you have already checked mid and it wasn't the target, so it can go.
+</Check>
+<Check q="Why can't lo = mid appear with mid = (lo + hi) // 2?">
+When two items are left, mid equals lo. Setting `lo = mid` changes nothing, and the loop never ends. If you need `lo = mid`, round up with `(lo + hi + 1) // 2`.
+</Check>
