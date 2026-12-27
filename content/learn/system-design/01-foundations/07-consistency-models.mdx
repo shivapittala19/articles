@@ -1,0 +1,129 @@
+---
+title: Consistency models
+summary: Between "always the newest" and "some day it will match", there are useful promises in the middle.
+goals: ["Name the common promises, from strongest to weakest", "Spot which one a complaint is about", "Give each feature the weakest promise that still feels right"]
+needs: [cap-and-pacelc]
+cover: { viz: agree/lag, step: 2 }
+checked: 2026-12-28
+takeaways: ["A consistency model is a promise about what a read may return.", "Stronger promises are easier to use and slower to keep.", "Read your own writes and never go back in time solve most complaints, cheaply."]
+related: [replication, quorums, eventual-consistency, transactions]
+sources: [["Jepsen: Consistency Models", "https://jepsen.io/consistency"], ["Werner Vogels: Eventually Consistent", "https://www.allthingsdistributed.com/2008/12/eventually_consistent.html"], ["Azure Cosmos DB: Consistency levels", "https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels"]]
+---
+Asha writes a comment, presses send, and the page reloads. Her comment isn't there. She writes it again. Now it's there twice.
+
+Your database didn't lose anything. It has three copies, and she read from one that hadn't heard yet. It kept every promise it ever made. The trouble is that nobody asked **what** it promised.
+
+<Viz name="agree/lag" />
+
+<Note title="Think of it like this">
+News in a village. If everyone reads one notice board, all agree, but you have to walk there. If neighbours tell each other, you hear it at home, sooner or later. In between, some rules make life bearable. You always know what **you** said. And nobody who told you "the wedding is off" tells you an hour later that it's on.
+</Note>
+
+## From strong to weak
+
+| Promise | In plain words | Good for |
+|---|---|---|
+| **Linearizable** (strong) | As if there were one copy. Once a write is done, everyone sees it | Locks, balances, usernames |
+| **Sequential** | Everyone sees the same order, perhaps a little late | A shared log |
+| **Causal** | If B is an answer to A, nobody sees B without A | Comments and chats |
+| **Read your writes** | You see your own changes | Profiles, settings, posts |
+| **Monotonic reads** | What you've seen doesn't disappear again | Feeds, order status |
+| **Eventual** | If nobody writes any more, all copies will match some day | Likes, view counts |
+
+Each line is cheaper than the one above it. The word "eventual" gives no time limit at all: usually milliseconds, on a bad day minutes.
+
+## What each one feels like when it's missing
+
+```mermaid Monotonic reads are missing. The message appears and then disappears.
+sequenceDiagram
+  participant R as Ravi
+  participant F as Fast copy
+  participant S as Slow copy
+  F->>F: has message 7
+  R->>F: show the chat
+  F-->>R: messages 1 to 7
+  R->>S: reload
+  S-->>R: messages 1 to 6
+  Note over R: where did it go?
+```
+
+The two copies are both fine. The slow one is a second behind. Ravi's requests went to a different one each time, so for him time ran **backwards**.
+
+- "My comment is gone": read your writes.
+- "It was there a moment ago": monotonic reads.
+- "I see the answer but not the question": causal.
+- "Two people have the same username": linearizable.
+
+Listen for these sentences in support tickets. They tell you exactly which promise is missing.
+
+## Keeping the cheap promises
+
+You don't need a strong database for the middle ones. You need to remember a little about each user.
+
+```python
+class Copy:
+    def __init__(self):
+        self.version, self.data = 0, {}
+    def apply(self, version, key, value):
+        self.version, self.data[key] = version, value
+
+class Session:
+    """Remembers the newest version this user has written or seen."""
+    def __init__(self, primary, replicas):
+        self.primary, self.replicas, self.seen = primary, replicas, 0
+    def write(self, key, value):
+        self.primary.apply(self.primary.version + 1, key, value)
+        self.seen = self.primary.version                       # read your writes
+    def read(self, key):
+        for r in self.replicas:
+            if r.version >= self.seen:                          # fresh enough for me
+                self.seen = r.version                          # never go back in time
+                return r.data.get(key), "replica"
+        self.seen = self.primary.version
+        return self.primary.data.get(key), "primary"
+```
+
+One number for each user gives two promises: they see their own writes, and time never runs backwards. Other users can still read from replicas. PostgreSQL has this number too: the position in its log, called the LSN. MongoDB calls the idea "causally consistent sessions".
+
+Simpler versions work as well. Read from the primary for five seconds after a write. Or send one user always to the same replica, which gives monotonic reads until that replica dies.
+
+## Strong isn't free, and isn't always strong
+
+To be linearizable, machines must agree before they answer. That's a round trip to a majority, for reads as well. So:
+
+- Inside one region it costs a millisecond or two. Often worth it.
+- Between continents it costs 100 to 200 ms. Seldom worth it.
+- During a [partition](/learn/system-design/cap-and-pacelc), the smaller side can't answer at all.
+
+<Note kind="trap" title="Common mistake: trusting a cache after a strong database">
+You pay for a strongly consistent database, then put a cache in front that keeps values for 60 seconds. What the user sees is now eventually consistent. A chain is as strong as its weakest link, and the browser's own cache is a link too.
+</Note>
+
+## Choosing
+
+Ask of each screen: **what's the worst that happens if this is ten seconds old?**
+
+- A joke has 41 likes instead of 42: nothing. Eventual.
+- My own new address is missing: I type it again. Read your writes.
+- The balance is old and I spend it twice: a real loss. Strong, and check again inside the [transaction](/learn/system-design/transactions).
+
+<Trade gains="A stronger promise gives you" costs="And costs" gain={["Code that doesn't have to think about old data", "Fewer strange bug reports that nobody can repeat"]} cost={["Slower reads and writes", "Less availability when machines can't talk", "All reads on fewer machines"]} />
+
+<Fit yes={["Strong: unique names, money, stock, permissions", "Session promises: almost everything a logged-in user sees", "Eventual: counters, statistics, recommendations"]} no={["Strong for everything \"to be safe\": you pay in speed on every click", "Eventual for permissions: a removed colleague can still look for a while"]} />
+
+## Interview questions
+
+<Check q="What's the difference between eventual and causal consistency?">
+Eventual only says the copies will match some day, in any order until then. Causal also keeps cause before effect: you can't see a reply before the message it answers.
+</Check>
+<Check q="How do you give read-your-writes with an asynchronous replica?">
+Remember the version of the user's last write and only read from replicas that have reached it. Or read from the primary for a few seconds after a write.
+</Check>
+<Check q="Is a linearizable database enough to stop two people buying the last item?">
+Not by itself. If your code reads the stock, thinks, and writes later, someone can come in between. You need one atomic step or a transaction. Linearizable is about single reads and writes.
+</Check>
+
+## Try it yourself
+
+1. Use the `Session` class with one replica that lags. Show that a second user, with their own session, still gets old data. Is that a bug?
+2. Open two browsers in an app you use, and change something in one. How long until the other shows it? Which promise is that?

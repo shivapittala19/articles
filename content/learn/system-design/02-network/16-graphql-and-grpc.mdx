@@ -1,0 +1,169 @@
+---
+title: GraphQL and gRPC
+summary: One lets the client choose its data. The other makes calls between services small and strict.
+goals: ["Say which problem each one solves", "Avoid the N+1 trap in GraphQL", "Choose between REST, GraphQL and gRPC for a real case"]
+needs: [rest-api-design, http-versions]
+icon: split
+checked: 2026-12-28
+takeaways: ["GraphQL moves the choice of data to the client, and the work of limiting it to you.", "gRPC gives you a strict contract, small messages and streams, but not a friendly browser.", "They aren't rivals. Many companies use REST outside, gRPC inside and GraphQL for their app."]
+related: [rest-api-design, api-gateways, service-mesh]
+sources: [["GraphQL specification", "https://spec.graphql.org/"], ["GraphQL: Performance and the N+1 problem", "https://graphql.org/learn/performance/"], ["gRPC: Core concepts", "https://grpc.io/docs/what-is-grpc/core-concepts/"], ["Protocol Buffers: Encoding", "https://protobuf.dev/programming-guides/encoding/"], ["RFC 9113: HTTP/2", "https://www.rfc-editor.org/rfc/rfc9113"]]
+---
+Your app's profile screen shows a name, a picture, the last three orders and the name of each item. With REST it calls `/users/7`, then `/users/7/orders`, then `/items/…` three times. Five trips over a mobile network, and it throws away most of what comes back.
+
+Meanwhile, deep inside, your price service is called 30,000 times a second. Each call turns numbers into JSON text and back again.
+
+Two different problems. Two different tools.
+
+<Note title="Think of it like this">
+REST is a set menu: you get the dish as the kitchen makes it. GraphQL is a buffet with an order form: exactly what you ticked, on one plate. gRPC is the kitchen's own intercom: short codes that both sides learned by heart, very fast, and useless to a guest.
+</Note>
+
+## GraphQL: ask for exactly this
+
+One address, `/graphql`. The client sends the shape it wants:
+
+```graphql
+query {
+  user(id: 7) {
+    name
+    photo
+    orders(last: 3) { id  items { name } }
+  }
+}
+```
+
+The answer has the same shape, in one trip. On the server, a **schema** says what exists, and a **resolver** function for each field says where it comes from. The mobile team can change its screen without waiting for you to build a new address.
+
+```mermaid One question, many sources. The client doesn't know or care.
+flowchart TD
+  P[Phone] -->|one query| G[GraphQL server]
+  G --> U[(Users)]
+  G --> O[Order service]
+  G --> I[Item service]
+  class G look
+```
+
+### The trap: N+1
+
+20 orders, each with a customer. The simple resolver looks up each customer by itself: one query for the orders, then 20 more.
+
+```python
+class Database:
+    def __init__(self):
+        self.queries = 0
+    def orders(self, n):
+        self.queries += 1
+        return [{"id": i, "user": i % 4} for i in range(n)]
+    def users(self, ids):
+        self.queries += 1
+        return {i: f"user {i}" for i in ids}
+
+def simple(db, n):
+    """Each order fetches its own customer."""
+    return [(o["id"], db.users([o["user"]])[o["user"]]) for o in db.orders(n)]
+
+def batched(db, n):
+    """Collect all ids first, then ask once. This is what a DataLoader does."""
+    orders = db.orders(n)
+    names = db.users({o["user"] for o in orders})
+    return [(o["id"], names[o["user"]]) for o in orders]
+```
+
+`simple(db, 20)` runs **21** queries. `batched(db, 20)` runs **2**. In GraphQL you must solve this in every resolver, because you can't foresee what people will ask for. In Django's ORM the same trap has the same cure, `select_related` and `prefetch_related`.
+
+### The other bill
+
+- **Anyone can ask for anything**: friends of friends of friends, 10 levels deep. You need limits on depth and cost, or a list of allowed queries.
+- **HTTP caching stops working**, since everything is a POST to one address with a different body.
+- **Errors come with status 200**, so your dashboards need to look inside.
+
+## gRPC: calling a function on another machine
+
+You write the contract first, in a `.proto` file:
+
+```proto
+service Prices {
+  rpc GetPrice (PriceRequest) returns (Price);
+  rpc Watch (PriceRequest) returns (stream Price);   // keeps sending
+}
+message PriceRequest { int64 item_id = 1; }
+message Price { int64 paise = 1; string currency = 2; }
+```
+
+A tool generates the client and the server code for Python, Go, Java and others. If a type is wrong, it doesn't compile. Calling it looks like a normal function:
+
+```py
+# needs: pip install grpcio grpcio-tools, and the generated files
+stub = PricesStub(grpc.insecure_channel("prices:50051"))
+price = stub.GetPrice(PriceRequest(item_id=7), timeout=0.2)
+```
+
+It's small because the field **names** never travel, only their numbers (`= 1`, `= 2`), and numbers are packed tightly. You can see the idea in ten lines:
+
+```python
+import json
+
+def varint(n):
+    """Small numbers take one byte, big ones take more."""
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)       # the top bit says: more follows
+        n >>= 7
+    return bytes(out + bytes([n]))
+
+def pack(field, number):
+    return varint(field << 3) + varint(number)
+
+as_json = json.dumps({"item_id": 150}).encode()
+as_proto = pack(1, 150)
+```
+
+The JSON takes 16 bytes, the packed form 3. For one call it doesn't matter. For 30,000 a second it does, and there's less to parse too.
+
+It runs on HTTP/2, so many calls share one connection, and either side can **stream**. Every call can carry a deadline that is passed on: if the user has given up, nobody deep inside needs to go on working.
+
+### Changing the contract
+
+The numbers are the contract, not the names. You may rename a field. You may add one with a **new** number: old programs skip what they don't know. You must never use an old number again for something else, or yesterday's client reads a price as a weight. Mark it `reserved`.
+
+## Which one?
+
+| | REST | GraphQL | gRPC |
+|---|---|---|---|
+| Best for | Public APIs | Apps with many different screens | Services talking to services |
+| Format | JSON | JSON | Binary |
+| Contract | Optional (OpenAPI) | Schema, required | `.proto`, required |
+| Caching on the way | Easy | Hard | None |
+| From a browser | Yes | Yes | Only through a translator (gRPC-Web) |
+| Test with curl | Yes | Yes | Needs a special tool |
+| Streams | SSE | Subscriptions | Built in, both ways |
+
+A usual mix: partners get REST, your own app talks GraphQL to a gateway, and behind it services use gRPC.
+
+<Note kind="trap" title="Common mistake: GraphQL on top of tables">
+A tool turns every database table into GraphQL by itself. Quick, and now your phones depend on your table names. You can't rename a column any more, and people can read fields that nobody meant to publish. Design the schema for the **screens**, not for the tables.
+</Note>
+
+**Security:** in GraphQL, check permission for each field or object, not only at the door. In gRPC, an insecure channel is plain text. Use TLS, and both sides should show a certificate.
+
+<Trade gains="Leaving REST gives you" costs="And costs" gain={["GraphQL: fewer trips and less waste on phones", "gRPC: small, fast, typed calls and streams"]} cost={["New tools, new skills, new kinds of errors", "GraphQL: you must defend against expensive questions", "gRPC: harder to look at and to debug"]} />
+
+<Fit yes={["GraphQL: several apps with different needs over the same data", "gRPC: many internal calls, several languages, streams"]} no={["GraphQL for a simple API with one client. REST is less work", "gRPC for a public API that people try out in their browser"]} />
+
+## Interview questions
+
+<Check q="What is the N+1 problem and how do you fix it?">
+One query gets N things, then N more get a detail for each. Collect all the ids and ask once. In GraphQL that's a DataLoader, in SQL a join or `IN (…)`.
+</Check>
+<Check q="Why does gRPC need special load balancing?">
+It keeps one HTTP/2 connection open and sends everything over it. A balancer that works with connections would give all calls to one server. You need one that understands requests, or balancing in the client.
+</Check>
+<Check q="Can you add a field to a protobuf message without breaking old clients?">
+Yes, with a number that was never used. Old programs ignore it. They break if you change the type or number of an existing one.
+</Check>
+
+## Try it yourself
+
+1. Run both functions with 100 orders and compare `db.queries`.
+2. Pack the numbers 1, 127, 128 and 1,000,000 with `varint`. When does it take more bytes? Why is that fine for ids that start at 1, and less good for random ones?

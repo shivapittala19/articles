@@ -1,0 +1,141 @@
+---
+title: CAP and PACELC
+summary: What you must give up when your machines can't talk to each other, and what you give up every other day.
+goals: ["Say what CAP really claims, and what it doesn't", "Choose between CP and AP for a real feature", "Use PACELC to talk about normal days too"]
+needs: [reliability]
+cover: { viz: agree/cut, step: 1 }
+checked: 2026-12-28
+takeaways: ["CAP only speaks about the moment when the network is cut: refuse, or risk being wrong.", "You can't choose \"no partitions\". Networks break.", "PACELC adds the normal days: even then, being sure costs time.", "Choose for each feature, not for the whole company."]
+related: [consistency-models, quorums, raft]
+sources: [["Gilbert and Lynch: Brewer's conjecture (2002)", "https://dl.acm.org/doi/10.1145/564585.564601"], ["Eric Brewer: CAP Twelve Years Later", "https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/"], ["Daniel Abadi: PACELC", "https://dbmsmusings.blogspot.com/2010/04/problems-with-cap-and-yahoos-little.html"], ["Martin Kleppmann: Please stop calling databases CP or AP", "https://martin.kleppmann.com/2015/05/11/please-stop-calling-databases-cp-or-ap.html"]]
+---
+You keep two copies of your data, one in Mumbai and one in Delhi. A digger cuts the cable between them.
+
+Both databases are healthy. Both cities are full of customers. Someone in Delhi wants to buy the last seat. Do you say yes?
+
+If you say yes, Mumbai may be selling the same seat right now. If you say no, you turn away a customer with a system that works perfectly. **There's no third answer.** That is the CAP theorem.
+
+<Viz name="agree/cut" />
+
+<Note title="Think of it like this">
+Two receptionists share one booking book by phone. The phone line goes dead, and a guest asks for a room. The careful one says: "I can't be sure, please wait". The friendly one says: "Certainly!", and hopes. Hotels hire both kinds, for different desks.
+</Note>
+
+## The three letters
+
+- **C, consistency**: every read sees the newest write, as if there were only one copy.
+- **A, availability**: every working machine gives a real answer, not an error.
+- **P, partition tolerance**: the system carries on when messages between machines are lost.
+
+"Pick two of three" is how it's usually told, and it misleads. You don't get to pick P. Cables are cut, switches restart, a machine freezes for ten seconds, and to the others that looks the same. So the real sentence is: **when there's a partition, choose C or A.**
+
+```mermaid The choice only exists on the left. On the right you can have both.
+flowchart TD
+  Q{Can the copies talk?} -->|no| P{What matters more?}
+  Q -->|yes| N[Both C and A]
+  P -->|being right| CP[CP: refuse some requests]
+  P -->|being there| AP[AP: answer, repair later]
+  class CP range
+  class AP look
+  class N done
+```
+
+Read it from the top. On most days you take the right branch and CAP has nothing to say. During a cut you go left, and must have decided beforehand which way.
+
+## Which would you choose?
+
+| Feature | During a cut | Why |
+|---|---|---|
+| Money transfer | Refuse (CP) | A wrong balance is worse than a short wait |
+| Last seat on a flight | Refuse, or oversell on purpose | Airlines do oversell, and pay for it |
+| Shopping basket | Accept (AP) | Two baskets can be joined later |
+| Likes, view counts | Accept (AP) | Nobody is hurt by 1,041 instead of 1,042 |
+| Who is the leader? | Refuse (CP) | Two leaders destroy data |
+
+One product usually needs both. So don't ask "is our system CP or AP?". Ask it **for each feature**.
+
+Here are the two in code. Everything hangs on one line.
+
+```python
+class Refused(Exception):
+    pass
+
+class Copy:
+    def __init__(self, seats, careful):
+        self.seats, self.careful, self.peers = seats, careful, []
+        self.cut_off = False
+    def buy(self):
+        if self.cut_off and self.careful:
+            raise Refused("can't reach the other side")   # C over A
+        if self.seats <= 0:
+            return False
+        self.seats -= 1
+        if not self.cut_off:
+            for p in self.peers:
+                p.seats = self.seats
+        return True
+
+def two_cities(careful):
+    a, b = Copy(1, careful), Copy(1, careful)
+    a.peers, b.peers = [b], [a]
+    a.cut_off = b.cut_off = True                           # the cable is cut
+    sold = 0
+    for city in (a, b):
+        try:
+            sold += city.buy()
+        except Refused:
+            pass
+    return sold                                            # there was one seat
+```
+
+`two_cities(careful=False)` sells **2** tickets for one seat. `two_cities(careful=True)` sells **0**. Real CP systems do better than zero: with a third machine, the side with the **majority** can go on and only the smaller side refuses. That's what [quorums](/learn/system-design/quorums) and [Raft](/learn/system-design/raft) are for.
+
+## PACELC: the other 364 days
+
+Partitions are rare. But there's a price you pay all day long. To be sure that Delhi has your write, you must wait for Delhi: 25 ms or so there and back. Between India and the USA it's 200 ms, **for every write**.
+
+So the full sentence is: if there's a **P**artition, choose **A** or **C**. **E**lse, choose **L**atency or **C**onsistency.
+
+| System, with its usual settings | In a partition | Otherwise | Short name |
+|---|---|---|---|
+| Spanner, CockroachDB, etcd | Consistency | Consistency | PC/EC |
+| DynamoDB and Cassandra with default reads | Availability | Latency | PA/EL |
+| PostgreSQL with a replica that follows later | Primary goes on, replica gets old | Latency | Depends on where you read |
+
+The last row shows why labels are slippery. Most databases let you choose for each request. Cassandra has a setting on every query, and DynamoDB has "strongly consistent read" as an option. The label describes a **use**, not a product.
+
+<Note kind="trap" title="Common mistake: thinking CAP's C is the C in ACID">
+They share a letter and nothing else. In [ACID](/learn/system-design/transactions), C means that your own rules hold, for example "no negative stock". In CAP, C means that all copies look like one. A single PostgreSQL server has ACID, and CAP isn't even a question there, because there is only one copy.
+</Note>
+
+## Living with AP
+
+If you choose to answer, you need a plan for the moment when the cable is repaired:
+
+- **Last write wins.** Simple, and it quietly loses the other write.
+- **Keep both and ask.** Like two versions of a document.
+- **Join by a rule.** Baskets: keep all items. Counters: add the differences.
+- **Say sorry.** Refund the second buyer. Often the cheapest, and businesses did it long before computers.
+
+[Eventual consistency](/learn/system-design/eventual-consistency) goes deeper.
+
+<Trade gains="Choosing consistency" costs="Choosing availability" gain={["Your code stays simple, because there's one truth", "But some users see an error during a cut", "And every write waits for others"]} cost={["Everyone always gets an answer, quickly", "But two answers can disagree", "And you write the code that repairs it"]} />
+
+<Fit yes={["CP: money, stock that can't be oversold, locks, leaders, settings", "AP: baskets, feeds, counters, presence, caches"]} no={["Don't use CAP to choose a database for one server", "Don't call something CP when you never tested what it does during a cut"]} />
+
+## Interview questions
+
+<Check q="A colleague says: we use one PostgreSQL server, so we're CA. Right?">
+It's a common way to say it, but it doesn't help. With one machine there's no partition between copies. If the network to it breaks, it's simply gone for the users. CAP starts to matter when you add a second copy.
+</Check>
+<Check q="What does a CP system with five machines do when the network splits into three and two?">
+The three have a majority, so they elect a leader and go on. The two refuse writes (and safe reads) until they're back. So "not available" means that **some** machines refuse, not that everything is down.
+</Check>
+<Check q="Why is PACELC more useful than CAP for daily work?">
+Because it talks about latency, which you feel on every request, while partitions happen a few times a year.
+</Check>
+
+## Try it yourself
+
+1. List eight features of a food delivery app. For each, decide what it should do when its two sites can't talk, and write the message that the user sees.
+2. Add a third `Copy` to the code, and let a copy sell only if it can reach at least one other. How many seats are sold now, whichever cable you cut?

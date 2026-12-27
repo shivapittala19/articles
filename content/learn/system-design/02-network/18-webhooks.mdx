@@ -1,0 +1,124 @@
+---
+title: Webhooks
+summary: Another company calls you when something happens. You must believe the message, and survive it twice.
+goals: ["Receive webhooks without losing or doubling anything", "Check that a message is real", "Send webhooks that others can rely on"]
+needs: [rest-api-design, sync-and-async]
+icon: bell
+checked: 2026-12-28
+takeaways: ["A webhook is an HTTP call in the other direction: they call you.", "Check the signature, save the message, answer 200, and only then work.", "Expect repeats, wrong order and silence. Ask the sender now and then to be sure."]
+related: [idempotency, retries, payment-gateway]
+sources: [["Stripe: Receive events in your webhook endpoint", "https://docs.stripe.com/webhooks"], ["GitHub: Validating webhook deliveries", "https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries"], ["Standard Webhooks specification", "https://github.com/standard-webhooks/standard-webhooks"]]
+---
+A customer pays with UPI. The bank may need three seconds or ten minutes. How does your shop find out?
+
+You could ask the payment company every five seconds, for every open payment. Or you give them an address and say: "Call me when you know." That call is a webhook.
+
+<Note title="Think of it like this">
+You leave your phone number at the garage: "Ring me when the car is ready." That's better than calling them every hour. But someone else could ring and pretend to be the garage. They might call twice. And if your phone is off, you'd better drop by in the evening and look.
+</Note>
+
+## What happens
+
+```mermaid Save first, answer fast, work later.
+sequenceDiagram
+  participant P as Payment company
+  participant W as Your endpoint
+  participant Q as Queue
+  participant K as Worker
+  P->>W: POST /hooks, signed
+  Note over W: is the signature right?
+  W->>Q: save the event
+  W-->>P: 200 OK
+  Q->>K: event evt_5
+  Note over K: marks the order as paid
+```
+
+The sender waits only a few seconds for your answer. If you update orders, make a PDF and send an email first, you'll be too slow. They see a failure and send it again, while the first one is still running. So: **check, save, answer. Then work.**
+
+## Is it really them?
+
+Your address is public. Anyone can send `{"order": 7, "status": "paid"}` and get a free mug. So the sender signs each message with a secret that only you two know.
+
+```python
+import hashlib
+import hmac
+
+def sign(secret, sent_at, body):
+    return hmac.new(secret, f"{sent_at}.".encode() + body, hashlib.sha256).hexdigest()
+
+def is_real(secret, sent_at, body, signature, now, max_age=300):
+    if abs(now - sent_at) > max_age:
+        return False                                   # an old message, sent again by a thief
+    return hmac.compare_digest(sign(secret, sent_at, body), signature)
+```
+
+Three details matter:
+
+- Sign the **raw bytes** of the body. If you read the JSON and write it again, a space moves and the signature no longer matches. This is the number one reason that "the signature is always wrong".
+- The **time** is part of the signature. Otherwise someone who recorded a real message could play it again next year.
+- `compare_digest` takes the same time for every wrong guess. A normal `==` stops at the first wrong letter, and that tiny difference can be measured.
+
+## Twice, late, or in the wrong order
+
+The sender keeps trying until it hears 200. If your answer gets lost on the way, you'll get the event again. So remember the ids:
+
+```python
+class Hooks:
+    def __init__(self):
+        self.seen, self.orders = set(), {}
+    def handle(self, event):
+        if event["id"] in self.seen:                   # in a database: a unique column
+            return "already done"
+        self.seen.add(event["id"])
+        order = self.orders.setdefault(event["order"], {"state": "new", "version": 0})
+        if event["version"] <= order["version"]:
+            return "older than what we know"           # "pending" arrived after "paid"
+        order.update(state=event["state"], version=event["version"])
+        return "updated"
+```
+
+If the events carry no version, treat the message only as a **hint**: something changed with order 7. Then ask their API for the present state. It costs one call and frees you from thinking about order at all.
+
+And sometimes a message never comes. Their system had a bad day, or yours did, and after some hours they gave up. So run a small job every night: which orders are still "waiting" after an hour? Ask about those. **Webhooks for speed, a check for certainty.**
+
+## When you're the sender
+
+- Put events into an [outbox](/learn/system-design/outbox-and-cdc), so that none is lost when you crash.
+- Retry with growing pauses, for a day or longer: 1 minute, 5, 30, 2 hours.
+- One slow customer mustn't hold up the others. Give each their own queue or a limit.
+- After many failures, stop, and **write to them**.
+- Give them a page with past deliveries and a "send again" button. It saves you half of the support mail.
+
+<Note kind="trap" title="Common mistake: letting customers aim your server">
+A customer sets their webhook address to `http://169.254.169.254/…`, which inside AWS is where a machine finds its own secrets. Your server happily calls it and shows the answer in the delivery log. This attack is called SSRF. Resolve the name yourself, refuse private addresses, and check again after every redirect.
+</Note>
+
+## Compared with the others
+
+| | Webhook | Polling | Queue |
+|---|---|---|---|
+| Who calls | They call you | You ask them | You fetch from the middle |
+| Needs a public address | Yes | No | No |
+| Delay | Seconds | Your interval | Milliseconds |
+| Works between companies | Yes, it's the standard | Yes | Rarely |
+
+<Trade gain={["News without asking", "Simple: it's only an HTTP POST", "Works across companies and languages"]} cost={["A public door to protect", "You don't control when they come, or how many", "Hard to test on a laptop. Use a tunnel tool"]} />
+
+<Fit yes={["Payments, deliveries, git pushes, messages from other companies", "Events that are rare compared with how often you'd ask"]} no={["Between your own services: use a [queue](/learn/system-design/queues-or-streams)", "Thousands of events a second", "To a browser or a phone: use [SSE or push](/learn/system-design/realtime)"]} />
+
+## Interview questions
+
+<Check q="Your webhook handler takes 20 seconds. What goes wrong?">
+The sender gives up after a few seconds and tries again, so the same work runs two or three times in parallel. Save the event, answer at once, and do the work in the background, safe to repeat.
+</Check>
+<Check q="Why isn't a secret in the URL enough?">
+Addresses end up in logs, browser histories and error reports. It also doesn't show whether the content was changed on the way. A signature over the content does.
+</Check>
+<Check q="An event says 'paid', but your order is already 'refunded'. What do you do?">
+Check which one is newer, by version or time, or ask the API for the present state. Never simply write whatever arrived last.
+</Check>
+
+## Try it yourself
+
+1. Change one letter in a signed body and check it. Then change only the time. Then wait six minutes.
+2. Send the events "paid" (version 2) and "pending" (version 1) to `Hooks`, in this order. Then remove the version check and look again.

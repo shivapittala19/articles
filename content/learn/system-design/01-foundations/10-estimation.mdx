@@ -1,0 +1,126 @@
+---
+title: Estimating capacity
+summary: Turn "a lot of users" into requests, bytes and machines, with sums you can do on a napkin.
+goals: ["Get from daily users to requests per second", "Estimate storage, network and memory", "Know which result should change your design"]
+needs: [requirements, latency-and-throughput]
+icon: chart
+checked: 2026-12-28
+takeaways: ["A day has about 100,000 seconds. One million a day is about 12 a second.", "Plan for the peak, not for the average.", "You're looking for the number of zeros. Two times off is fine, a hundred times isn't."]
+related: [latency-and-throughput, url-shortener, cost]
+sources: [["Google SRE Book: Software Engineering in SRE (capacity planning)", "https://sre.google/sre-book/software-engineering-in-sre/"], ["Jeff Dean: Numbers everyone should know", "https://static.googleusercontent.com/media/research.google.com/en//people/jeff/stanford-295-talk.pdf"]]
+---
+"We expect 10 million users." Do you need one server or a thousand? Is a single PostgreSQL enough? Will the pictures fit on a disk?
+
+You could guess. Or spend two minutes with a pencil. The result won't be exact, and it doesn't have to be. It tells you **which kind of system** you're building.
+
+<Note title="Think of it like this">
+You're cooking for a wedding with 300 guests. You don't weigh each grain of rice. You think: a handful each, so about 25 kilos. If you're off by five kilos, nobody minds. If you had bought two kilos or two tons, they would.
+</Note>
+
+## The napkin rules
+
+- A day has 86,400 seconds. Use **100,000**.
+- So 1 million a day is about **12 a second**. 100 million a day is about 1,200 a second.
+- People sleep. The busiest hour is **2 to 5 times** the average, and a sale or a cricket final far more.
+- 1 KB × 1 million = 1 GB. 1 MB × 1 million = 1 TB.
+- Round without shame. 86,400 becomes 100,000, and 7.3 becomes 7.
+
+## A whole example
+
+A photo app. These are guesses, so say them aloud, then change them and watch what happens.
+
+<Estimate ask={[["users", "People using it each day", "10M"], ["views", "Photos each one looks at", "50"], ["posts", "Photos posted, for each person", "0.2"], ["photo", "Size of a photo", "500 KB", "bytes"], ["info", "Text stored with each photo", "1 KB", "bytes"]]} work={[["reads", "Photos looked at each day", "users * views"], ["rps", "Reads a second, on average", "reads / 100000", "a second"], ["peak", "At the peak, 4 times that", "rps * 4", "a second"], ["writes", "Photos posted each day", "users * posts"], ["wps", "Writes a second at the peak", "writes / 100000 * 4", "a second"], ["ratio", "Reads for each write", "reads / writes"], ["photos", "New photos a year", "writes * photo * 365", "bytes"], ["rows", "New text a year", "writes * info * 365", "bytes"], ["net", "Going out at the peak", "peak * photo", "bytes a second"]]} />
+
+Now **read** the results. This is the part most people skip.
+
+- **250 reads for each write.** Everything should be built for reading: [caches](/learn/system-design/cache-patterns), copies, a [CDN](/learn/system-design/http-and-cdn-caching).
+- **80 writes a second.** A single database does this without sweating. No sharding for that reason.
+- **365 TB of photos a year.** That's not for a database or a disk. It's for [object storage](/learn/system-design/object-storage-inside).
+- **10 GB a second going out.** A server with a fast network card can send 1 to 3. So photos must come from a CDN, not from you.
+- **730 GB of text a year.** Fine for one big database for a few years. Put a note in the calendar.
+
+One small table of sums, and half of the architecture is decided. Press "100 times" and see which of the sentences are still true.
+
+```mermaid The design that falls out of the numbers.
+flowchart TD
+  U[Phones] -->|photos| C[CDN]
+  C -->|only if missing| S[(Object storage)]
+  U -->|text| A[App servers]
+  A --> K[(Cache)]
+  A --> D[(Database)]
+  class C look
+  class K range
+```
+
+## How much can one machine do?
+
+Rough numbers for ordinary hardware and ordinary queries. Yours can easily be five times higher or lower, so **measure** before you buy.
+
+| Thing | A cautious number |
+|---|---|
+| Web server, simple Python requests | A few hundred a second for each core |
+| PostgreSQL, simple reads by index | 10,000 or more a second |
+| PostgreSQL, small writes | A few thousand a second |
+| Redis | About 100,000 simple commands a second |
+| Kafka broker | Hundreds of MB a second |
+| Network card | 10 Gbit/s is about 1.2 GB a second |
+
+How many app servers for 20,000 requests a second at the peak, 100 ms each? By [Little's law](/learn/system-design/latency-and-throughput), 20,000 × 0.1 = 2,000 requests are in progress. With 100 workers on each server, that's 20 servers. Add half again for bad days: 30.
+
+```python
+import math
+
+def servers(peak_rps, seconds_each, workers_per_server, spare=1.5):
+    in_progress = peak_rps * seconds_each
+    return math.ceil(in_progress / workers_per_server * spare)
+
+def cache_memory(items_per_day, item_bytes, hot_share=0.2):
+    """A small part of the items usually gets most of the visits."""
+    return items_per_day * hot_share * item_bytes
+
+def years_until_full(disk_bytes, used_bytes, new_per_day, growth_per_year=1.0):
+    """How long until the disk is full, if daily data grows by a factor each year."""
+    day = 0
+    while used_bytes < disk_bytes and day < 365 * 50:
+        used_bytes += new_per_day * growth_per_year ** (day / 365)
+        day += 1
+    return round(day / 365, 1)
+```
+
+`servers(20_000, 0.1, 100)` gives 30. The last function shows why growth matters. A 10 TB disk with 5 GB a day lasts 5.5 years. If the daily amount **doubles** each year, it's 2.3.
+
+## Don't forget the invisible part
+
+What you calculated is the raw data. Reality is bigger:
+
+- **Copies**: three for safety means three times the space.
+- **Indexes**: often as large as the table itself.
+- **Backups**, logs, and the old versions of rows.
+- **Room to breathe**: a disk that's 90% full is an emergency, not a plan.
+
+Multiply by 3 to 5 and you won't be surprised.
+
+<Note kind="trap" title="Common mistake: seven digits of nonsense">
+"We need 11,574.07 requests a second." It comes from a guess with one correct digit. Say "about 10,000". False precision makes others trust the number more than you should yourself.
+</Note>
+
+<Trade gains="A quick estimate gives you" costs="But" gain={["The size of the problem in two minutes", "Reasons for boxes, and for leaving boxes out", "A way to notice nonsense early"]} cost={["It's only as good as the guesses", "Averages hide peaks and big customers", "It must be replaced by a real load test before launch"]} />
+
+<Fit yes={["At the start of a design or an interview", "When someone proposes something expensive", "Before a sale or a launch"]} no={["You already have real numbers. Use them", "To promise something in a contract"]} />
+
+## Interview questions
+
+<Check q="500 million messages a day, 100 bytes each. Requests a second, and storage for 5 years?">
+500 million ÷ 100,000 = 5,000 a second, about 15,000 at the peak. 50 GB a day, so about 18 TB a year and 90 TB in five, before copies and indexes. That's more than one machine is comfortable with, so talk about [sharding](/learn/system-design/sharding).
+</Check>
+<Check q="How do you estimate the size of a cache?">
+Take the items read in a day, assume that about 20% of them get most of the reads, and multiply by the size of an item. Then check: does it fit in the memory of one machine?
+</Check>
+<Check q="Your estimate says 3 servers. How many do you run?">
+At least enough that losing one doesn't hurt: 4 or 5, spread over zones. Capacity and [fault tolerance](/learn/system-design/reliability) are two separate reasons for servers.
+</Check>
+
+## Try it yourself
+
+1. Estimate WhatsApp: 3 billion users, 50 messages a day each, 200 bytes a message. Messages a second at the peak? New data a day? Compare with [the case study](/learn/system-design/chat).
+2. Take a real project. Estimate its requests per second from the number of users, then look at the logs. How far off were you, and which guess was wrong?

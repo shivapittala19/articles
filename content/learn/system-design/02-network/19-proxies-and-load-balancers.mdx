@@ -1,0 +1,143 @@
+---
+title: Reverse proxies and load balancers
+summary: The doorman in front of your servers, and how he decides where to send each guest.
+goals: ["Explain what a reverse proxy does beyond passing requests on", "Choose a balancing method for your kind of traffic", "Set health checks that don't make things worse"]
+needs: [scaling, http-and-tls]
+cover: { viz: network/balance, step: 3 }
+checked: 2026-12-28
+takeaways: ["A reverse proxy stands in front of your servers. A load balancer is one that spreads the work.", "Round robin when requests are alike. Least connections when they aren't.", "The health check decides who gets traffic, so think hard about what it tests."]
+related: [cloud/load-balancers, api-gateways, multi-region, scaling]
+sources: [["nginx: HTTP load balancing", "https://docs.nginx.com/nginx/admin-guide/load-balancer/http-load-balancer/"], ["Google SRE Book: Load Balancing in the Datacenter", "https://sre.google/sre-book/load-balancing-datacenter/"], ["Mitzenmacher: The Power of Two Choices", "https://www.eecs.harvard.edu/~michaelm/postscripts/handbook2001.pdf"], ["AWS Builders' Library: Implementing health checks", "https://aws.amazon.com/builders-library/implementing-health-checks/"]]
+---
+You run three app servers. Which address do you give to your customers? If it's the address of server 1, then servers 2 and 3 sleep, and when server 1 dies, so does your shop.
+
+You need **one** address with someone behind it who knows which servers are awake.
+
+<Note title="Think of it like this">
+A hotel reception. Guests never go to the rooms on their own. The receptionist greets them, checks who they are, answers simple questions without calling anyone, knows which rooms are closed for repairs, and sends each guest to the right floor.
+</Note>
+
+## Forward and reverse
+
+A **forward proxy** stands in front of the **users**, for example a company's gate to the internet. The website sees the gate, not the user. A **reverse proxy** stands in front of the **servers**. The user sees the proxy, not the server.
+
+nginx, HAProxy, Envoy and Caddy are reverse proxies. Even with a single app server they're worth having, because they do things your app shouldn't:
+
+- **TLS**: certificates in one place.
+- **Slow clients**: a phone on a bad network needs 20 seconds to send a form. nginx collects it patiently and hands it to your app in one piece. Otherwise it blocks one of your few Python workers all that time.
+- **Files**: images and styles, straight from disk.
+- **Compression, caching, limits**, and one access log for everything.
+
+```nginx
+upstream shop {
+    least_conn;
+    server 10.0.1.11:8000 max_fails=3 fail_timeout=10s;
+    server 10.0.2.11:8000 max_fails=3 fail_timeout=10s;
+    keepalive 32;                                  # reuse connections to the app
+}
+server {
+    listen 443 ssl;
+    location /static/ { root /srv/shop; expires 30d; }
+    location / {
+        proxy_pass http://shop;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 30s;
+    }
+}
+```
+
+## Two layers
+
+| | Layer 4 | Layer 7 |
+|---|---|---|
+| Sees | Addresses and ports | The whole HTTP request |
+| Can send `/api` elsewhere | No | Yes |
+| Speed | Fastest | A little slower |
+| TLS | Usually passes it through | Usually ends it here |
+| Good for | Databases, games, huge traffic | Websites and APIs |
+
+The [cloud lesson](/learn/cloud/load-balancers) shows which product is which on AWS, Azure and Google Cloud.
+
+<Viz name="network/balance" />
+
+## Who gets the next request?
+
+- **Round robin**: 1, 2, 3, 1, 2, 3. Simple, and good when all requests cost about the same.
+- **Least connections**: whoever has the fewest open. Better when some take 10 ms and some 10 s.
+- **Weighted**: the big machine gets twice as many.
+- **Hash**: the same user, or the same key, always to the same server. Useful when servers keep a [cache](/learn/system-design/consistent-hashing).
+- **Two random choices**: pick two at random and take the less busy one.
+
+The last one sounds like a joke and is one of the nicest results in computer science. Try it:
+
+```python
+import random
+
+def busiest(pick, servers=100, jobs=10_000, seed=1):
+    """Sends jobs to servers and returns the load of the fullest one. The average is 100."""
+    rng, load = random.Random(seed), [0] * servers
+    for _ in range(jobs):
+        load[pick(load, rng)] += 1
+    return max(load)
+
+def one_random(load, rng):
+    return rng.randrange(len(load))
+
+def two_random(load, rng):
+    a, b = rng.randrange(len(load)), rng.randrange(len(load))
+    return a if load[a] <= load[b] else b
+```
+
+With one random choice, the busiest server gets about 125 to 130 jobs instead of 100. With two, it's about 102. Why not simply always take the emptiest? Because with ten load balancers, all of them would see the **same** emptiest server and rush there together. Two random choices avoid the crowd and need almost no knowledge.
+
+## Health checks
+
+The balancer asks each server every few seconds: are you all right? After some bad answers, it stops sending traffic there.
+
+```mermaid A server that fails is taken out, and comes back only after several good answers.
+stateDiagram-v2
+  [*] --> Healthy
+  Healthy --> Unhealthy: 3 bad answers
+  Unhealthy --> Healthy: 2 good answers
+```
+
+What should `/health` test? This looks harmless and is dangerous:
+
+- **Too little**: it always says "ok", even if the app can't do anything useful any more.
+- **Too much**: it asks the database. The database is slow for ten seconds, **all** servers fail their check at once, and the balancer takes away every one of them. A small slowdown has become a complete outage.
+
+A good rule: test only what's wrong with **this one server**. If all of them have the same problem, taking them out doesn't help anybody. Many balancers also have a "fail open" rule: if all look sick, send traffic to all anyway.
+
+## The balancer itself
+
+One balancer is a [single point of failure](/learn/system-design/reliability). So run two that share one address: if the first is silent, the second takes the address over. Cloud balancers are already many machines behind one name.
+
+**Security:** the app now sees the balancer's address, not the user's. The real one is in `X-Forwarded-For`. But a user can send that header too! Trust only the part that **your own** proxy added, or anyone can pretend to come from anywhere and slip past your [rate limits](/learn/system-design/rate-limiting). And close the app servers to everyone except the balancer.
+
+<Note kind="trap" title="Common mistake: timeouts in the wrong order">
+Your app keeps idle connections for 5 seconds, the balancer for 60. The balancer sends a request over a connection that the app is just closing, and the user gets a random 502 now and then. The rule: the app behind must keep idle connections **longer** than the proxy in front.
+</Note>
+
+<Trade gain={["Servers can come and go unseen", "TLS, limits and logs in one place", "Releases without downtime"]} cost={["One more hop, about a millisecond", "One more thing that must never fail", "The app must learn to read forwarded headers"]} />
+
+<Fit yes={["Any public Python, Ruby or Node app, even a single one", "More than one server of the same kind"]} no={["Between two services with one copy each: call it directly", "Spreading users over continents: that's [DNS or anycast](/learn/system-design/multi-region)"]} />
+
+## Interview questions
+
+<Check q="Round robin sends the same number of requests to each server, but one is always overloaded. Why?">
+The same number isn't the same work. It probably got the heavy requests, or it's a weaker machine. Use least connections or weights.
+</Check>
+<Check q="What happens to a user's request when its server dies in the middle?">
+It fails. The balancer may try a GET on another server, but not a POST, since it can't know whether the work was already done. That's why clients need [idempotency keys](/learn/system-design/idempotency).
+</Check>
+<Check q="Should the health check test the database?">
+Not in the check that removes servers. Otherwise a slow database removes all of them. Report it on a separate page for people and alarms.
+</Check>
+
+## Try it yourself
+
+1. Run `busiest` with both methods and 5 different seeds. Then add `three_random`. Is it worth it?
+2. Start two copies of a small app behind nginx with the config above. Stop one while you reload the page. How many errors do you see? Change `max_fails` and try again.

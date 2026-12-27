@@ -1,0 +1,148 @@
+---
+title: HTTP and TLS
+summary: The language of the web, and the lock around it.
+goals: ["Read an HTTP request and response", "Choose the right method and status code", "Explain what the lock in the address bar proves, and what it doesn't"]
+needs: [tcp-and-udp]
+cover: { viz: wires/handshake, step: 5 }
+checked: 2026-12-28
+takeaways: ["HTTP is a question and an answer. The server remembers nothing between them.", "Safe and idempotent methods can be repeated. That's what makes retries possible.", "TLS gives secrecy, proof of identity and protection from changes. It says nothing about honesty."]
+related: [http-versions, rest-api-design, encryption-and-secrets, api-security]
+sources: [["RFC 9110: HTTP Semantics", "https://www.rfc-editor.org/rfc/rfc9110"], ["RFC 8446: TLS 1.3", "https://www.rfc-editor.org/rfc/rfc8446"], ["MDN: HTTP", "https://developer.mozilla.org/en-US/docs/Web/HTTP"], ["Let's Encrypt: How it works", "https://letsencrypt.org/how-it-works/"]]
+---
+You sit in a café and log in to your shop's admin page over the café's Wi-Fi. If the page uses plain HTTP, whoever runs that Wi-Fi can read your password. They can also change the page on its way to you.
+
+HTTP is how browsers and servers talk. TLS is what makes it safe to do so in a café. Together they're HTTPS.
+
+<Note title="Think of it like this">
+HTTP is a letter with a clear form: what you want, some notes at the top, the content. Without TLS it's a postcard that every postman can read and correct. TLS puts it into a sealed metal box, and first checks the passport of the person you're giving the box to.
+</Note>
+
+## A question and an answer
+
+```http
+POST /orders HTTP/1.1
+Host: shop.example
+Authorization: Bearer eyJhbGci…
+Content-Type: application/json
+
+{"item": "mug", "count": 2}
+```
+
+A **method** (what to do), a **path** (with what), **headers** (notes) and a **body**. The answer looks alike:
+
+```http
+HTTP/1.1 201 Created
+Location: /orders/981
+Cache-Control: no-store
+
+{"id": 981, "state": "pending"}
+```
+
+HTTP is **stateless**. The server doesn't remember your last question, so every request carries everything needed, usually a cookie or a token. It sounds wasteful, and it's the reason any [server can answer](/learn/system-design/scaling).
+
+## Methods are promises
+
+| Method | Means | Safe? | Idempotent? |
+|---|---|---|---|
+| GET | Give me this | Yes | Yes |
+| HEAD | Only the headers | Yes | Yes |
+| PUT | Make it exactly this | No | Yes |
+| DELETE | Remove it | No | Yes |
+| PATCH | Change a part | No | Not always |
+| POST | Do something new | No | No |
+
+**Safe** means that it changes nothing. **Idempotent** means that doing it twice has the same effect as once.
+
+These aren't theory. Browsers, proxies and libraries **repeat** idempotent requests on their own when a connection drops. If your `GET /delete?id=5` deletes something, then a search engine that follows links will empty your database. It has happened to people.
+
+For POST you need your own protection: an [idempotency key](/learn/system-design/idempotency).
+
+## Status codes say who's to blame
+
+- **2xx**: it worked. `200` here it is, `201` created, `202` accepted for later, `204` done, nothing to show.
+- **3xx**: look elsewhere. `301` moved for ever, `304` your copy is still fine.
+- **4xx**: **you** made a mistake. Trying the same again won't help.
+- **5xx**: **I** made a mistake. Trying again later may help.
+
+That last difference drives automatic retries, alarms and dashboards, so be honest with it. `200 OK` with `{"error": "failed"}` inside blinds every tool you have.
+
+```python
+IDEMPOTENT = {"GET", "HEAD", "PUT", "DELETE", "OPTIONS"}
+
+def may_retry(method, status, has_key=False):
+    """Should a client send the same request again? None means no answer came."""
+    if status == 429:
+        return True                                # you were turned away, nothing was done
+    if status is None or status in (502, 503, 504):
+        return method in IDEMPOTENT or has_key     # it may have happened already
+    return False                                   # 4xx: the same mistake again
+```
+
+Pairs that people mix up: `401` is "who are you?", `403` is "I know you, and no". `404` is "not here", `409` is "that conflicts with the present state", and `422` is "I understand the form, but the content is wrong".
+
+## What TLS does
+
+Three things, all at once:
+
+1. **Secret.** Others see only noise.
+2. **Unchanged.** A flipped bit is noticed.
+3. **Really them.** You're talking to the owner of that domain name.
+
+<Viz name="wires/handshake" />
+
+The clever part is agreeing on a secret while others listen. Each side makes a random number and sends something calculated from it. Combining your own number with what the other sent gives **both the same result**, and an eavesdropper who has only the two sent values can't work it out. It's called Diffie–Hellman. In small numbers:
+
+```python
+def key_exchange(a, b, g=5, p=23):
+    """a and b stay secret. Only the two values in `sent` cross the network."""
+    sent = (pow(g, a, p), pow(g, b, p))
+    return sent, pow(sent[1], a, p), pow(sent[0], b, p)
+```
+
+`key_exchange(6, 15)` sends 8 and 19, and both sides get 2. With numbers this small you could guess the secret. Real ones have hundreds of digits, or use curves.
+
+The new secret then encrypts everything with a fast ordinary cipher. A fresh secret for every connection has a nice effect: if someone records your traffic today and steals the server's key next year, they still can't read it. This is **forward secrecy**, and TLS 1.3 always has it.
+
+## Who says that it's really them?
+
+```mermaid A chain of signatures. Your browser trusts only the one at the top, and that's enough.
+flowchart TD
+  R[Root authority, built into your browser] -->|signs| I[Intermediate authority]
+  I -->|signs| S[Certificate for shop.example]
+  S -->|proves| K[The server holds the matching key]
+  class R done
+  class S look
+```
+
+A **certificate** says "this key belongs to shop.example", signed by an authority your browser already trusts. Let's Encrypt gives them out for free after checking that you control the domain.
+
+What the lock does **not** say: that the shop is honest. `my-bank-login.example` can have a perfect certificate.
+
+<Note kind="trap" title="Common mistake: the certificate that ran out on Sunday">
+Certificates expire, and the allowed lifetimes are getting shorter. When one runs out, every visitor sees a scary warning and every API client fails at the same second. Renew automatically, **and** set an alarm for "expires in 14 days" that doesn't depend on the renewal job.
+</Note>
+
+## Where TLS ends
+
+Usually the load balancer decrypts, so app servers don't have to deal with certificates. Then the way from there to your app is plain text **inside** your network. That's a choice: simpler and easier to look into, but anyone who gets into the network can read everything. For payments or health data, encrypt [inside too](/learn/system-design/encryption-and-secrets).
+
+<Trade gains="HTTPS gives you" costs="And costs" gain={["Privacy and proof of identity", "HTTP/2, HTTP/3 and most new browser features, which need it"]} cost={["One more round trip on a new connection", "Certificates to renew", "A little processor time. On today's hardware, hardly any"]} />
+
+<Fit yes={["Everywhere. There's no public site for which plain HTTP is good enough"]} no={["Self-made encryption instead of TLS. Never", "Turning off certificate checks \"just to make it work\". In Python that's `verify=False`, and it removes the protection completely"]} />
+
+## Interview questions
+
+<Check q="What's the difference between 401 and 403?">
+401: the server doesn't know who you are, so log in. 403: it knows, and you're not allowed. Logging in again won't change it.
+</Check>
+<Check q="Why does TLS use two kinds of encryption?">
+Public-key maths lets strangers agree on a secret, but it's slow. The shared secret then drives a fast cipher for the data. Each does what it's good at.
+</Check>
+<Check q="Is DELETE idempotent if the second call returns 404?">
+Yes. Idempotent is about the **effect** on the server, not the answer. After one or five calls, the thing is gone.
+</Check>
+
+## Try it yourself
+
+1. Run `curl -v https://example.com` and find: the TLS version, who signed the certificate, when it expires, the status code.
+2. Open your browser's network tab on a site you built. Is there any GET that changes something? Any error with status 200?

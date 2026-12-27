@@ -1,0 +1,135 @@
+---
+title: Availability, reliability and fault tolerance
+summary: Being there, being right, and carrying on when a part breaks. Three different promises.
+goals: ["Use the three words correctly", "Calculate the availability of a chain of services", "Find the single points of failure in a design"]
+needs: [scaling]
+cover: { viz: zones/failure, step: 3 }
+checked: 2026-12-28
+takeaways: ["Available means it answers. Reliable means it does the right thing over time.", "Parts in a row multiply their failures. Copies side by side multiply their safety.", "Copies only help if they fail for different reasons."]
+related: [failure-detection, high-availability, slos, cloud/disaster-recovery]
+sources: [["Google SRE Book: Embracing Risk", "https://sre.google/sre-book/embracing-risk/"], ["GitHub: October 21 post-incident analysis", "https://github.blog/2018-10-30-oct21-post-incident-analysis/"], ["AWS: Summary of the DynamoDB disruption, October 2025", "https://aws.amazon.com/message/101925/"]]
+---
+A payment service answers every request within 50 ms. Its status page has been green for a year. Last night it charged 3,000 people twice.
+
+Was it available? Yes, perfectly. Was it reliable? Not at all.
+
+- **Available**: it answers when you ask.
+- **Reliable**: it does the right thing, again and again, over time.
+- **Fault tolerant**: it keeps doing so while one of its parts is broken.
+
+<Note title="Think of it like this">
+A plane that always leaves on time but sometimes lands in the wrong city is available, not reliable. A plane that can fly on one of its two engines is fault tolerant. And the two engines don't share one fuel pump, because then they would stop together.
+</Note>
+
+A **fault** is one part misbehaving: a dead disk, a lost packet, a bug. A **failure** is when the user notices. The whole craft is keeping faults from becoming failures.
+
+## Counting nines
+
+Availability is the share of time, or better of requests, that work.
+
+| Availability | Down in 30 days | Down in a year | What it takes |
+|---|---|---|---|
+| 99% | 7 hours | 3.7 days | One server and someone who looks after it |
+| 99.9% | 43 minutes | 8.8 hours | Copies, and an alarm that wakes a person |
+| 99.99% | 4 minutes | 53 minutes | Repairs itself, no human in the loop |
+| 99.999% | 26 seconds | 5 minutes | Several regions, and a very careful team |
+
+## Rows multiply, copies help
+
+Your page needs the web server **and** the login service **and** the database. If each is there 99.9% of the time, all three together are there less:
+
+0.999 × 0.999 × 0.999 = **99.7%**, or two hours a month instead of 43 minutes. A page that needs 30 such services is down almost 3% of the time, though every team can show you a green number.
+
+Now two copies side by side, where one is enough. Both must be down at the same moment. With 99% each: 1 − 0.01 × 0.01 = **99.99%**.
+
+```python
+def in_a_row(*parts):
+    """All must work."""
+    total = 1
+    for p in parts:
+        total *= p
+    return total
+
+def copies(part, n):
+    """One working copy is enough. Only true if they fail for different reasons."""
+    return 1 - (1 - part) ** n
+
+def minutes_down(availability, days=30):
+    return (1 - availability) * days * 24 * 60
+```
+
+```mermaid The database is a single point of failure: everything behind it is only as good as this one box.
+flowchart TD
+  U[Users] --> L1[Load balancer]
+  U --> L2[Load balancer]
+  L1 --> A1[App]
+  L1 --> A2[App]
+  L2 --> A1
+  L2 --> A2
+  A1 --> D[(Database)]
+  A2 --> D
+  class D clash
+```
+
+To read this picture for reliability, cover each box with your thumb. If the users can still get through, fine. If not, you've found a **single point of failure**. Here you can cover either load balancer or either app. Cover the database and everything stops.
+
+<Viz name="zones/failure" />
+
+## The catch: copies that fail together
+
+The formula with 99.99% has a hidden condition: the copies fail **independently**. In real life they often don't.
+
+- Both run in the same rack, and the rack loses power.
+- Both run the same new version, with the same bug.
+- Both ask the same DNS name, and that name disappears.
+- One dies, and the other can't carry double the traffic, so it dies too.
+
+<Note kind="story">
+In October 2025, two automatic processes that manage DNS for Amazon's DynamoDB got in each other's way, and the address of a whole region's service was left [empty](https://aws.amazon.com/message/101925/). Every copy behind it was healthy. Nobody could find them. It took down many other services in that region with it for hours.
+</Note>
+
+So put copies in different [zones](/learn/cloud/regions-and-zones), release to a few servers first, and leave enough room for the rest to carry the load of a lost one. With three servers, none may run above two thirds, or losing one takes down the others.
+
+## Ways to tolerate a fault
+
+| Method | How it helps | Where to read more |
+|---|---|---|
+| Copies | Another one takes over | [Replication](/learn/system-design/replication) |
+| Noticing | You can't replace what you don't know is dead | [Failure detection](/learn/system-design/failure-detection) |
+| Trying again | Short faults disappear | [Retries](/learn/system-design/retries) |
+| Giving up quickly | One slow part doesn't block the rest | [Circuit breakers](/learn/system-design/circuit-breakers) |
+| Doing less | The page works without reviews | [Graceful degradation](/learn/system-design/high-availability) |
+| Undoing | Go back to yesterday's version in a minute | [Zero-downtime releases](/learn/system-design/zero-downtime) |
+
+Notice what isn't on the list: "write perfect code". You try, of course. But a design that needs everything to work is a design that doesn't work.
+
+## Switching over is the dangerous part
+
+Taking over from a dead part is called **failover**. It has its own risks: what if the old one wasn't dead, only slow? Then two of them work at once, and both change the data.
+
+<Note kind="story" title="43 seconds that took a day">
+In 2018, GitHub lost the connection between two of its sites for [43 seconds](https://github.blog/2018-10-30-oct21-post-incident-analysis/). Its automatic failover worked as built and chose a new main database on the other coast. But the old one had taken writes that the new one never saw, and the other way round. Joining the two again left the site degraded for more than 24 hours.
+</Note>
+
+The lesson isn't "don't automate". It's "decide beforehand what you'd rather lose: a few minutes, or a few writes".
+
+<Trade gain={["Users don't notice single faults", "You can repair and update during the day"]} cost={["At least twice the machines", "Copies must be kept the same, which is hard", "Failover that nobody tests fails on the day you need it"]} />
+
+<Fit yes={["Being down costs more than a second copy", "People get hurt or money is lost when it's wrong", "You can afford to practise it"]} no={["An internal report that can wait until tomorrow: a good backup is enough", "You haven't fixed the frequent, boring causes yet: full disks, expired certificates, bad releases"]} />
+
+## Interview questions
+
+<Check q="Five services in a row, each 99.9%. What's the total? How do you improve it without improving any service?">
+About 99.5%. Take services out of the row: cache their answers, call them later through a queue, or show the page without them. A part that isn't needed for the answer doesn't count.
+</Check>
+<Check q="Can a system be reliable but not available?">
+Yes. A bank that closes its site at night for checks, and never makes a mistake, is reliable and not very available.
+</Check>
+<Check q="You have two servers, each at 80% load. Are you fault tolerant?">
+No. If one dies the other gets 160% and dies too. For two servers to cover each other, each must stay below 50%.
+</Check>
+
+## Try it yourself
+
+1. Draw your current project. Use the thumb test and list every single point of failure. Don't forget DNS, the certificate, the person who knows the password.
+2. Use the code above to find out how many 99% copies you need to reach 99.999%. Then write three reasons why the real number will be worse.

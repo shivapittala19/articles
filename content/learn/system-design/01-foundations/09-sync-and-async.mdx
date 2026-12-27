@@ -1,0 +1,154 @@
+---
+title: Waiting, or leaving a message
+summary: Synchronous and asynchronous communication, and how to choose for each step of a task.
+goals: ["Split a task into what must happen now and what can happen later", "Explain how waiting spreads a failure", "Tell the user about work that isn't finished yet"]
+needs: [monolith-or-microservices]
+cover: { viz: events/queue, step: 1 }
+checked: 2026-12-28
+takeaways: ["Synchronous: I wait for your answer. Asynchronous: I leave a message and go on.", "Waiting ties the two together: if you're slow, I'm slow.", "Do now only what the user needs now. For the rest, promise and keep the promise."]
+related: [queues-or-streams, retries, idempotency, event-driven]
+sources: [["Enterprise Integration Patterns: Messaging", "https://www.enterpriseintegrationpatterns.com/patterns/messaging/Introduction.html"], ["Azure Architecture: Asynchronous Request-Reply", "https://learn.microsoft.com/en-us/azure/architecture/patterns/async-request-reply"], ["RFC 9110: 202 Accepted", "https://www.rfc-editor.org/rfc/rfc9110#name-202-accepted"]]
+---
+Someone presses "Buy". Your code saves the order (10 ms), charges the card (800 ms), makes a PDF invoice (1,500 ms), sends an email (400 ms) and tells the warehouse (300 ms). The buyer looks at a spinner for three seconds.
+
+Today the email provider is down. Each attempt hangs for 30 seconds and then fails. Now **nobody can buy anything**, because an email can't be sent.
+
+<Note title="Think of it like this">
+A phone call is synchronous: you both have to be free at the same time, and while you wait on the line you can't do anything else. A letter in a mailbox is asynchronous: you drop it and go on with your day. You'd call the ambulance, and you'd post the birthday card.
+</Note>
+
+## The two ways
+
+```mermaid Synchronous. The buyer waits for the slowest link of the chain.
+sequenceDiagram
+  participant B as Buyer
+  participant O as Orders
+  participant P as Payment
+  participant E as Email
+  B->>O: buy
+  O->>P: charge
+  P-->>O: paid
+  O->>E: send receipt
+  Note over E: hangs for 30 s
+  E-->>O: error
+  O-->>B: sorry, it failed
+```
+
+The payment worked, and the buyer sees an error. They'll try again and pay twice. The unimportant last step decided the result of the whole thing.
+
+```mermaid Asynchronous for everything that can wait.
+sequenceDiagram
+  participant B as Buyer
+  participant O as Orders
+  participant Q as Queue
+  participant E as Email
+  B->>O: buy
+  Note over O: saves and charges
+  O->>Q: order 7 is paid
+  O-->>B: thank you!
+  E->>Q: anything for me?
+  Q-->>E: order 7
+  Note over E: tries until it works
+```
+
+Now the email service can be down all evening. The messages wait in the [queue](/learn/system-design/queues-or-streams), and the buyer never hears of it.
+
+## What must happen now?
+
+For each step ask: **does the answer to the user depend on it?**
+
+| Step | Now? | Why |
+|---|---|---|
+| Save the order | Yes | Without it, there's nothing to thank for |
+| Charge the card | Usually | "Declined" is something the buyer must know now |
+| Invoice, email | No | A minute later is fine |
+| Tell the warehouse | No | They pack tomorrow |
+| Update the sales report | No | Nobody is looking |
+
+The buyer waits 810 ms instead of 3,000. In code, the difference is where the work goes:
+
+```python
+from collections import deque
+
+class Shop:
+    def __init__(self):
+        self.orders, self.queue, self.sent = [], deque(), []
+
+    def buy(self, item, charge):
+        """Only what the buyer needs to know happens before we answer."""
+        if not charge():
+            return "card declined"
+        self.orders.append(item)
+        self.queue.append(("receipt", item))        # leave a message, don't wait
+        return "thank you"
+
+    def work(self, send, tries=3):
+        """Runs elsewhere, in its own time. Puts failed jobs back."""
+        for _ in range(tries * max(1, len(self.queue))):
+            if not self.queue:
+                break
+            job = self.queue.popleft()
+            try:
+                send(job)
+                self.sent.append(job)
+            except ConnectionError:
+                self.queue.append(job)
+```
+
+With Django this is usually [Celery](/learn/system-design/rabbitmq-and-celery): `send_receipt.delay(order.id)` puts the message in a broker, and a worker process picks it up.
+
+## Three kinds of async
+
+People use one word for three things. Keep them apart.
+
+1. **Async in your code** (`async`/`await`). One process does other work while it waits for the network. The caller still waits for the answer. FastAPI and Node.js do this.
+2. **Async between services.** A message through a broker. The two needn't be running at the same time.
+3. **Async for the user.** "We've got it, and we'll tell you when it's ready."
+
+Changing your view to `async def` gives you the first. It doesn't help when the email provider is down.
+
+## Telling the user it isn't finished
+
+A video takes ten minutes to convert. Answer with **202 Accepted**, "I'll do it", and a place to look:
+
+```http
+POST /videos            →  202 Accepted
+                           Location: /jobs/81
+GET  /jobs/81           →  { "state": "working", "percent": 40 }
+GET  /jobs/81           →  { "state": "done", "video": "/videos/12" }
+```
+
+The browser asks every few seconds, or you push the news with [SSE or WebSockets](/learn/system-design/realtime). Other companies' programs get a [webhook](/learn/system-design/webhooks).
+
+## The price
+
+- **"Done" now means "promised".** The order is accepted, but the receipt may fail an hour later. Who notices? You need an alert on messages that fail again and again.
+- **Twice.** A message can come more than once, so the work must be [safe to repeat](/learn/system-design/idempotency).
+- **Out of order.** "Cancelled" can overtake "created".
+- **Harder to follow.** There's no single stack trace. Put an id into each message, so you can find the whole story later.
+- **For a moment, things disagree.** The order exists, and the report doesn't know it yet.
+
+<Note kind="trap" title="Common mistake: async that waits anyway">
+A service puts a message in a queue and then blocks until the answer comes back on another queue. You have all the costs of messaging and still wait. If you need the answer right now, make a direct call with a short timeout.
+</Note>
+
+<Trade gains="Leaving a message gives you" costs="And costs" gain={["A fast answer for the user", "Slow or broken parts don't spread", "Bursts are smoothed out"]} cost={["A broker to run and watch", "Results that come later, or not at all", "Repeats and mixed-up order"]} />
+
+<Fit yes={["Email, PDF, images, search index, reports", "Calls to other companies that may be slow", "Work that arrives in bursts"]} no={["The user can't go on without the answer: login, price, \"is this name free?\"", "The work takes 5 ms anyway"]} />
+
+## Interview questions
+
+<Check q="Service A calls B, B calls C, all synchronous. C becomes slow. What happens to A?">
+B's workers all wait for C, so B stops answering. Then A's workers all wait for B. The slowness climbs up the chain until everything hangs, although only C has a problem. Short timeouts and a [circuit breaker](/learn/system-design/circuit-breakers) stop it. A queue avoids it.
+</Check>
+<Check q="Should payment be synchronous?">
+The first answer usually is, because the buyer must know if the card was declined. But plan for "we don't know yet": the bank timed out. Then the order is pending, and a background check finds out later.
+</Check>
+<Check q="What do you lose with a queue between two services?">
+The immediate answer, the simple order of things, and exactly-once delivery. You also have one more system that can fail, so it needs copies too.
+</Check>
+
+## Try it yourself
+
+1. Run `Shop` with a `send` that fails the first two times. Is the receipt sent in the end? What happens if it always fails?
+2. Take a slow page you know and list its steps. Which need to happen before the user gets an answer? Add up the time you'd save.

@@ -1,0 +1,151 @@
+---
+title: API gateways and backends for frontends
+summary: One door for all your services, and why the phone may deserve a door of its own.
+goals: ["List what belongs in a gateway and what doesn't", "Explain the backend-for-frontend pattern", "Avoid turning the gateway into a new monolith"]
+needs: [proxies-and-load-balancers, monolith-or-microservices, rest-api-design]
+icon: gate
+checked: 2026-12-28
+takeaways: ["A gateway does what every service would otherwise repeat: login, limits, routing, logs.", "A backend for the frontend shapes data for one kind of client, and is owned by that client's team.", "Business rules never belong in the gateway."]
+related: [rate-limiting, oauth-and-jwt, service-mesh, graphql-and-grpc]
+sources: [["Azure Architecture: Gateway Routing pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/gateway-routing"], ["Azure Architecture: Backends for Frontends", "https://learn.microsoft.com/en-us/azure/architecture/patterns/backends-for-frontends"], ["Sam Newman: Backends For Frontends", "https://samnewman.io/patterns/architectural/bff/"]]
+---
+You have twelve services. Each one checks tokens, counts requests, handles CORS, writes access logs. Twelve teams wrote that code in four languages, and two of them got the token check wrong.
+
+And your phone app knows twelve addresses. When you split one service in two, you must wait until everybody has updated the app.
+
+<Note title="Think of it like this">
+An airport. Passport control and the bag scan happen once, at the entrance, not again at each gate. You follow signs to your gate without knowing how the airport is built. But the security officer doesn't decide what meal you get on the plane. That's the airline's job.
+</Note>
+
+## What the gateway does
+
+```mermaid One address outside, many services inside.
+flowchart TD
+  C[Phones, browsers, partners] --> G[API gateway]
+  G -->|/orders| O[Orders]
+  G -->|/products| P[Products]
+  G -->|/users| U[Users]
+  G -.-> A[Login service]
+  class G look
+```
+
+A gateway is a [reverse proxy](/learn/system-design/proxies-and-load-balancers) that knows about APIs. For each request, in this order:
+
+1. End TLS, and refuse nonsense: too big, wrong format.
+2. **Who is it?** Check the token.
+3. **How often?** Check the [rate limit](/learn/system-design/rate-limiting).
+4. **Where to?** Find the service for this path.
+5. Pass it on with a timeout, a request id and the user's id.
+6. Write one log line and count the result.
+
+In code it's a chain. Each step may stop the request or pass it to the next:
+
+```python
+class Stop(Exception):
+    pass
+
+def login(req):
+    user = {"t-asha": "asha"}.get(req.get("token"))
+    if not user:
+        raise Stop(401)
+    return {**req, "user": user}
+
+def limit(counts, most):
+    def step(req):
+        counts[req["user"]] = counts.get(req["user"], 0) + 1
+        if counts[req["user"]] > most:
+            raise Stop(429)
+        return req
+    return step
+
+def route(table):
+    def step(req):
+        for prefix, service in table.items():
+            if req["path"].startswith(prefix):
+                return service(req)
+        raise Stop(404)
+    return step
+
+def gateway(*steps):
+    def handle(req):
+        try:
+            for s in steps:
+                req = s(req)
+            return 200, req
+        except Stop as e:
+            return e.args[0], None
+    return handle
+```
+
+The order matters. If routing came before the login, a wrong path would tell strangers which services exist. If the limit came before the login, you could only count by address, not by user.
+
+You rarely write this yourself. Kong, Envoy Gateway, Traefik, or the cloud's own (AWS API Gateway, Azure API Management, Google's Apigee) do it with configuration.
+
+## What doesn't belong there
+
+"If the order is over ₹10,000, ask for approval." It looks easy to add at the gateway, where everything passes. Do it ten times and you have a program that every team must change, that nobody owns and that can't be tested. The rule: the gateway may know **who** and **where**, but never **why**.
+
+It also can't answer "may Asha see order 8?", because only the order service knows whose order 8 is. The gateway checks the ticket. The service checks the seat.
+
+## Backend for the frontend
+
+The web page shows an order with everything: items, invoices, history. The phone shows a small card: status and one picture. With one API for both, the phone loads too much or the web makes six calls.
+
+So give each kind of client its own small backend, a **BFF**:
+
+```mermaid Each client gets a backend that speaks its language.
+flowchart TD
+  W[Web app] --> WB[Web BFF]
+  M[Mobile app] --> MB[Mobile BFF]
+  WB --> O[Orders]
+  WB --> I[Invoices]
+  MB --> O
+  MB --> I
+  class WB,MB look
+```
+
+The mobile BFF calls three services inside the data centre, where a call takes a millisecond. It sends **one** small answer over the slow mobile network. It's best owned by the mobile team: they know what their screen needs, and can change both sides on the same day.
+
+There's a second reason today: **security**. A browser is a bad place to keep tokens. With a BFF, tokens stay on the server, and the browser only has a protected cookie. The current advice for browser apps with [OAuth](/learn/system-design/oauth-and-jwt) recommends this shape.
+
+| | One gateway for all | A BFF for each client |
+|---|---|---|
+| Duplicate code | None | Some, and that's fine |
+| Answers fit the screen | Not really | Exactly |
+| Who changes it | A central team, with a waiting list | The team that needs it |
+| Things to run | 1 | One for each kind of client |
+
+You can have both: a gateway outside for login and limits, BFFs behind it.
+
+## Joining answers
+
+A BFF asks several services at once. What if one is slow?
+
+- Ask them **at the same time**, not one after another.
+- Give each a deadline, shorter than the client's.
+- Decide which parts are needed. No price: show an error. No reviews: show the page [without them](/learn/system-design/high-availability).
+
+<Note kind="trap" title="Common mistake: one gateway, one file, forty teams">
+All routes live in a single configuration that a central team edits. A typo by one team takes down everybody. Let each team own its own routes, check them automatically before release, and roll changes out step by step.
+</Note>
+
+<Trade gain={["Login, limits and logs in one place", "Clients don't know how you're built inside", "Services stay simple"]} cost={["Everything depends on it: run several copies", "A few milliseconds for each request", "It attracts logic that doesn't belong there"]} />
+
+<Fit yes={["Many services with outside clients", "Partners with keys, limits and plans", "BFF: clients that need very different data"]} no={["One program with one API. A reverse proxy is enough", "Calls between your own services. Look at a [service mesh](/learn/system-design/service-mesh)", "BFF: one client, or clients that need the same"]} />
+
+## Interview questions
+
+<Check q="Load balancer, reverse proxy, API gateway. What's the difference?">
+A reverse proxy stands in front of servers and passes requests on. A load balancer is one that spreads them over equal copies. An API gateway also knows about APIs: users, keys, limits, versions. One product often plays all three parts.
+</Check>
+<Check q="If the gateway has checked the token, may services trust every request?">
+Only if nobody can reach them another way, and that's hard to guarantee. Better: the gateway passes on a signed identity, services check it, and they decide themselves who may see which data. See [zero trust](/learn/system-design/encryption-and-secrets).
+</Check>
+<Check q="Isn't a BFF duplicated code?">
+Some, yes. The two will grow apart, because phones and browsers have different needs, and that's the point. What's really shared belongs into the services behind.
+</Check>
+
+## Try it yourself
+
+1. Build a `gateway(login, limit({}, 2), route({...}))` and call it three times. Then swap `login` and `limit`. What breaks, and why?
+2. Choose one screen of an app you use. List the services it might need, and write the one JSON answer that a BFF would send.

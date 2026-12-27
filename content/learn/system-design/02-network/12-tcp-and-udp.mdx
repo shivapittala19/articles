@@ -1,0 +1,122 @@
+---
+title: TCP and UDP
+summary: A phone line that repeats what you missed, and a postcard that may never arrive. Both are useful.
+goals: ["Explain what TCP does that UDP doesn't", "Say why the first connection is slow", "Choose between them for a call, a game or a payment"]
+needs: [request-journey]
+cover: { viz: wires/handshake, step: 1 }
+checked: 2026-12-28
+takeaways: ["TCP delivers everything, in order, and slows down when the network is full.", "UDP sends and forgets. What you need on top, you build.", "Late is sometimes worse than lost. That's when you want UDP."]
+related: [http-versions, connection-pools, realtime]
+sources: [["RFC 9293: Transmission Control Protocol", "https://www.rfc-editor.org/rfc/rfc9293"], ["RFC 768: User Datagram Protocol", "https://www.rfc-editor.org/rfc/rfc768"], ["RFC 9000: QUIC", "https://www.rfc-editor.org/rfc/rfc9000"], ["High Performance Browser Networking: Building Blocks of TCP", "https://hpbn.co/building-blocks-of-tcp/"]]
+---
+The internet moves small packets of about 1,400 bytes, and it promises **nothing**. A packet may be lost, arrive twice, or overtake another one.
+
+Yet you download a 2 GB file and every byte is right. Something in between turns an unreliable road into a reliable one. That's TCP. And sometimes you don't want it.
+
+<Note title="Think of it like this">
+TCP is dictating a contract over a bad phone line: "Did you get that?" "Repeat the last sentence." Slow, and perfect. UDP is a radio commentator at a cricket match. If you miss a word, you don't want it repeated ten seconds later. You want to know what's happening now.
+</Note>
+
+## What TCP does for you
+
+- **Opens a connection** first, so both sides know the other is there.
+- **Numbers every byte**, so the receiver can put them in order and notice gaps.
+- **Asks for confirmation**, and sends again what wasn't confirmed.
+- **Doesn't flood the receiver**: it says how much room it has left.
+- **Doesn't flood the network**: when packets are lost, it takes it as a sign of a traffic jam and slows down.
+
+UDP does none of this. It adds a port number and a checksum to the packet and sends it.
+
+| | TCP | UDP |
+|---|---|---|
+| Before the first byte | A handshake, one round trip | Nothing |
+| Lost packet | Sent again, and everything behind it waits | Gone |
+| Order | Kept | Not kept |
+| Extra bytes each packet | 20 or more | 8 |
+| One to many at once | No | Yes, in local networks |
+| Used by | Web up to HTTP/2, databases, mail, SSH | DNS, calls, games, video chat, HTTP/3 |
+
+## Opening a connection costs time
+
+<Viz name="wires/handshake" />
+
+If the server is 100 ms away, you wait 300 ms before the first byte, and the server hasn't done anything yet. For a 2 KB answer, that's nearly all of the time.
+
+There's a second, hidden cost: **slow start**. TCP doesn't know how fast the road is, so it begins with about 10 packets (14 KB), waits for the confirmation, then doubles. A 100 KB answer on a new connection needs several rounds:
+
+```python
+def round_trips(size_kb, first_kb=14):
+    """Rounds to send an answer on a fresh connection, if nothing is lost."""
+    sent, window, rounds = 0, first_kb, 0
+    while sent < size_kb:
+        sent += window
+        window *= 2                     # slow start doubles every round
+        rounds += 1
+    return rounds
+```
+
+`round_trips(14)` is 1, `round_trips(100)` is 4. This is why people try to keep the first part of a page under 14 KB, and why **reusing** a connection matters so much: it's open, and already fast. Browsers and [connection pools](/learn/system-design/connection-pools) do exactly this.
+
+## When something is lost
+
+```mermaid Packet 2 is lost. Packet 3 is already there, but the program can't have it yet.
+sequenceDiagram
+  participant S as Sender
+  participant R as Receiver
+  S->>R: packet 1
+  S->>R: packet 2, lost on the way
+  S->>R: packet 3
+  R-->>S: I have everything up to 1
+  Note over R: keeps 3, but waits for 2
+  S->>R: packet 2 again
+  R-->>S: I have everything up to 3
+```
+
+The receiver **has** packet 3 and may not hand it over, because TCP promised order. This is called head-of-line blocking. For a file it's fine. For a video call, everyone freezes because of a sound from half a second ago.
+
+## UDP isn't "worse"
+
+With UDP you decide what's worth repeating. A game sends each player's position 60 times a second. One is lost? The next is there in 16 ms and is **newer**. Sending the old one again would be silly.
+
+```py
+# Two terminals. Works as it is, no installation needed.
+import socket
+
+# receiver
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 9999))
+print(s.recvfrom(1500))
+
+# sender: no connect, no handshake, no idea if anyone listens
+socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x=10,y=4", ("127.0.0.1", 9999))
+```
+
+Often you want something in the middle: a bit of order here, a repeat there. That's what **QUIC** is, a protocol on top of UDP with encryption, repeats, and separate streams that don't block each other. [HTTP/3](/learn/system-design/http-versions) runs on it.
+
+## Things that go wrong in practice
+
+- **Half-dead connections.** The other side lost power and couldn't say goodbye. TCP may not notice for a very long time. Set timeouts and keep-alives.
+- **Too many closed connections.** After closing, the side that closed first keeps the port for a minute or so (`TIME_WAIT`). A program that opens thousands of new connections a second runs out of ports. The fix is to reuse them.
+- **SYN flood.** An attacker starts a million handshakes and never finishes them. Operating systems and [DDoS protection](/learn/system-design/api-security) handle it with "SYN cookies".
+- **UDP amplification.** The sender's address in a UDP packet is easy to fake. An attacker asks an open DNS server a small question "from" the victim's address, and the victim gets the big answer. Never leave a UDP service open to the world if a small question gives a big answer.
+
+<Trade gains="TCP gives you" costs="And costs" gain={["Every byte, once, in order", "Politeness towards the network", "Every language and firewall knows it"]} cost={["A round trip before you start", "One lost packet holds up the rest", "Moving from Wi-Fi to mobile breaks the connection"]} />
+
+<Fit yes={["TCP: files, web pages, payments, databases, chat text", "UDP: calls, live games, sensor values where the next one replaces the last"]} no={["UDP because \"it's faster\", and then writing your own repeats and ordering. You'll build a bad TCP", "TCP for a video call"]} />
+
+## Interview questions
+
+<Check q="Why does TCP need three messages to connect, not two?">
+Both sides must learn that the other can **hear** them. After SYN and SYN-ACK the client knows, but the server doesn't know if its answer arrived. The final ACK tells it. It also stops old, delayed SYN packets from opening connections nobody wants.
+</Check>
+<Check q="Is UDP faster than TCP?">
+It starts faster and never waits for a lost packet. But the network carries both at the same speed. For a big file, a good TCP is about as fast, and much less work for you.
+</Check>
+<Check q="Why does a chat app use TCP and its video call UDP?">
+A missing word in a text is a bug, so it must arrive, even late. A missing 20 ms of sound is a small crackle, while waiting for it would delay the whole conversation.
+</Check>
+
+## Try it yourself
+
+1. Run the two UDP snippets. Then send without starting the receiver. What does the sender notice?
+2. Set your own server's distance in the animation. How much would you save with a server at 10 ms?

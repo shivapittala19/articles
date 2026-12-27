@@ -1,0 +1,140 @@
+---
+title: Monolith or microservices
+summary: One program or many. The question is less about computers than about teams.
+goals: ["Explain what really changes when you split a program", "Name good and bad reasons for microservices", "Recognise a distributed monolith"]
+needs: [scaling, reliability]
+icon: box
+checked: 2026-12-28
+takeaways: ["A split replaces function calls with network calls, and one transaction with many.", "Microservices solve a people problem: many teams that must ship without waiting for each other.", "Start with one well-divided program. Split where it hurts, when it hurts."]
+related: [modular-monolith, domain-driven-design, distributed-transactions, service-mesh]
+sources: [["Martin Fowler: MonolithFirst", "https://martinfowler.com/bliki/MonolithFirst.html"], ["Martin Fowler and James Lewis: Microservices", "https://martinfowler.com/articles/microservices.html"], ["InfoQ: Prime Video moves its monitoring service to one program", "https://infoq.com/news/2023/05/prime-ec2-ecs-saves-costs"], ["Melvin Conway: How Do Committees Invent?", "https://www.melconway.com/Home/Committees_Paper.html"]]
+---
+Your shop is one Django project: products, orders, payments, emails. One repository, one deploy, one database. Life is good with 4 developers.
+
+With 60 it isn't. A team can't release its small change because another team's tests are red. A memory leak in the PDF export takes down the checkout. Every upgrade is a meeting.
+
+Somebody says: "We need microservices." Maybe. Let's see what you'd get, and what you'd pay.
+
+<Note title="Think of it like this">
+A family runs a restaurant in one kitchen. Everyone can reach the salt. With 60 cooks they'd fall over each other, so you open separate kitchens. Now nobody is in anyone's way. But salt has to be ordered, a dish made in two kitchens needs a courier, and if the courier is ill, dinner is late. Nobody would do this for four cooks.
+</Note>
+
+## What the two look like
+
+```mermaid One program. Calls between the parts are ordinary function calls.
+flowchart TD
+  U[Users] --> LB[Load balancer]
+  LB --> M1[Shop, copy 1]
+  LB --> M2[Shop, copy 2]
+  M1 --> D[(One database)]
+  M2 --> D
+```
+
+```mermaid Many programs. Each owns its data, and nobody else touches that database.
+flowchart TD
+  U[Users] --> G[API gateway]
+  G --> P[Products]
+  G --> O[Orders]
+  G --> Y[Payments]
+  P --> PD[(Products DB)]
+  O --> OD[(Orders DB)]
+  Y --> YD[(Payments DB)]
+  O --> Q[Message broker]
+  Q --> E[Emails]
+  class Q look
+```
+
+In the first picture, "place an order" is one function that writes to four tables in one [transaction](/learn/system-design/transactions). All or nothing, for free.
+
+In the second, the same thing crosses three programs and three databases. There's no shared transaction. Each arrow can be slow, fail, or fail **after** the work was done. The queue helps: emails can be down for an hour and orders go on.
+
+## What changes, honestly
+
+| | One program | Many services |
+|---|---|---|
+| A call between parts | Nanoseconds, never lost | Milliseconds, may be lost |
+| Placing an order | One transaction | A [saga](/learn/system-design/distributed-transactions), with undo steps |
+| Finding a bug | One stack trace | A [trace](/learn/system-design/observability) over 9 programs |
+| Joining customer and order | One SQL query | Two calls, joined in code |
+| Releasing | Everyone together | Each team alone |
+| A crash in one part | Can take all down | Can stay local, if you build it so |
+| Scaling | All parts together | Only the busy part |
+| Changing a boundary | Move a function | Change two APIs, and move data |
+
+The lower half is why people do it. The upper half is the bill.
+
+A quick calculation shows how it adds up. One click needs 8 services in a row, each 99.9% available and 20 ms away: you're at 99.2% and 160 ms before anyone has done any work.
+
+```python
+def chain(services, availability=0.999, hop_ms=20):
+    """What the user feels when services call each other one after another."""
+    return round(availability ** services * 100, 2), services * hop_ms
+
+def together(services, availability=0.999, hop_ms=20):
+    """The same services, asked at the same time."""
+    return round(availability ** services * 100, 2), hop_ms
+```
+
+`chain(8)` is `(99.2, 160)`. Asking all at once saves the time but not the availability. For that you need parts that the page can [live without](/learn/system-design/high-availability).
+
+## It's about teams
+
+In 1968 Melvin Conway noticed that organisations build systems shaped like their own communication. Four teams that hardly talk will produce four parts that hardly fit.
+
+Microservices use this on purpose: one team, one service, one database, one on-call phone. The gain is that the team can **decide and release alone**. If you have one team, there's no one to be independent from, and you only get the bill.
+
+Good reasons to split a part off:
+
+- A team waits for others to release.
+- A part needs something special: a graphics card, a different language, stricter security.
+- A part has a completely different load, like video conversion next to a login page.
+- A part must stay up when the rest is down.
+
+Bad reasons: "the code is a mess" (you'll have a mess with a network in it), "it scales better" (a monolith runs in 50 copies just as well), "Netflix does it".
+
+<Note kind="trap" title="Common mistake: the distributed monolith">
+The services share one database. Or they must be released together. Or one can't answer without four others. You now have every cost of microservices and every cost of a monolith. The test: can this team ship on a Tuesday without asking anyone? If not, the line is in the wrong place.
+</Note>
+
+<Note kind="story">
+In 2023 a team at Prime Video described how it moved a tool that checks video quality from many small serverless parts back into **one** program, and cut its infrastructure cost by [over 90%](https://infoq.com/news/2023/05/prime-ec2-ecs-saves-costs). The parts had been passing video frames to each other through storage, over and over. It was one tool, not all of Prime Video. The lesson is about parts that talk too much: they belong together.
+</Note>
+
+## The middle way
+
+A **modular monolith** is one program with real walls inside: each module has a small public interface, and nobody reads another module's tables. You keep the easy calls and transactions, and you can still cut along the wall later. Read [modular monoliths](/learn/system-design/modular-monolith) for how, including moving an old system piece by piece.
+
+```mermaid A path that lets you turn back at every step.
+flowchart TD
+  A[One program] --> B[Modules with clear walls]
+  B --> C{Does a module really hurt?}
+  C -->|no| B
+  C -->|yes| D[Move that one out]
+  D --> C
+  class B done
+```
+
+## Security
+
+Inside one program, a function call needs no login. Between services it does: who is calling, and may they? More services also mean more doors, more secrets and more old libraries to update. Plan for [service identity](/learn/system-design/encryption-and-secrets) before the fifth service, not after the fiftieth.
+
+<Trade gains="Microservices give you" costs="And take" gain={["Teams that ship on their own", "Failures and scaling for each part", "Freedom to choose tools"]} cost={["Simple transactions and joins", "Easy debugging and testing", "A lot of machinery: deploys, monitoring, gateways"]} />
+
+<Fit yes={["Several teams block each other every week", "You already have automatic deploys, logs and traces in one place", "You know the business well enough to draw lines that last"]} no={["A new product: the lines will move every month", "Fewer than about 20 developers, usually", "To repair bad code"]} />
+
+## Interview questions
+
+<Check q="When would you recommend a monolith?">
+For a new product, a small team, or when boundaries aren't clear yet. It's faster to build, test and change, and it can run in many copies. I'd keep clean modules so that splitting later stays possible.
+</Check>
+<Check q="Two services need the same customer data. Do they share a table?">
+No, or neither can change it alone. One owns it. The other asks through an API, or keeps its own copy that is updated by [events](/learn/system-design/event-driven). The copy is faster and independent, and may be a moment old.
+</Check>
+<Check q="How small should a microservice be?">
+Small enough for one team to own, large enough that most changes stay inside it. If every feature touches three services, they're too small or cut in the wrong place.
+</Check>
+
+## Try it yourself
+
+1. Take a project you know. Draw its modules, and count the calls between them for one typical click. Which two would be terrible to separate?
+2. Look at the last ten changes in that project. How many stayed inside one module? That number tells you if your walls are in the right place.

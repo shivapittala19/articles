@@ -1,0 +1,170 @@
+---
+title: What system design is
+summary: Deciding which parts a system has, how they talk, and what you're willing to give up.
+goals: ["Explain what system design adds to writing code", "Tell high-level design from low-level design", "Follow the same five steps for any design question"]
+icon: split
+checked: 2026-12-28
+takeaways: ["System design is choosing between imperfect options for a reason you can say out loud.", "High-level design picks the parts. Low-level design says how one part works inside.", "Start with one server and one database. Add a part only when you can name the problem it solves."]
+related: [requirements, estimation, monolith-or-microservices]
+sources: [["The Architecture of Open Source Applications", "https://aosabook.org/en/"], ["Google SRE Book", "https://sre.google/sre-book/table-of-contents/"]]
+---
+You build a small app that shortens links. It works on your laptop. You put it on a server, and it works for your friends.
+
+Then a newspaper writes about it. Pages take ten seconds. The disk fills up at night and everything stops. You fix a bug, and the site is down while you deploy. Two people get the same short link.
+
+None of these is a mistake in a line of code. Every function does what it should. The problems are in **how the whole thing is put together**. Fixing that is system design.
+
+<Note title="Think of it like this">
+A good cook can make one great dinner. A restaurant must make two hundred at once, with a cook who is ill, a delivery that's late and a table that wants to pay separately. You don't solve that with a better recipe. You solve it with stations, a counter where orders wait, and a plan for a bad evening.
+</Note>
+
+## What you actually decide
+
+- **Which parts there are.** One program or several? A database, a cache, a queue?
+- **How they talk.** Does one wait for the other, or leave a message?
+- **Where data lives**, how many copies there are, and which copy is right when they differ.
+- **What happens when something breaks.** Something always does.
+- **What you give up.** Every one of these choices costs something.
+
+The last point is the heart of it. A junior answer to "how would you design this?" is a picture with many boxes. A senior answer is "I chose this, because of that, and it will hurt when this happens".
+
+## Two levels of zoom
+
+**High-level design (HLD)** is the map: which services, which databases, which arrows between them. **Low-level design (LLD)** is one building on that map: its classes, its tables, its functions, what happens when two calls arrive together.
+
+```mermaid High level: the whole link shortener. Four boxes, and you can already discuss it.
+flowchart TD
+  U[Browser] --> LB[Load balancer]
+  LB --> A[App server]
+  LB --> B[App server]
+  A --> D[(Database)]
+  B --> D
+  class D look
+```
+
+Follow a request through it. The browser reaches the load balancer, which picks one of two equal app servers. Either can die and the site stays up. Both ask the same database, coloured here because it's the one part that has **no** second copy. Already the map shows the next problem to solve.
+
+Now zoom into the app server:
+
+```mermaid Low level: the parts inside one app server.
+classDiagram
+  class Shortener {
+    +shorten(url) code
+    +resolve(code) url
+  }
+  class CodeMaker {
+    +next() code
+  }
+  class LinkStore {
+    +save(code, url)
+    +find(code) url
+  }
+  Shortener --> CodeMaker
+  Shortener --> LinkStore
+```
+
+| | High-level design | Low-level design |
+|---|---|---|
+| Answers | What are the parts? | How does this part work? |
+| Shows | Services, databases, data flow | Classes, tables, functions, states |
+| A mistake costs | Months, because everything rests on it | Days, inside one part |
+| Example question | Do we need a queue? | How do we stop two workers taking one job? |
+
+You need both. A nice map with a part nobody can build is a wish. Perfect classes inside the wrong architecture are wasted work.
+
+## Low level, in code
+
+Here is that inside, small enough to run. Notice that `Shortener` doesn't know where links are kept. That one decision lets you start with a dictionary and move to a real database later without touching it.
+
+```python
+import string
+
+class MemoryStore:
+    """Good enough for a test. A database version would have the same two methods."""
+    def __init__(self):
+        self.links = {}
+    def save(self, code, url):
+        if code in self.links:
+            raise KeyError(f"{code} is taken")
+        self.links[code] = url
+    def find(self, code):
+        return self.links.get(code)
+
+LETTERS = string.digits + string.ascii_letters          # 62 signs
+
+def to_code(number):
+    """Writes a number with 62 signs instead of 10, so it gets short."""
+    out = ""
+    while True:
+        number, rest = divmod(number, 62)
+        out = LETTERS[rest] + out
+        if number == 0:
+            return out
+
+class Shortener:
+    def __init__(self, store, start=1_000_000):
+        self.store, self.next = store, start
+    def shorten(self, url):
+        code = to_code(self.next)
+        self.next += 1                                   # works for ONE server only
+        self.store.save(code, url)
+        return code
+    def resolve(self, code):
+        return self.store.find(code)
+```
+
+Look at `self.next += 1`. With two app servers, as on the map, both count from the same number and **create the same code twice**. The high-level choice (two servers) broke a low-level one (a counter in memory). This is why you can't do one without the other. [Unique ids](/learn/system-design/unique-ids) shows the ways out.
+
+## Five steps for any design
+
+1. **Ask.** What must it do? How many people? What must never happen? See [requirements](/learn/system-design/requirements).
+2. **Estimate.** Is it 10 requests a second or 100,000? The two need different designs. See [estimation](/learn/system-design/estimation).
+3. **Draw the simplest thing that could work.** One app, one database.
+4. **Attack it.** What breaks first when traffic grows ten times? What if this box dies? What if this call is slow?
+5. **Fix the worst problem, say what the fix costs, and attack again.** Stop when it meets step 1. Not later.
+
+```mermaid The loop at the heart of design. You leave it when the requirements are met.
+flowchart TD
+  A[Ask and estimate] --> B[Simplest design]
+  B --> C{Meets the requirements?}
+  C -->|no| D[Find what breaks first]
+  D --> E[Fix it, and note the cost]
+  E --> C
+  C -->|yes| F[Stop and build]
+  class F done
+  class D look
+```
+
+## The trade-offs you'll meet again and again
+
+| Choice | One side | Other side | It depends on |
+|---|---|---|---|
+| Copies of data | Fast reads, survives failures | Copies can differ | Can users live with slightly old data? |
+| One program or many | Simple | Parts grow and ship alone | How many teams do you have? |
+| Wait or leave a message | Easy to follow | Survives slow parts | Does the user need the answer now? |
+| Buy or build | Quick start | Full control | Is this what makes you special? |
+
+There's no best column. A bank and a game choose differently, and both are right.
+
+<Note kind="trap" title="Common mistake: designing for a company you're not">
+A shop with 200 orders a day doesn't need Kafka, Kubernetes and 14 services. Each part has to be learned, updated, paid for and repaired at 3 a.m. Big companies have these because of problems you don't have yet, and they also have a team for each one.
+</Note>
+
+<Fit yes={["Several people build it, or many people use it", "Losing data or being down costs real money", "You can see growth coming"]} no={["You're testing whether anyone wants it. Build it simply and learn", "It's a script that runs once", "The answer is \"use the product that already does this\""]} />
+
+## Interview questions
+
+<Check q="What's the difference between high-level and low-level design? Give an example of each.">
+High-level design picks the parts and how they connect: "orders go through a queue to the warehouse service". Low-level design says how one part works: "the worker marks a job as taken in the same transaction that reads it, so no two workers get it".
+</Check>
+<Check q="You're asked to design a chat app. What do you say first?">
+Questions, not boxes. One-to-one or groups? How many people online at once? Must messages survive if the phone is off? How fast should they arrive? The answers change the design, so drawing first means guessing.
+</Check>
+<Check q="Is a design with fewer parts better?">
+If it meets the requirements, yes. Each part is one more thing that can fail, and one more thing to understand. You add a part when a named problem needs it.
+</Check>
+
+## Try it yourself
+
+1. Pick an app you use daily. Draw its high-level design in at most six boxes. Then ask of each box: what does the user see if it disappears?
+2. Run the code above. Create two `Shortener`s that share one `MemoryStore`, and watch the second one fail. Then fix it in two different ways, and write down what each costs.

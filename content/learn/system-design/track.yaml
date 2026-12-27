@@ -1,8 +1,34 @@
 title: System design
-summary: How large systems stay fast, available and correct.
+summary: From your first web server to systems that survive losing a city. Every idea starts with a real problem, shows what happens inside, and is honest about what it costs. Ends with 20 complete designs.
 order: 3
-# Name your folders here once you add lessons, for example:
-# parts:
-#   01-basics:
-#     title: The basics
-#     summary: One sentence about this part.
+parts:
+  01-foundations:
+    title: "Level 1: Fundamentals"
+    summary: The words, the goals and the sums behind every design.
+  02-network:
+    title: "Level 2: Networking"
+    summary: How a request travels, and the ways programs talk to each other.
+  03-databases:
+    title: "Level 3: Databases and storage"
+    summary: What happens inside a database, and how to grow beyond one machine.
+  04-caching:
+    title: "Level 4: Caching and performance"
+    summary: Making things fast, and the new problems that brings.
+  05-distributed:
+    title: "Level 5: Distributed systems"
+    summary: What to do when machines, networks and clocks can't be trusted.
+  06-messaging:
+    title: "Level 6: Messaging and events"
+    summary: Queues, streams, and systems that react to what happened.
+  07-architecture:
+    title: "Level 7: Architecture"
+    summary: How to divide code, teams, customers and regions.
+  08-trust:
+    title: "Level 8: Security and reliability"
+    summary: Keeping attackers out, and noticing problems before your users do.
+  09-advanced:
+    title: "Level 9: Advanced design"
+    summary: The problems that only appear when a system is really big.
+  10-cases:
+    title: Case studies
+    summary: Twenty complete systems, from the first question to the final picture.

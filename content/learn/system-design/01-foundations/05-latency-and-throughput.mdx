@@ -1,0 +1,125 @@
+---
+title: Latency and throughput
+summary: How long one request takes, how many you can handle, and why the average hides the people who suffer.
+goals: ["Tell latency from throughput, and improve the right one", "Read p50, p95 and p99", "Predict what happens as a server gets busier"]
+needs: [scaling]
+cover: { viz: load/queueing, step: 5 }
+checked: 2026-12-28
+takeaways: ["Latency is the time for one. Throughput is how many in a second. Improving one can hurt the other.", "Look at p95 and p99, never only at the average.", "Waiting time explodes above about 80% load. Leave room."]
+related: [estimation, performance, backpressure]
+sources: [["Jeff Dean and Luiz Barroso: The Tail at Scale", "https://research.google/pubs/the-tail-at-scale/"], ["Google SRE Book: Monitoring Distributed Systems", "https://sre.google/sre-book/monitoring-distributed-systems/"], ["Little's law", "https://en.wikipedia.org/wiki/Little%27s_law"]]
+---
+Your dashboard says: average answer time 120 ms. Lovely. But support gets fifty complaints a day that the site is "terribly slow".
+
+Both are true. 95 people wait 50 ms. 5 people wait 1,450 ms. The average is 120, and **nobody** had an experience of 120.
+
+<Note title="Think of it like this">
+Latency is how long the drive from Bengaluru to Mysuru takes. Throughput is how many cars arrive each hour. A wider road lets more cars through and doesn't make your car faster, unless there was a traffic jam. A bus carries many more people an hour, and each of them waits at the stop first.
+</Note>
+
+## Two different questions
+
+**Latency** is the time for one request, from asking to having the answer. **Throughput** is how many are finished in a second.
+
+They pull in different directions. Handling requests in groups of 100 is a typical example: each trip to the database does more useful work, so throughput goes up, while the first request of each group has to wait for the other 99.
+
+```mermaid Where 300 ms go. Your own code is rarely the biggest part.
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant D as Database
+  B->>A: request, 80 ms on the way
+  Note over A: waits 30 ms for a free worker
+  A->>D: query
+  Note over D: 90 ms
+  D-->>A: rows
+  Note over A: 20 ms to build the page
+  A-->>B: answer, 80 ms on the way
+```
+
+Add it up: 80 + 30 + 90 + 20 + 80. If you make your Python code twice as fast, you save 10 ms of 300. If you put the server closer to the user, you save far more. **Measure first**, then improve the biggest part.
+
+## Numbers worth knowing
+
+Rough sizes, to think with. Yours will differ.
+
+| Step | Time | If one memory read took one second |
+|---|---|---|
+| Read from memory | 0.0001 ms | 1 second |
+| Read from a fast SSD | 0.1 ms | 17 minutes |
+| Round trip inside a data centre | 0.5 ms | 1.4 hours |
+| A simple indexed query | 1 ms | 3 hours |
+| Read from a spinning disk | 10 ms | 1 day |
+| Round trip India to the USA | 200 ms | 23 days |
+
+The last line is physics. Light in glass travels about 200 km per millisecond, so no engineer can make that trip fast. You can only make fewer trips, or move closer.
+
+## Percentiles: the honest numbers
+
+Sort all answer times. **p50** is the one in the middle: half are faster. **p95** is what 95 of 100 stay under. **p99** leaves out only the worst one in a hundred.
+
+Why care about one in a hundred? Because your page isn't one request. Say it asks 40 services, and each is slow 1% of the time. The chance that **none** is slow is 0.99 multiplied by itself 40 times: 67%. So one page in three is slow. This is called tail latency, and it grows with every part you add.
+
+```python
+import random
+
+def percentile(times, p):
+    ordered = sorted(times)
+    return ordered[min(len(ordered) - 1, int(len(ordered) * p / 100))]
+
+def page(services, slow_chance=0.01, rng=random):
+    """A page is as slow as the slowest thing it waits for."""
+    return max(1000 if rng.random() < slow_chance else 10 for _ in range(services))
+
+def slow_pages(services, tries=20_000, seed=1):
+    rng = random.Random(seed)
+    return sum(page(services, rng=rng) > 100 for _ in range(tries)) / tries
+```
+
+`slow_pages(1)` is about 0.01 and `slow_pages(40)` about 0.33. And your best customers, with full baskets and long histories, are usually in that slow tail.
+
+## Why busy means slow
+
+A server at 50% load feels fine. At 95% it feels broken, although nothing is broken.
+
+<Viz name="load/queueing" />
+
+Requests come at random moments. The busier the server, the more likely it is that a new one finds a queue. The curve isn't a straight line: it bends sharply upwards near the end. That's also why a site can be fine for months and then fall over with "only 10% more traffic".
+
+**Little's law** connects it all: requests in progress = arrivals per second × time for each. With 200 requests a second that take 0.5 s, 100 are always in progress. If you have 80 workers, you're in trouble. If the database gets slower and each takes 2 s, you suddenly need 400.
+
+## Getting better at each
+
+| To lower latency | To raise throughput |
+|---|---|
+| Fewer round trips | Work in groups |
+| Data closer to the user, or in a [cache](/learn/system-design/cache-patterns) | More servers |
+| Do slow work [later](/learn/system-design/sync-and-async) | Do less for each request |
+| Ask services at the same time, not in a row | Remove the lock that everyone waits for |
+
+<Note kind="trap" title="Common mistake: averaging percentiles">
+Server A has a p99 of 100 ms and server B of 900 ms. The p99 of both together is **not** 500 ms. You can't calculate it from the two numbers at all. Collect the times in buckets (a histogram), add the buckets, and work out the percentile at the end. [Prometheus](/learn/system-design/observability) does this for you.
+</Note>
+
+A second trap: your test tool sends a request, waits for the answer, then sends the next. When the server hangs for 10 seconds, the tool records **one** slow request, but real users would have sent hundreds in that time. Use a tool that sends at a fixed rate, whatever happens.
+
+<Trade gains="Aiming for low latency gives you" costs="And costs" gain={["People stay. Slow pages lose customers", "Requests finish sooner, so fewer are open at once"]} cost={["Machines that are half idle", "Copies of data near users, which must be kept fresh", "Less batching, so more work for each request"]} />
+
+<Fit yes={["Latency first: anything a person waits for", "Throughput first: reports, backups, sending a million emails"]} no={["Don't tune p99 of a job that runs at night", "Don't chase 5 ms in your code before you've looked at the network and the database"]} />
+
+## Interview questions
+
+<Check q="Average latency is 50 ms and p99 is 3 seconds. What would you look at?">
+Something that happens to a few requests only: customers with a lot of data, a missing cache entry, a lock, a garbage collection pause, a timeout with a retry. Pick some slow requests and look at their [traces](/learn/system-design/observability).
+</Check>
+<Check q="Will adding servers lower latency?">
+Only if requests were waiting for a free one. If each request spends its time in one slow query, more servers don't help.
+</Check>
+<Check q="Your service handles 1,000 requests a second and each takes 100 ms. How many are in progress?">
+1,000 × 0.1 = 100, by Little's law. So you need at least 100 workers or connections, and some more for bad moments.
+</Check>
+
+## Try it yourself
+
+1. Take 1,000 lines of a web server log with answer times. Work out the average, p50, p95 and p99. Which one would you put on the wall?
+2. In the animation, try 5 ms and then 50 ms of work. At what load does each reach 200 ms?

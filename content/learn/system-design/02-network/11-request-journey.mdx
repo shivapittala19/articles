@@ -1,0 +1,151 @@
+---
+title: The journey of a request
+summary: What happens between pressing Enter and seeing a page, including DNS, the phone book everyone depends on.
+goals: ["Follow a request through every stop", "Explain how a name becomes an address, and what TTL does", "Find the slow stop in a real request"]
+needs: [latency-and-throughput]
+icon: globe
+checked: 2026-12-28
+takeaways: ["A request is a chain of short conversations: name, connection, encryption, question, answer.", "DNS answers are remembered at many places, so changes take time to arrive.", "Every stop can cache, fail or be slow. Learn to measure each one."]
+related: [tcp-and-udp, http-and-tls, proxies-and-load-balancers, cloud/cdn-and-dns]
+sources: [["RFC 1034: Domain names, concepts", "https://www.rfc-editor.org/rfc/rfc1034"], ["MDN: How the web works", "https://developer.mozilla.org/en-US/docs/Learn_web_development/Getting_started/Web_standards/How_the_web_works"], ["High Performance Browser Networking, Ilya Grigorik", "https://hpbn.co/"], ["AWS: DynamoDB disruption, October 2025", "https://aws.amazon.com/message/101925/"]]
+---
+You type `shop.example` and press Enter. A page appears. In that half second, a dozen machines in several countries worked for you, and most of them had never heard of your shop.
+
+When the page is slow or missing, the problem is at **one** of these stops. If you know the route, you can find out which.
+
+<Note title="Think of it like this">
+You want to visit a friend whose address you don't know. You look it up (DNS). You drive there (the network). You ring and check it's really their house (connection and encryption). You ask your question at the door (HTTP). If any step takes ten minutes, the visit feels slow, whichever step it was.
+</Note>
+
+## The whole route
+
+```mermaid The life of one request, from browser to database and back.
+flowchart TD
+  B[Browser] --> C{In my own cache?}
+  C -->|yes| Z[Show it]
+  C -->|no| N[DNS: name to address]
+  N --> T[TCP and TLS: connect safely]
+  T --> E[CDN near you]
+  E -->|has a copy| Z
+  E -->|no| L[Load balancer]
+  L --> A[App server]
+  A --> R{In Redis?}
+  R -->|yes| Z
+  R -->|no| D[(Database)]
+  D --> Z
+  class Z done
+  class D look
+```
+
+Notice the arrows to "Show it". There are three chances to stop early: the browser's cache, the CDN and Redis. The best request is one that never travels. Only what's left reaches the database, which is the slowest stop and the hardest to copy.
+
+1. **Browser cache.** Logos and styles from the last visit are still here.
+2. **DNS.** Which address belongs to this name?
+3. **TCP and TLS.** Open a [connection](/learn/system-design/tcp-and-udp) and [encrypt](/learn/system-design/http-and-tls) it. Two round trips.
+4. **CDN.** A server in your city may already have the answer.
+5. **Load balancer.** Picks a healthy [app server](/learn/system-design/proxies-and-load-balancers).
+6. **App server.** Checks who you are and what you may see, asks the cache, then the database.
+7. **Back the same way**, and the browser draws the page. Then it finds 40 more files to fetch.
+
+## Name to address
+
+Computers find each other by numbers, like `203.0.113.7`. DNS translates. No single machine knows all names. The work is divided like a tree.
+
+```mermaid A lookup when nobody remembers the answer. This is rare, because everyone caches.
+sequenceDiagram
+  participant B as Browser
+  participant R as Resolver
+  participant T as .example servers
+  participant S as shop's DNS
+  B->>R: shop.example?
+  Note over R: asks a root server first
+  R->>T: shop.example?
+  T-->>R: ask shop's DNS
+  R->>S: shop.example?
+  S-->>R: 203.0.113.7, TTL 300
+  R-->>B: 203.0.113.7
+  Note over R: remembers it for 300 s
+```
+
+The **resolver** belongs to your internet provider, or is a public one like 1.1.1.1 or 8.8.8.8. It does the walking for you. The answer comes with a **TTL** (time to live): how many seconds it may be remembered.
+
+| Record | Says |
+|---|---|
+| `A`, `AAAA` | The name's address (IPv4, IPv6) |
+| `CNAME` | "It's the same as that other name" |
+| `MX` | Where its mail goes |
+| `TXT` | Free text, often to prove that you own the name |
+| `NS` | Which servers know the answers |
+
+### TTL is a trade-off you choose
+
+A resolver is a small cache with an expiry time. Here it is in full:
+
+```python
+class Resolver:
+    def __init__(self, records):
+        self.records, self.cache, self.asked = records, {}, 0
+    def lookup(self, name, now):
+        address, until = self.cache.get(name, (None, 0))
+        if now < until:
+            return address                       # remembered, perhaps out of date
+        self.asked += 1
+        address, ttl = self.records[name]
+        self.cache[name] = (address, now + ttl)
+        return address
+```
+
+You move to a new server and change the record. With a TTL of 86,400, some people go to the **old** server for a whole day. With 60 seconds they switch in a minute, but resolvers ask you far more often, and if your DNS is down, everyone notices within a minute.
+
+The trick: lower the TTL to 60 the day **before** a move, move, then raise it again. And keep the old server running for a while. Some resolvers ignore small values.
+
+<Note kind="story">
+DNS is a quiet single point of failure. In October 2025, a fault in automation left the DNS entry of DynamoDB in one Amazon region [empty](https://aws.amazon.com/message/101925/). The database servers were fine, but no new connection could find them, and dozens of other services went down with it.
+</Note>
+
+## Where did the time go?
+
+`curl` can tell you. Put this in a file and try it on your own site:
+
+```bash
+curl -s -o /dev/null -w 'name %{time_namelookup}
+connect %{time_connect}
+tls %{time_appconnect}
+first byte %{time_starttransfer}
+all %{time_total}
+' https://shop.example/
+```
+
+Each number counts from the start. Suppose you get 0.02, 0.10, 0.18, 0.95, 0.98. The step from 0.18 to 0.95 is the server thinking. That's where to look, not at the network. If "connect" were large, the server would be far away.
+
+## Trade-offs along the way
+
+| Choice | You gain | You pay |
+|---|---|---|
+| Long TTL | Fewer lookups, survives a DNS outage | Slow to change |
+| CDN in front | Close to everyone, hides your server | Old copies, one more company to trust |
+| Many small files | Each one cached by itself | More requests |
+| One domain for everything | One lookup, one connection | Harder to move one part away |
+
+**Security:** plain DNS isn't encrypted, so others on the network can see which names you ask for. DNS over HTTPS hides that. And whoever controls your DNS account controls your site, your mail and your certificates. Give it the strongest login you have.
+
+<Note kind="trap" title="Common mistake: a forgotten CNAME">
+You point `help.shop.example` at a support service, later cancel the service, and forget the record. Someone else opens an account there, claims your name, and now runs a page **under your domain**. When you turn something off, remove its DNS record first.
+</Note>
+
+## Interview questions
+
+<Check q="What happens when you type an address and press Enter?">
+Browser cache, DNS lookup, TCP connection, TLS handshake, HTTP request, perhaps a CDN, load balancer, app server, cache or database, the answer, then rendering and more requests for scripts and images. A good answer follows the interviewer's interest and goes deep at one stop.
+</Check>
+<Check q="You changed a DNS record an hour ago and some users still see the old site. Why?">
+Resolvers, operating systems and browsers remember the old answer until its TTL is over. You can't clear them. You can only wait, and keep the old server running.
+</Check>
+<Check q="Can DNS be used for load balancing?">
+Roughly. It can give different answers to different people, such as the nearest region. But it doesn't see load, and answers are cached, so it reacts slowly to a dead server. Use it to choose a region, and a load balancer inside it.
+</Check>
+
+## Try it yourself
+
+1. Run the `curl` command against three sites: one of yours, one big one, one hosted far away. Explain the differences.
+2. Run `dig +trace` on your domain and compare what you see with the diagram.

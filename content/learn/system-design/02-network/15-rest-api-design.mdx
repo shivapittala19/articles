@@ -1,0 +1,159 @@
+---
+title: Designing a REST API
+summary: Addresses for things, verbs from HTTP, and answers that stay the same for years.
+goals: ["Design clear URLs, errors and versions", "Choose the right kind of pagination", "Change an API without breaking anyone"]
+needs: [http-and-tls]
+icon: globe
+checked: 2026-12-28
+takeaways: ["Name things, not actions. The method is the action.", "Use cursors for long lists. Offsets get slow and skip rows.", "An API is a promise. You may add. You may not take away."]
+related: [graphql-and-grpc, idempotency, rate-limiting, api-gateways]
+sources: [["RFC 9110: HTTP Semantics", "https://www.rfc-editor.org/rfc/rfc9110"], ["RFC 9457: Problem Details for HTTP APIs", "https://www.rfc-editor.org/rfc/rfc9457"], ["PostgreSQL: LIMIT and OFFSET", "https://www.postgresql.org/docs/current/queries-limit.html"], ["Roy Fielding's dissertation, chapter 5", "https://ics.uci.edu/~fielding/pubs/dissertation/rest_arch_style.htm"], ["Stripe: Idempotent requests", "https://docs.stripe.com/api/idempotent_requests"]]
+---
+Your mobile app calls `/getOrderList.php?u=17&pg=3`. The partner app calls `/api/v2/fetchOrders`. Both must work for years, because you can't force anyone to update.
+
+Every program that uses your API is built on your names, your formats and even your mistakes. So spend an hour on them before the first person uses it. Afterwards it's too late.
+
+<Note title="Think of it like this">
+A good API is like a library. Every book has a place (`/books/12`), and you do the same few things with each: look, borrow, return. You don't need new instructions for each shelf. A bad one is a warehouse where you have to know a different password for every box.
+</Note>
+
+## Things and actions
+
+REST puts **things** in the address and **actions** in the method.
+
+| You want to | Not so good | Good |
+|---|---|---|
+| List orders | `GET /getOrders` | `GET /orders` |
+| See one | `GET /order?id=7` | `GET /orders/7` |
+| Create | `POST /createOrder` | `POST /orders` |
+| Change the address | `POST /updateAddr` | `PATCH /orders/7` |
+| Items of an order | `GET /orderItems?o=7` | `GET /orders/7/items` |
+| Cancel | `GET /cancel/7` | `POST /orders/7/cancellation` |
+
+The last line is honest about a limit: some actions aren't things. Turn them into one ("a cancellation") or simply use `POST /orders/7/cancel`. Nobody was ever hurt by that.
+
+## A good answer to a bad request
+
+An error must tell a **program** what to do and a **person** what happened. There's a standard shape for it:
+
+```http
+HTTP/1.1 422 Unprocessable Content
+Content-Type: application/problem+json
+
+{
+  "type": "https://shop.example/errors/out-of-stock",
+  "title": "Not enough in stock",
+  "detail": "You asked for 5 mugs. 2 are left.",
+  "available": 2,
+  "request_id": "req_8fK2"
+}
+```
+
+Programs read `type`, which never changes. People read `detail`, which may. The `request_id` lets support find the matching line in the logs in seconds.
+
+## Pagination: the part that breaks later
+
+Never return "all orders". On the first day it's 12, and in three years it's 4 million. There are two ways to give out pages.
+
+**Offset**: `GET /orders?limit=20&offset=40`. Skip 40, give 20. Easy, and you can jump to page 9. Two problems:
+
+- It gets **slower** with every page. To skip 1,000,000 rows, the database must read 1,000,000 rows and throw them away.
+- It **skips or repeats**. While you read page 1, a new order appears at the top. Everything moves down, and page 2 begins with a row you've already seen.
+
+**Cursor**: "give me 20 after this one". The server hands you a bookmark.
+
+```http
+GET /orders?limit=2
+→ { "orders": [ {"id": 90}, {"id": 88} ], "next": "ODg" }
+GET /orders?limit=2&after=ODg
+→ { "orders": [ {"id": 85}, {"id": 81} ], "next": "ODE" }
+```
+
+```python
+import base64
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, item TEXT)")
+db.executemany("INSERT INTO orders VALUES (?, 'mug')", [(i,) for i in range(1, 101)])
+
+def by_offset(limit, offset):
+    q = "SELECT id FROM orders ORDER BY id DESC LIMIT ? OFFSET ?"
+    return [r[0] for r in db.execute(q, (limit, offset))]
+
+def by_cursor(limit, after=None):
+    last = int(base64.urlsafe_b64decode(after + "==")) if after else 1 << 60
+    q = "SELECT id FROM orders WHERE id < ? ORDER BY id DESC LIMIT ?"
+    ids = [r[0] for r in db.execute(q, (last, limit))]
+    more = base64.urlsafe_b64encode(str(ids[-1]).encode()).decode().rstrip("=") if len(ids) == limit else None
+    return ids, more
+```
+
+`WHERE id < 88` uses the [index](/learn/system-design/indexes) to jump straight to the place, so page 50,000 is as fast as page 1. New rows at the top don't disturb it. The bookmark is encoded so that nobody starts building on what's inside, and you can change it later.
+
+| | Offset | Cursor |
+|---|---|---|
+| Jump to page 9 | Yes | No |
+| Far pages | Slow | Fast |
+| While data changes | Skips and repeats | Steady |
+| Good for | Small admin tables | Feeds, exports, public APIs |
+
+If you sort by something that isn't unique, like a date, add the id: "after 2026-12-28 10:00, id 88". Otherwise rows with the same date get lost at the edge of a page.
+
+## Repeating safely
+
+The network drops after `POST /orders`. Did it work? The client can't know, so it sends it again, and there are two orders. Let the client send a key that **it** made up:
+
+```http
+POST /orders
+Idempotency-Key: 5b1c9e…
+```
+
+The server remembers the key with its answer. The same key again gives the **same answer** without doing the work again. [Idempotency](/learn/system-design/idempotency) shows how to build it so that it also holds when two arrive at once.
+
+## Changing without breaking
+
+Safe: a new optional field in the request, a new field in the answer, a new address. Tell people from the start that unknown fields may appear, and to ignore them.
+
+Not safe: removing or renaming a field, a new required field, a different type, a different meaning. A number that was rupees and is now paise breaks nothing in the code, and everything in the shop.
+
+```mermaid How to replace a field when you can't reach everyone who uses it.
+flowchart TD
+  A[Add the new field, keep the old one] --> B[Tell everyone, with a date]
+  B --> C{Is the old one still used?}
+  C -->|yes| D[Write to those people]
+  D --> C
+  C -->|no| E[Remove it]
+  class E done
+```
+
+If you must break things, put a version in the address: `/v2/orders`. Then you maintain two APIs, so do it seldom. **Measure** who still uses what. Without numbers, you'll never dare to remove anything.
+
+## The rest of the checklist
+
+- **Login:** a token in the `Authorization` header. Never in the address, which ends up in logs.
+- **May they?** Check for each thing: `/orders/8` may belong to someone else. Forgetting this is the most common serious hole in APIs. See [API security](/learn/system-design/api-security).
+- **Limits:** a maximum page size, a maximum body size, and [rate limits](/learn/system-design/rate-limiting) with `429` and `Retry-After`.
+- **Times** in UTC, like `2026-12-28T10:00:00Z`. **Money** as whole paise, or as text, never as a decimal number that rounds.
+- **Compression** with gzip or Brotli: JSON shrinks to a fifth or less.
+
+<Trade gains="REST gives you" costs="And costs" gain={["Everyone knows it, and every tool speaks it", "Caching that browsers and CDNs already understand", "Easy to try with curl"]} cost={["Often too much data, or too many calls for one screen", "No built-in description. Write one with OpenAPI", "Text is bigger and slower than binary formats"]} />
+
+<Fit yes={["Public APIs, and anything other companies use", "Data that looks like things you can list, open and change", "When caching matters"]} no={["Many small calls between your own services: look at [gRPC](/learn/system-design/graphql-and-grpc)", "One screen needs data from ten places: look at GraphQL or a [backend for the frontend](/learn/system-design/api-gateways)", "The server has to speak first: look at [WebSockets](/learn/system-design/realtime)"]} />
+
+## Interview questions
+
+<Check q="PUT or PATCH?">
+PUT replaces the whole thing with what you send, so a missing field is emptied. PATCH changes only what you mention. PUT is always idempotent. PATCH depends: "set the price to 5" is, "add 5 to the price" isn't.
+</Check>
+<Check q="Why is offset pagination slow on far pages, even with an index?">
+The index helps with the order, but the database still has to walk over every skipped entry to count them. A cursor turns "skip a million" into "start here".
+</Check>
+<Check q="A partner says your new field broke their app. Whose fault is it?">
+Strictly, theirs: clients should ignore what they don't know. In practice, it's your partner and your problem. Say it in the docs, add an unknown field in the test system on purpose, and announce changes.
+</Check>
+
+## Try it yourself
+
+1. Insert order 101 between two calls, once with offsets and once with cursors. Which one shows a row twice?
+2. Design the API for borrowing books in a library: at least six calls, with status codes for "already borrowed" and "too many books".

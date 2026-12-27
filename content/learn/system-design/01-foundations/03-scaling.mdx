@@ -1,0 +1,150 @@
+---
+title: Scaling, up and out
+summary: A bigger machine or more machines, and why the second one starts with forgetting things.
+goals: ["Choose between scaling up and scaling out for a real case", "Make an app stateless, so any server can answer any request", "Know which part refuses to scale out, and why"]
+needs: [requirements]
+cover: { viz: capacity/autoscale, step: 5 }
+checked: 2026-12-28
+takeaways: ["Scaling up is simple and has an end. Scaling out has no end and isn't simple.", "A stateless server keeps nothing that the next request needs. That's what makes servers replaceable.", "State doesn't disappear. You move it to a place built for it."]
+related: [cloud/virtual-machines, sharding, proxies-and-load-balancers]
+sources: [["The Twelve-Factor App: Processes", "https://12factor.net/processes"], ["PostgreSQL: Row Locks and concurrency", "https://www.postgresql.org/docs/current/explicit-locking.html"], ["Amdahl's law, original 1967 paper", "https://dl.acm.org/doi/10.1145/1465482.1465560"]]
+---
+Monday morning. Your app runs on one server with 4 processor cores. All four are at 95%. Pages take 6 seconds, and the graph says that traffic will double by Christmas.
+
+You have two ways out. Rent a **bigger** machine, or rent **more** machines.
+
+<Note title="Think of it like this">
+A shop with one cashier gets a long queue. You can hire a faster cashier, but there's a limit to how fast hands can move. Or you can open a second till. That works for ever, but now you need someone to send people to the shorter queue, and the two cashiers can't share one drawer of change.
+</Note>
+
+## Up or out
+
+**Scaling up** (vertical): the same machine, with more cores, memory and faster disks. You change nothing in your code.
+
+**Scaling out** (horizontal): more machines of the same kind, with a [load balancer](/learn/system-design/proxies-and-load-balancers) in front.
+
+```mermaid Before and after. The database is still one machine.
+flowchart TD
+  subgraph S1 [Scaled up]
+    U1[Users] --> B1[One big server]
+    B1 --> D1[(Database)]
+  end
+  subgraph S2 [Scaled out]
+    U2[Users] --> LB[Load balancer]
+    LB --> A1[Server 1]
+    LB --> A2[Server 2]
+    LB --> A3[Server 3]
+    A1 --> D2[(Database)]
+    A2 --> D2
+    A3 --> D2
+  end
+  class D1,D2 look
+```
+
+| | Up | Out |
+|---|---|---|
+| Work for you | Restart on a bigger machine | The app must allow it, plus a load balancer |
+| Limit | The biggest machine you can rent | Very high, but the database comes first |
+| If a machine dies | Everything is down | The others go on |
+| Price | The biggest machines cost extra per core | Many small ones, plus the work of running them |
+| Good for | Databases, quick relief, small teams | Web servers, workers |
+
+**Start by scaling up.** It's not a failure of engineering. One modern server can have over a hundred cores and more than a terabyte of memory, and many successful businesses fit on it. Scale out when you want to survive a dead machine, when load changes a lot during the day, or when the next size up is silly money.
+
+## The thing that stops you
+
+You add a second server. Now some customers say that they get logged out all the time, but only sometimes.
+
+The first server keeps logins in its own memory. When the load balancer sends the next request to the second server, that one has never heard of them.
+
+```mermaid A stateful server. The second request goes to a server that doesn't know you.
+sequenceDiagram
+  participant B as Browser
+  participant S1 as Server 1
+  participant S2 as Server 2
+  B->>S1: log in
+  Note over S1: keeps the session in memory
+  S1-->>B: hello Asha
+  B->>S2: show my orders
+  Note over S2: never met Asha
+  S2-->>B: please log in
+```
+
+A server that keeps something the next request needs is **stateful**. One that keeps nothing is **stateless**, and any copy can answer any request.
+
+The fix isn't to have no state. It's to put state **somewhere shared**:
+
+- Sessions go into Redis or the database, or into a signed cookie that the browser carries.
+- Uploaded files go to [object storage](/learn/cloud/object-storage), not the local disk.
+- Timed jobs go to a queue, not a timer in the process. With three servers, that timer would run three times.
+
+```python
+class StatefulServer:
+    def __init__(self):
+        self.sessions = {}                       # lives and dies with this server
+    def login(self, token, user):
+        self.sessions[token] = user
+    def orders(self, token):
+        user = self.sessions.get(token)
+        return f"orders of {user}" if user else "please log in"
+
+class StatelessServer(StatefulServer):
+    def __init__(self, shared):
+        self.sessions = shared                   # Redis, in real life
+
+def visit(servers):
+    """Log in on the first server, then let the load balancer pick the next one."""
+    servers[0].login("t1", "Asha")
+    return [s.orders("t1") for s in servers]
+```
+
+`visit` with two stateful servers gives `["orders of Asha", "please log in"]`. With two stateless ones that share a store, both answer. In Django the same change is one setting, `SESSION_ENGINE`, pointed at the cache or database instead of a local file.
+
+Now servers are **replaceable**. One dies, nobody notices. Traffic doubles, you start three more. You deploy by adding new ones and removing old ones. Almost everything nice about running systems starts here.
+
+<Viz name="capacity/autoscale" />
+
+<Note kind="trap" title="Common mistake: sticky sessions as a cure">
+A load balancer can send each user to the same server every time. It hides the problem. When that server dies, all its users are logged out, and a server with many busy users stays overloaded while the next one is idle. Use it for things that need it, like [WebSockets](/learn/system-design/realtime), not to avoid moving state out.
+</Note>
+
+## Where does it stop?
+
+Ten app servers now send ten times the queries to **one** database. You haven't removed the limit. You've moved it to the one part that is all state.
+
+A second limit is less obvious. If 5% of the work can only be done by one worker at a time (a lock, one busy row), then even with endless servers you never get more than **20 times** faster:
+
+```python
+def speedup(servers, serial):
+    """Amdahl's law. serial is the share of work that can't be split."""
+    return 1 / (serial + (1 - serial) / servers)
+```
+
+`speedup(10, 0.05)` is 6.9, and `speedup(1000, 0.05)` is 19.6. So before you add servers, look for the lock.
+
+The usual order for growing the database: better [indexes](/learn/system-design/indexes) and queries, then a bigger machine, then a [cache](/learn/system-design/cache-patterns), then [read replicas](/learn/system-design/replication), and [sharding](/learn/system-design/sharding) only when nothing else is left. Each step is harder to undo than the one before.
+
+## Costs you don't see at first
+
+<Trade gain={["Survives a dead machine", "Grows and shrinks with the traffic", "Deploy without downtime"]} cost={["Logs are on ten machines, so you need to collect them", "Two servers can do the same thing at once: new kinds of bugs", "A network call where there used to be a function call"]} />
+
+On **security**: every server must hold the same secrets, so keep them in a [secrets manager](/learn/system-design/encryption-and-secrets), not on disk. And your shared session store now holds the keys to every account. Don't let it be reached from the internet.
+
+<Fit yes={["Out: web servers and workers that keep no state", "Out: traffic with big peaks", "Up: databases, and anything small that works today"]} no={["Out: one slow query is the real problem. Ten servers will only run it ten times", "Up: you need to survive the loss of a machine"]} />
+
+## Interview questions
+
+<Check q="You added five servers and the site didn't get faster. Why?">
+Something they share is the limit: a database, a lock, an outside API. Look at what the servers are **doing**. If their processors are idle while requests are slow, they're waiting for something else.
+</Check>
+<Check q="Is a JWT stateless? What does that cost?">
+Yes, the server needs no lookup. But then you can't take it back before it expires. Logging out everywhere needs a list of cancelled tokens, which is state again. See [OAuth and JWT](/learn/system-design/oauth-and-jwt).
+</Check>
+<Check q="Why are databases harder to scale out than web servers?">
+Two web servers never need to agree about anything. Two copies of a database must agree about every change, and talking takes time and can fail.
+</Check>
+
+## Try it yourself
+
+1. Search a project of yours for state: global dictionaries, files written to local disk, timers. For each, decide where it should live if you ran three copies.
+2. Start two copies of a small web app behind nginx. Log in, and reload until you see the bug from the diagram. Then move sessions to Redis and watch it go away.

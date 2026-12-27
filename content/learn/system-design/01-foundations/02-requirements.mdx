@@ -1,0 +1,129 @@
+---
+title: Requirements
+summary: What the system must do, how well it must do it, and why "fast" is not a requirement.
+goals: ["Separate what a system does from how well it does it", "Turn vague wishes into numbers you can test", "See how one number changes a whole design"]
+needs: [what-is-system-design]
+icon: box
+checked: 2026-12-28
+takeaways: ["Functional requirements say what it does. Non-functional ones say how well.", "A requirement without a number can't be tested, so nobody can say whether you met it.", "Non-functional requirements shape the architecture far more than features do."]
+related: [reliability, latency-and-throughput, slos]
+sources: [["ISO/IEC 25010 quality model, overview", "https://iso25000.com/index.php/en/iso-25000-standards/iso-25010"], ["Google SRE Book: Service Level Objectives", "https://sre.google/sre-book/service-level-objectives/"]]
+---
+Your manager says: "Build a page where customers can book a repair visit. It should be fast and never go down."
+
+You build it. In the demo, everyone nods. Then it turns out that two customers can book the same technician at 10:00, that the call centre needs to book for people too, and that "never down" was meant for office hours only, while you spent three weeks on a second data centre.
+
+Nobody was careless. The questions just came too late.
+
+<Note title="Think of it like this">
+"Build me a bridge" isn't enough for an engineer. For walkers or for trucks? How many at once? How strong is the wind? Two bridges that both "get you across" can cost a hundred times more or less, and the difference is entirely in those answers.
+</Note>
+
+## Two kinds
+
+**Functional requirements** are what it does. You can write each as "a user can …".
+
+- A customer can see free times and book one.
+- A technician can see today's visits.
+- The call centre can book for a customer.
+
+**Non-functional requirements** are how well it does it. They're often forgotten, because nobody asks for them until they're missing.
+
+| Quality | Vague | Testable |
+|---|---|---|
+| Speed | "Fast" | 95 of 100 bookings answered within 300 ms |
+| Availability | "Never down" | Works 99.9% of the time from 8:00 to 20:00 |
+| Correctness | "Reliable" | A technician is never booked twice for one time |
+| Durability | "Safe" | At most 5 minutes of bookings lost in a disaster |
+| Scale | "Lots of users" | 500 bookings a minute on the busiest day |
+| Security | "Secure" | A customer can only see their own visits |
+
+A good test: could two people disagree about whether you met it? If yes, it isn't finished.
+
+## Why the second kind decides the design
+
+Features tell you which screens to build. Qualities tell you which **boxes and arrows** you need. The same feature, with different numbers, becomes a different system:
+
+```mermaid One feature, "show free times". The numbers pick the design.
+flowchart TD
+  A{How many look at once?} -->|50| B[One server]
+  A -->|50,000| C{May it be old?}
+  C -->|yes| D[Cache the list]
+  C -->|no| E[Many read copies]
+  class B done
+  class D done
+  class E done
+```
+
+Follow the right side. With 50,000 people looking, one database can't answer them all. If the list may be a minute old, a cache solves it cheaply. If not, you need something much harder. **One question to the customer saved you months of work.** So ask it.
+
+Here is a trick that helps with "may it be old?". Showing old data and **acting** on old data are different. A free slot on the screen may be a minute old, as long as the booking itself is checked against the real data.
+
+## From wish to number
+
+Ask three questions for each vague word.
+
+1. **For whom, and when?** "Fast" for the customer at home, or for a nightly report?
+2. **What happens if we miss it?** Someone waits, someone complains, someone is hurt, money is lost?
+3. **What's it like today?** If the current page takes 4 seconds, 1 second is a success.
+
+Then write it as something a machine can check:
+
+```python
+import math
+
+def percentile(times, p):
+    """The time that p out of 100 requests stay under."""
+    ordered = sorted(times)
+    return ordered[max(0, math.ceil(len(ordered) * p / 100) - 1)]
+
+REQUIREMENTS = {
+    "95% of bookings within 300 ms": lambda m: percentile(m["times"], 95) <= 300,
+    "at most 1 in 1,000 fails":      lambda m: m["failed"] / m["total"] <= 0.001,
+    "nobody is booked twice":        lambda m: m["double_bookings"] == 0,
+}
+
+def check(measured):
+    """Returns the requirements that were missed."""
+    return [name for name, ok in REQUIREMENTS.items() if not ok(measured)]
+```
+
+Now "is it good enough?" has an answer that doesn't depend on who shouts loudest. Teams call such targets [service level objectives](/learn/system-design/slos).
+
+## You can't have everything
+
+Requirements fight each other. If a customer wants all of these, your job is to say so early:
+
+| If you want more of this | It usually costs this |
+|---|---|
+| Availability | Money, and copies that may differ |
+| Strict correctness | Speed, and sometimes availability |
+| Security | Comfort for the user |
+| Features quickly | Everything on this list |
+
+So **rank** them. "If the network between our two sites is cut, should we stop taking bookings, or risk a double one?" That's a business question. It has a different answer for a hairdresser and for an operating theatre. [CAP](/learn/system-design/cap-and-pacelc) explains why you can't avoid it.
+
+<Note kind="trap" title="Common mistake: 99.999% because it sounds good">
+Each extra nine costs roughly ten times as much effort. 99.9% allows about 43 minutes of trouble in 30 days. 99.999% allows 26 seconds, so no human can react in time and everything must repair itself. If your users' own Wi-Fi fails more often than that, they'll never notice what you paid for.
+</Note>
+
+<Trade gains="Writing requirements down gives you" costs="And it costs" gain={["Arguments now, on paper, instead of later, in code", "A clear moment to stop", "A reason for every box you draw"]} cost={["Time before the first line of code", "False certainty: early numbers are guesses", "It must be revisited. Requirements change when people see the first version"]} />
+
+<Fit yes={["Always, even if it's five lines in a message", "Before choosing a database or a cloud", "At the start of any design interview"]} no={["Don't write 60 pages for a prototype", "Don't invent numbers. \"We don't know yet, so we'll measure\" is a good answer"]} />
+
+## Interview questions
+
+<Check q="Is 'users must log in' functional or non-functional?">
+Functional: it's something the system does. "Passwords can't be read even if the database is stolen" is non-functional: it's how well.
+</Check>
+<Check q="The interviewer says the system must be highly available, consistent and cheap. What do you do?">
+Ask which one wins when they conflict, with a concrete case. "If two sites can't talk, do we refuse the order or risk selling the same item twice?" Then design for that order of importance and say what the others lose.
+</Check>
+<Check q="Which non-functional requirements would you ask about first?">
+How many users and requests, how fast it must be, how much downtime or lost data is acceptable, and whether slightly old data is fine. These four change the architecture the most.
+</Check>
+
+## Try it yourself
+
+1. Write five functional and five non-functional requirements for a food delivery app. Give each non-functional one a number. Then swap with a friend and look for words you could argue about.
+2. For each number, write what you'd build differently if it were ten times stricter.

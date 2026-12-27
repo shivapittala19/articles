@@ -28,7 +28,7 @@ export function solve(asks: Ask[], steps: Step[], values: number[]) {
     const at = (w: string) => { if (!(w in known)) throw new Error(`${id}: "${w}" isn't defined yet`); return known[w]; };
     if (/[^\w\s.+\-*/()]/.test(sum)) throw new Error(`${id}: can't read "${sum}"`);
     const value = short(Function(`return (${sum.replace(/[a-zA-Z_]\w*/g, (w) => `(${at(w)})`)})`)() as number);
-    const shown = sum.replace(/[a-zA-Z_]\w*/g, (w) => write(known[w], units[w].startsWith("bytes") ? units[w] : "")).replace(/\b(86400|2592000|31536000)\b/g, (d) => (+d).toLocaleString("en-US")).replace(/\s*\*\s*/g, " × ").replace(/(\S)\s*\/\s*(?=[\d(])/g, "$1 ÷ ").replace(/\s*\+\s*/g, " + ");
+    const shown = sum.replace(/[a-zA-Z_]\w*/g, (w) => write(known[w], units[w].startsWith("bytes") ? units[w] : "")).replace(/\b\d{5,}\b/g, (d) => (+d).toLocaleString("en-US")).replace(/\s*\*\s*/g, " × ").replace(/(\S)\s*\/\s*(?=[\d(])/g, "$1 ÷ ").replace(/\s*\+\s*/g, " + ");
     known[id] = value; units[id] = unit;
     return { id, value, shown, text: write(value, unit) };
   });

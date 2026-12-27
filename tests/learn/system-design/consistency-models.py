@@ -1,0 +1,5 @@
+p, r = Copy(), Copy()
+me, you = Session(p, [r]), Session(p, [r])
+me.write("bio", "hi")
+assert me.read("bio") == ("hi", "primary") and you.read("bio") == (None, "replica")
+r.apply(1, "bio", "hi"); assert me.read("bio") == ("hi", "replica")

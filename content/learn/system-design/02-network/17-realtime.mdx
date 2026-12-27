@@ -1,0 +1,159 @@
+---
+title: "Real time: polling, SSE and WebSockets"
+summary: Three ways to let the server speak first, and how to keep a million connections open.
+goals: ["Choose between polling, long polling, SSE and WebSockets", "Handle a dropped connection without losing messages", "Grow from one real-time server to many"]
+needs: [http-and-tls, scaling]
+icon: bell
+checked: 2026-12-28
+takeaways: ["HTTP lets only the client start. These are the ways around it.", "One direction: SSE. Both directions, often: WebSocket. Seldom: just ask every minute.", "Connections will drop. Give every message a number, so the client can say what it saw last."]
+related: [chat, webhooks, multiplayer-game, notifications]
+sources: [["RFC 6455: The WebSocket Protocol", "https://www.rfc-editor.org/rfc/rfc6455"], ["HTML Standard: Server-sent events", "https://html.spec.whatwg.org/multipage/server-sent-events.html"], ["WhatsApp: 1 million is so 2011", "https://blog.whatsapp.com/1-million-is-so-2011"], ["Redis: Pub/Sub", "https://redis.io/docs/latest/develop/pubsub/"]]
+---
+Your friend sends "I'm outside". Your phone should buzz **now**. But HTTP is a language of questions and answers. The server knows something new and isn't allowed to say it until you ask.
+
+So how does a chat work? Or a cricket score that changes by itself?
+
+<Note title="Think of it like this">
+You're waiting for a parcel. **Polling**: you walk to the door every minute and look. **Long polling**: you stand at the door until someone comes, take the parcel, and stand there again. **SSE**: a loudspeaker from the post office into your room. It speaks, you listen. **WebSocket**: an open phone line. Both of you can speak at any time.
+</Note>
+
+## The four ways
+
+```mermaid Polling asks and asks. Most answers are "nothing new".
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: anything new?
+  S-->>C: no
+  C->>S: anything new?
+  S-->>C: no
+  C->>S: anything new?
+  S-->>C: yes, one message
+```
+
+```mermaid Long polling: the server holds the question until it has an answer.
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: anything new?
+  Note over S: waits up to 30 s
+  S-->>C: yes, one message
+  C->>S: anything new?
+  Note over S: waits again
+```
+
+```mermaid WebSocket: a normal request turns into an open line for both.
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: GET, Upgrade: websocket
+  S-->>C: 101 Switching Protocols
+  C->>S: hello
+  S-->>C: message
+  S-->>C: message
+  C->>S: typing…
+```
+
+| | Polling | Long polling | SSE | WebSocket |
+|---|---|---|---|---|
+| Direction | Client asks | Client asks | Server to client | Both |
+| Delay | Up to the interval | Small | Small | Smallest |
+| Reconnects by itself | – | You build it | Yes, built in | You build it |
+| Works through old proxies | Yes | Yes | Mostly | Sometimes blocked |
+| Data | Anything | Anything | Text | Text and binary |
+| Good for | A status page | Old networks | Scores, news, progress, AI answers | Chat, games, editing together |
+
+## Is polling really so bad?
+
+100,000 people, one question every 5 seconds: 20,000 requests a second to say "no". But 200 people who look at a report, once a minute, is 3 requests a second. That's nothing, and there's no connection to look after. **Polling is fine more often than people admit.**
+
+## SSE: the underrated one
+
+One normal HTTP answer that never ends. The server writes lines, and the browser gives you events:
+
+```py
+# Django 5, running under an ASGI server such as uvicorn
+from django.http import StreamingHttpResponse
+
+async def scores(request):
+    last = int(request.headers.get("Last-Event-ID", 0))    # what this browser saw last
+    async def stream():
+        async for event in events_after(last):             # your own source
+            yield f"id: {event.id}\ndata: {event.json}\n\n"
+    return StreamingHttpResponse(stream(), content_type="text/event-stream")
+```
+
+In the browser: `new EventSource("/scores").onmessage = e => show(e.data)`. If the line drops, the browser connects again **by itself** and sends the last id it saw, so you can fill the gap. With HTTP/1.1, a browser allows only about 6 such connections for each site, counted over all tabs. With HTTP/2 that limit practically disappears.
+
+## Connections drop. Plan for it
+
+A lift, a tunnel, a deploy. What happened in the 20 seconds without a connection? If you only push to whoever is connected **right now**, those messages are lost.
+
+So give each message a rising number, keep the recent ones, and let the client say where it stopped:
+
+```python
+class Room:
+    """Every message has a number. A client that comes back asks for what it missed."""
+    def __init__(self):
+        self.log, self.online = [], {}
+    def send(self, text):
+        self.log.append(text)
+        for inbox in self.online.values():
+            inbox.append((len(self.log), text))
+    def connect(self, who, last_seen=0):
+        inbox = self.online[who] = []
+        inbox.extend((n, t) for n, t in enumerate(self.log, 1) if n > last_seen)
+        return inbox
+    def drop(self, who):
+        self.online.pop(who, None)
+```
+
+Also send a small **ping** every 30 seconds or so. A phone that lost its network doesn't say goodbye, and many proxies cut a line that's silent for a minute.
+
+When the server restarts, all its clients reconnect at the same second. Let them wait a [random time](/learn/system-design/retries) first.
+
+## More than one server
+
+Asha is connected to server 1, Ravi to server 2. Asha writes to Ravi. Server 1 doesn't have his line.
+
+```mermaid Servers pass messages to each other through a shared channel.
+flowchart TD
+  A[Asha] <--> S1[Server 1]
+  R[Ravi] <--> S2[Server 2]
+  S1 -->|publish| P[Redis Pub/Sub]
+  P -->|room 7| S2
+  P -->|room 7| S1
+  S1 --> D[(Messages)]
+  class P look
+```
+
+Every server subscribes to the rooms its users are in. Server 1 saves the message, publishes it to `room 7`, and server 2 pushes it to Ravi. Django Channels calls this the **channel layer**. Redis Pub/Sub forgets a message at once, whether anybody heard it or not, so the database stays the truth and the number from above fills any gap.
+
+### How many on one machine?
+
+An idle connection costs memory, not processor time: often 10 to 50 KB with everything around it. A million at 20 KB is 20 GB. The operating system needs higher limits for open files. It's been possible for long: in 2012 WhatsApp showed [over 2 million](https://blog.whatsapp.com/1-million-is-so-2011) connections on one server. What wears a server out is **sending**. One message to a room of 100,000 is 100,000 sends.
+
+<Note kind="trap" title="Common mistake: checking rights only once">
+A WebSocket is checked once, when it opens. Three hours later the user is removed from the group, and the line is still open. Check permission when something is **sent**, close lines when rights change, and check the `Origin` header at the start. Browsers don't stop other sites from opening a WebSocket to you.
+</Note>
+
+<Trade gains="An open line gives you" costs="And costs" gain={["News within milliseconds", "No empty questions", "The server decides when to speak"]} cost={["Servers that hold state, so deploys and balancing get harder", "Your own reconnecting, numbering and pinging", "Load balancer and proxy timeouts to set"]} />
+
+<Fit yes={["SSE: progress bars, live scores, notifications, streamed text", "WebSocket: chat, games, shared editing, trading screens", "Polling: a few users, or news that may be a minute old"]} no={["WebSocket for something that changes once an hour", "Any of them to reach a phone with a closed app. That needs [push notifications](/learn/system-design/notifications)"]} />
+
+## Interview questions
+
+<Check q="SSE or WebSocket for a live cricket score?">
+SSE. Only the server speaks, it reconnects by itself, it's normal HTTP and passes through a CDN. WebSocket would work and bring more to look after.
+</Check>
+<Check q="How do you deploy a new version without cutting 50,000 connections at once?">
+Take servers out one by one. Tell each client to reconnect, spread over a few minutes, and stop when the server is empty. Clients come back with the last number they saw, so nothing is lost.
+</Check>
+<Check q="Why do load balancers matter more with WebSockets?">
+Connections live for hours. If you add a server, it stays empty, because nobody reconnects. Balance by number of open connections, and move some clients on purpose.
+</Check>
+
+## Try it yourself
+
+1. In `Room`, let a client drop, send three messages and connect again with its last number. Then try without the number.
+2. Open a chat app in your browser, find the WebSocket in the network tab and watch the messages. Can you find the pings?
