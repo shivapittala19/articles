@@ -1,0 +1,137 @@
+---
+title: "Several regions: global traffic, geo-partitioning and active-active"
+summary: Close to every user and safe from losing a city. And why the hard part is always the data.
+goals: ["Send users to the right region", "Compare active-passive, active-active and geo-partitioned", "Say what each does with writes, and with a cut between regions"]
+needs: [replication, cap-and-pacelc, eventual-consistency]
+cover: { viz: zones/disaster, step: 2 }
+checked: 2026-12-28
+takeaways: ["Most products need several zones, not several regions.", "Reading everywhere is easy. Writing everywhere means conflicts, or waiting.", "Give every piece of data a home region, and most of the difficulty is gone."]
+related: [distributed-databases, high-availability, cloud/disaster-recovery, cost]
+sources: [["AWS: Disaster recovery options in the cloud", "https://docs.aws.amazon.com/whitepapers/latest/disaster-recovery-workloads-on-aws/disaster-recovery-options-in-the-cloud.html"], ["Google Cloud: Architecture framework, reliability", "https://cloud.google.com/architecture/framework/reliability"], ["CockroachDB: Multi-region capabilities", "https://www.cockroachlabs.com/docs/stable/multiregion-overview"], ["Cloudflare: What is anycast?", "https://www.cloudflare.com/learning/cdn/glossary/anycast-network/"]]
+---
+Your servers are in Mumbai. In Bengaluru a page takes 200 ms. In São Paulo it takes 1.8 seconds, because each of its six round trips takes 300 ms. And if Mumbai has a really bad day, you have no business at all.
+
+So: a second region. Sounds simple. Then the first question comes: Asha changes her address in Mumbai. When does São Paulo know? And what if she changes it in **both**?
+
+<Note title="Think of it like this">
+A company with two offices on two continents. **One boss, one deputy**: the deputy gets copies of everything and waits. **Two equal bosses**: quick decisions everywhere, and now and then they decide opposite things. **Each boss has their own customers**: both decide at once, and never argue. The third one is hard to beat.
+</Note>
+
+## First: do you need it?
+
+Three zones in one region survive the loss of a building, with 1 ms between them. That's enough for most. Go to a second region for one of these reasons, and know which:
+
+1. **Distance**: users far away. Often a [CDN](/learn/system-design/http-and-cdn-caching) solves 80% of it.
+2. **Disaster**: a whole region may fail.
+3. **Law**: this data must stay in that country.
+
+## Sending people there
+
+| Way | How | Reacts to a failure in |
+|---|---|---|
+| **DNS** | Different answer by place of the asker | Minutes, because [answers are kept](/learn/system-design/request-journey) |
+| **Anycast** | The same address is announced from many places. The network finds the nearest | Seconds |
+| **Global load balancer** | Anycast at the edge, then through the provider's own network to a healthy region | Seconds |
+
+The global balancer also ends TLS close to the user. So the handshake takes 20 ms and not 300, even if the app is still in Mumbai.
+
+```python
+def choose_region(latency_ms, healthy, load, limit=0.8):
+    """The nearest region that is up and not too full."""
+    options = [r for r in sorted(latency_ms, key=latency_ms.get) if healthy[r]]
+    return next((r for r in options if load[r] < limit), options[0] if options else None)
+```
+
+Note the `limit`. If Mumbai fails and everybody goes to Singapore, it gets twice its load. If it wasn't prepared, it's the next to go. So with two regions, each must be able to carry **everything**.
+
+## Three shapes
+
+```mermaid Active-passive: one works, the other copies and waits.
+flowchart TD
+  U[Everyone] --> A[Mumbai: app and primary]
+  A -.->|copy, a second behind| B[Singapore: replica, ready]
+  class A done
+  class B extra
+```
+
+```mermaid Geo-partitioned: both work, each for its own customers.
+flowchart TD
+  I[Customers from India] --> A[Mumbai]
+  E[Customers from Europe] --> B[Frankfurt]
+  A -.->|copy| B
+  B -.->|copy| A
+  class A,B done
+```
+
+| | Active-passive | Active-active, all write everything | Geo-partitioned |
+|---|---|---|---|
+| Speed far away | Slow | Fast | Fast at home |
+| Conflicts | None | **Yes** | None |
+| Losing a region | Switch over, lose seconds of data | The other goes on | Its customers move over |
+| Machines doing nothing | Half | None | None |
+| Difficulty | Medium | Very high | Medium |
+
+**Active-active** is what many want and few need. Two people change the same thing in two regions. You need [rules for conflicts](/learn/system-design/eventual-consistency), or a database that **asks the other region** on each write, for 100 ms or more. See [distributed databases](/learn/system-design/distributed-databases).
+
+**Geo-partitioning** gives each customer a **home**. Writing happens only there. Reading works from a nearby copy. Asha lives in Mumbai. If she's travelling in Berlin, her writes take 150 ms longer. She'll survive that.
+
+```python
+class Geo:
+    def __init__(self, home):
+        self.home = home                                   # customer -> region
+        self.data = {r: {} for r in set(home.values())}
+    def write(self, customer, value, region):
+        """Goes to the home region, wherever the request came in."""
+        h = self.home[customer]
+        self.data[h][customer] = value
+        return "local" if h == region else f"sent on to {h}"
+    def read(self, customer, region):
+        """From here, if there's a copy. It may be a moment old."""
+        return self.data[region].get(customer)
+    def copy(self):
+        for customer, h in self.home.items():
+            if customer in self.data[h]:
+                for r in self.data:
+                    self.data[r][customer] = self.data[h][customer]
+```
+
+What belongs to nobody (product list, exchange rates) is written in one place and copied everywhere. What everybody shares and must be exact (unique usernames, the last 100 tickets) needs one region that decides. Make that list early. It's usually short.
+
+## When the line between them is cut
+
+You can't get around [CAP](/learn/system-design/cap-and-pacelc). With geo-partitioning it's mild: each region goes on for its own customers, and only travellers have a problem. With active-active, both go on and must merge later. With a waiting database, the smaller side stops.
+
+## Switching over
+
+Is it better to switch automatically? For **traffic without data**: yes. For the **primary database**: mostly let a person decide, with one button. A wrong switch between regions costs more than ten minutes of waiting. Remember [GitHub in 2018](/learn/system-design/replication).
+
+And practise. A region that has never carried the load won't do it for the first time in an emergency. Teams with active-active have one advantage here: their "emergency" is normal operation, all day.
+
+<Note kind="trap" title="Common mistake: two regions, one hidden heart">
+Everything runs twice. But login asks a service that exists only in Mumbai. Or the DNS, the container images, the secrets come from there. The region fails, and the "independent" second one stands still. Find these threads by **really cutting** the connection in a test.
+</Note>
+
+**Costs:** twice the machines, and traffic between regions, which clouds charge for by the GB. A chatty service across an ocean is slow **and** expensive.
+
+**Security and law:** a copy in another country can be forbidden. Then geo-partitioning isn't an option but a duty, and backups and logs count too.
+
+<Trade gain={["Fast for people everywhere", "Survives the loss of a region", "Data where the law wants it"]} cost={["Double cost, at least", "Old copies or slow writes", "Everything must be built, tested and understood twice"]} />
+
+<Fit yes={["Active-passive: disasters, one market", "Geo-partitioned: customers in several parts of the world", "Active-active: data that merges well, like carts, or very high demands"]} no={["You haven't got several zones yet. Start there", "Nobody has worked out what an hour of downtime costs"]} />
+
+## Interview questions
+
+<Check q="Your users are in India and Brazil, your servers in Mumbai. What's the cheapest improvement?">
+A CDN for files and public pages, and TLS ending near the user. Then fewer round trips for each page. After that, a read copy in Brazil. Only then think about writing there.
+</Check>
+<Check q="Why is active-active hard?">
+Because of the data. Two regions can accept contradicting changes at the same time. You either pay with waiting on each write, or with rules for conflicts, or you make sure that nobody changes the same thing in two places.
+</Check>
+<Check q="What load may each of two active regions have in normal times?">
+At most half of what it can carry, or it can't take over from the other. With three regions, two thirds.
+</Check>
+
+## Try it yourself
+
+1. Use `choose_region` for a user in Delhi: Mumbai is down, Singapore is at 90%. What happens, and is that what you want?
+2. List the data of an app and give each piece a home: customer, region, global, or "one place decides".

@@ -28,24 +28,24 @@ A wedding invitation by phone: you ring 80 people, and each may ask questions. O
 
 A good test is the name. `SendWelcomeMail` in an event stream is a command in disguise: the sender has decided what the other should do. `CustomerRegistered` leaves that to the listeners.
 
-```mermaid Before, the order service knew everybody. After, everybody knows the event.
+```mermaid Before: the order service knows everybody.
 flowchart TD
-  subgraph A [Calls]
-    O1[Orders] --> S1[Stock]
-    O1 --> M1[Mail]
-    O1 --> L1[Points]
-  end
-  subgraph B [Events]
-    O2[Orders] --> E[Order placed]
-    E --> S2[Stock]
-    E --> M2[Mail]
-    E --> L2[Points]
-  end
-  class O1 clash
+  O[Orders] --> S[Stock]
+  O --> M[Mail]
+  O --> L[Points]
+  class O clash
+```
+
+```mermaid After: everybody knows the event, and Orders knows nobody.
+flowchart TD
+  O[Orders] --> E[Order placed]
+  E --> S[Stock]
+  E --> M[Mail]
+  E --> L[Points]
   class E look
 ```
 
-On the left, a tenth service means changing Orders. On the right, it doesn't even notice.
+In the first, a tenth service means changing Orders. In the second, Orders doesn't even notice.
 
 ```python
 from collections import defaultdict

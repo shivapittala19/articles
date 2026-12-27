@@ -1,0 +1,159 @@
+---
+title: Layered, hexagonal and clean architecture
+summary: Which code may know about which. Three pictures of one idea.
+goals: ["Explain the dependency rule", "Separate business rules from Django, the database and the web", "Say when a simple CRUD app is better off without all this"]
+needs: [what-is-system-design]
+icon: box
+checked: 2026-12-28
+takeaways: ["Dependencies point inwards: rules know nothing about databases or the web.", "Ports are the holes your core offers. Adapters are what you plug in.", "It pays off where the rules are complicated, not where you only store forms."]
+related: [domain-driven-design, modular-monolith, data-modelling]
+sources: [["Alistair Cockburn: Hexagonal architecture", "https://alistair.cockburn.us/hexagonal-architecture"], ["Robert C. Martin: The Clean Architecture", "https://blog.cleancoder.com/uncle-bob/2012/08/13/the-clean-architecture.html"], ["Martin Fowler: PresentationDomainDataLayering", "https://martinfowler.com/bliki/PresentationDomainDataLayering.html"], ["Percival and Gregory: Architecture Patterns with Python", "https://www.cosmicpython.com/book/preface.html"]]
+---
+The rule "a refund over ₹5,000 needs a manager" lives in your code. Where? A bit in the web form, a bit in a Django model's `save()`, once more in a Celery task, and in an SQL query of the report.
+
+The limit changes to ₹10,000. You find three of the four places.
+
+<Note title="Think of it like this">
+A power socket. Your lamp doesn't know whether the electricity comes from a dam or a solar panel. The power station doesn't know what you plug in. Between them is a **shape** that both keep to. Your business rules should have such sockets: one for "store this", one for "tell the customer".
+</Note>
+
+## Three pictures
+
+**Layers.** The oldest: web on top, rules in the middle, database at the bottom. Each talks only to the one below. Easy and good. Its weak point: the rules know the database, so you can't test them without one.
+
+**Hexagonal** (ports and adapters). The rules are in the middle. All around are **ports**: interfaces that the core defines. Outside, **adapters** fit into them: PostgreSQL, an e-mail service, a web page, a test.
+
+**Clean architecture.** The same as rings: rules in the innermost, then use cases, then adapters, then frameworks. One law: **arrows only point inwards.**
+
+```mermaid The arrow from the database points inwards: it fits the port, not the other way round.
+flowchart TD
+  W[Django view] --> U[Use case: refund]
+  J[Celery task] --> U
+  U --> R[Rules]
+  U --> P{{Port: Orders}}
+  D[PostgreSQL] -.->|fits| P
+  T[Test] -.->|fits| P
+  class R done
+  class P look
+```
+
+How can the core use the database without knowing it? It says **what it needs** ("something with `get` and `save`"), and gets a fitting thing handed in at the start. This is called dependency inversion.
+
+## In Python
+
+```python
+from dataclasses import dataclass, field
+from typing import Protocol
+
+# --- the rules: no framework, no database, nothing to install ---
+class NotAllowed(Exception):
+    pass
+
+@dataclass
+class Order:
+    id: int
+    paid: int
+    refunded: int = 0
+
+    def refund(self, amount, by_manager):
+        if amount <= 0 or self.refunded + amount > self.paid:
+            raise NotAllowed("more than was paid")
+        if amount > 5_000 and not by_manager:
+            raise NotAllowed("needs a manager")
+        self.refunded += amount
+
+# --- the ports: what the use case needs from the world ---
+class Orders(Protocol):
+    def get(self, id: int) -> Order: ...
+    def save(self, order: Order) -> None: ...
+
+class Bank(Protocol):
+    def send_back(self, order_id: int, amount: int) -> None: ...
+
+# --- the use case: one thing a user wants ---
+@dataclass
+class RefundOrder:
+    orders: Orders
+    bank: Bank
+    def __call__(self, order_id, amount, by_manager=False):
+        order = self.orders.get(order_id)
+        order.refund(amount, by_manager)
+        self.orders.save(order)
+        self.bank.send_back(order_id, amount)
+
+# --- adapters for tests. The real ones use the Django ORM and an HTTP client ---
+@dataclass
+class OrdersInMemory:
+    data: dict = field(default_factory=dict)
+    def get(self, id): return self.data[id]
+    def save(self, order): self.data[order.id] = order
+
+@dataclass
+class BankThatRemembers:
+    sent: list = field(default_factory=list)
+    def send_back(self, order_id, amount): self.sent.append((order_id, amount))
+```
+
+The rule stands in **one** place and reads like the sentence of the business person. The test needs no server and takes a millisecond. And the Django view gets thin:
+
+```py
+def refund_view(request, order_id):
+    form = RefundForm(request.POST)
+    ...
+    try:
+        refund_order(order_id, form.cleaned_data["amount"], request.user.is_manager)
+    except NotAllowed as e:
+        return render(request, "refund.html", {"form": form, "error": str(e)})
+    return redirect("order", order_id)
+```
+
+(In real life, saving and sending back the money also needs an [outbox](/learn/system-design/outbox-and-cdc). The structure gives you one clear place for it.)
+
+## Is it worth it?
+
+Honest answer: often not. Django is made to join model, form and database closely. If your app shows a list, edits an entry and saves it, then ports and adapters mean four files where one was enough.
+
+| Your app | A good shape |
+|---|---|
+| Forms over tables | Plain Django. Models, forms, views |
+| Some rules | Plain Django, with rules in functions of their own (`services.py`) |
+| Many rules that change often: prices, insurance, tax | A core without a framework |
+| Several entrances: web, API, queue, import | Use cases, called from all |
+
+A good middle way for most: **put decisions into pure functions** and leave loading and saving outside. `price(basket, customer, date)` that only calculates can be tested in all cases, without any architecture.
+
+## How to notice that it's wrong
+
+- A test for a rule needs a database, a web server and two mocks.
+- The business rule imports `django.http`.
+- You change a column, and the web page breaks.
+- The other way round: to add a field you touch seven files, and six only pass it on.
+
+Tools such as `import-linter` check in the build that nobody breaks the direction of the arrows. A rule that nobody checks is gone after half a year.
+
+<Note kind="trap" title="Common mistake: interfaces for a change that never comes">
+"So that we can switch the database some day." In twenty years you'll switch perhaps once, and then the hard part is the data, not the interface. The real gain of ports is testing and clarity **today**. If you don't need that, don't build them.
+</Note>
+
+**Security** gains something: if each use case checks the rights itself, it doesn't matter through which door somebody came in. A check in the view alone is missing in the import job.
+
+<Trade gain={["Rules in one place, quick to test", "Web, queue and command line use the same core", "New technology touches only the edge"]} cost={["More files and more names", "Translating between layers", "Newcomers need an explanation"]} />
+
+<Fit yes={["The rules are the difficult part of your software", "It will live for years, and many work on it"]} no={["Prototypes, admin tools, simple CRUD", "To look professional"]} />
+
+## Interview questions
+
+<Check q="What's the dependency rule?">
+Code in the inside knows nothing of the outside. The rules don't import the web framework or the database. If they need something, they define an interface, and the outer layer fulfils it.
+</Check>
+<Check q="Hexagonal, clean, onion: what's the difference?">
+Mostly the drawing. All three put the business rules in the centre and let dependencies point inwards. Clean architecture names more rings, and hexagonal speaks about ports and adapters.
+</Check>
+<Check q="Where does a database transaction belong?">
+Around the use case, since that's the unit that must happen completely or not at all. Not in the rules, and not in the adapter for a single table.
+</Check>
+
+## Try it yourself
+
+1. Write three tests for `RefundOrder` with the two adapters from memory: allowed, too much, needs a manager.
+2. Find one rule in your project that's written down in more than one place. Move it into a single function.

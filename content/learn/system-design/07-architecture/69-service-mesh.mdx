@@ -1,0 +1,134 @@
+---
+title: Service discovery, sidecars and the service mesh
+summary: How services find each other when addresses change every hour, and where retries, encryption and tracing should live.
+goals: ["Compare client-side, server-side and DNS discovery", "Explain sidecar and ambassador", "Decide whether a mesh is worth its weight"]
+needs: [proxies-and-load-balancers, monolith-or-microservices, failure-detection]
+icon: split
+checked: 2026-12-28
+takeaways: ["Never write down addresses. Ask for a name, and let something keep the list.", "A sidecar is a helper process next to your program that takes care of the network.", "A mesh puts one next to every service, or on every machine. Useful with many services, too much for five."]
+related: [api-gateways, encryption-and-secrets, observability, circuit-breakers]
+sources: [["Kubernetes: Service", "https://kubernetes.io/docs/concepts/services-networking/service/"], ["Kubernetes: Sidecar containers", "https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/"], ["Istio: Ambient mode overview", "https://istio.io/latest/docs/ambient/overview/"], ["Azure Architecture: Sidecar pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/sidecar"], ["Azure Architecture: Ambassador pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/ambassador"]]
+---
+In your settings it says `STOCK_URL = "http://10.0.3.17:8000"`. At night that machine is replaced, and the new one is `10.0.3.52`. In the morning no order goes through.
+
+With containers it's worse: they start, move and die all day long. An address is good for minutes.
+
+<Note title="Think of it like this">
+You don't know your friends' phone numbers by heart any more. You tap a name. The phone book is kept up to date by somebody, and if a friend has a new number you hardly notice. **Service discovery** is the phone book for programs.
+</Note>
+
+## Finding each other
+
+Whoever starts, registers. Whoever dies, is taken off the list. Three ways to use the list:
+
+| | Who chooses a server | Example | Good | Less good |
+|---|---|---|---|---|
+| **Client-side** | The caller has the list | gRPC with its own balancing, Eureka | No hop in between | Every language needs a library |
+| **Server-side** | A balancer in between | Cloud load balancer, Kubernetes Service | Callers know nothing | One more hop |
+| **DNS** | A name leads to one or more addresses | Consul, Kubernetes headless service | Everybody speaks DNS | [Old answers](/learn/system-design/request-journey) are kept too long |
+
+The register itself must be reliable, so it usually sits on [Raft](/learn/system-design/raft): etcd, Consul.
+
+```python
+class Registry:
+    """Whoever doesn't report again within `ttl` seconds is taken off the list."""
+    def __init__(self, ttl=15):
+        self.ttl, self.seen = ttl, {}
+    def heartbeat(self, service, address, now):
+        self.seen[service, address] = now
+    def find(self, service, now):
+        return sorted(a for (s, a), t in self.seen.items() if s == service and now - t <= self.ttl)
+
+class Client:
+    """Keeps the last good list, so that calls go on if the registry is away."""
+    def __init__(self, registry):
+        self.registry, self.last, self.turn = registry, {}, 0
+    def pick(self, service, now):
+        try:
+            found = self.registry.find(service, now)
+            if found:
+                self.last[service] = found
+        except ConnectionError:
+            pass
+        servers = self.last.get(service, [])
+        if not servers:
+            raise LookupError(service)
+        self.turn += 1
+        return servers[self.turn % len(servers)]
+```
+
+The `Client` has an important property: if the phone book is down, it goes on with yesterday's. An old list is far better than none.
+
+**In Kubernetes** you have all this already. A *Service* gets a fixed name and address (`http://stock`), and the system passes traffic on to the healthy copies. A **readiness** check says "I can take requests now". A **liveness** check says "restart me, I'm stuck". If you mix up the two, or let liveness test the database, Kubernetes restarts all your healthy programs because the database coughed.
+
+## The same work in every service
+
+Each of your 40 services needs: timeouts, [retries](/learn/system-design/retries), [circuit breakers](/learn/system-design/circuit-breakers), encryption, metrics, traces. You have Python, Go and Java. A library for each? And who updates 40 services when there's a bug in it?
+
+**Sidecar**: put a second small process next to each program, on the same machine, and let all network traffic run through it. Your program talks to `localhost` and knows nothing of all this.
+
+```mermaid Two services with sidecars. The apps speak plain HTTP to their neighbour only.
+flowchart TD
+  subgraph P1 [Pod: orders]
+    A1[Python app] --> S1[Proxy]
+  end
+  subgraph P2 [Pod: stock]
+    S2[Proxy] --> A2[Go app]
+  end
+  S1 -->|encrypted, retried, measured| S2
+  class S1,S2 look
+```
+
+The word sidecar is wider than that: also a helper that collects logs, or fetches secrets, is one. An **ambassador** is a sidecar that represents **one difficult outside service**: your app talks to `localhost:6379` as if it were a simple Redis, and the ambassador knows where the cluster is, which shard it has to go to, and how to log in.
+
+## The mesh
+
+If every service has such a proxy, and one control centre configures them all, you have a **service mesh**. Istio and Linkerd are the best known.
+
+What it gives you without a line of code:
+
+- **Mutual TLS**: every connection encrypted, and each side proves who it is. The basis of [zero trust](/learn/system-design/encryption-and-secrets).
+- Rules like "only `orders` may call `payments`".
+- The same metrics for all: requests, errors, times.
+- Sending 5% of the traffic to a new version.
+
+What it costs:
+
+- **Memory and processor time** for each proxy, and one or two milliseconds for each hop.
+- A new, complicated system in the middle of everything. If it's configured wrongly, **nothing** works.
+- New puzzles: "is the bug in my app, the proxy or the rule?"
+
+Newer versions need no process beside each program. Istio's *ambient mode* uses one shared proxy on each machine for encryption, and further ones only where you need HTTP rules. Others do part of it in the kernel, with eBPF. That makes it lighter, but not simpler.
+
+| You have | Take |
+|---|---|
+| Up to about 10 services, one language | A good HTTP library with timeouts and retries |
+| Kubernetes, a few languages, must encrypt | Try a light mesh, only for the encryption |
+| 100 services, many teams | A mesh, and a team that looks after it |
+
+<Note kind="trap" title="Common mistake: retries in both places">
+The library tries 3 times, and the mesh does too. That's 9 calls for each click, just when the target is already struggling. If the mesh takes over retries, take them out of the code. And remember that the mesh doesn't know whether a POST may be [repeated](/learn/system-design/idempotency).
+</Note>
+
+A mesh also doesn't know what the content **means**. "Asha may see order 7" stays in your code.
+
+<Trade gains="Moving the network out of your code gives you" costs="And costs" gain={["The same behaviour for all languages", "Changes without a release of 40 services", "Encryption and measurement everywhere"]} cost={["More moving parts on every request", "Skills that a small team doesn't have", "Bugs that are harder to find"]} />
+
+<Fit yes={["Discovery: as soon as addresses change", "Sidecar: a program that you can't or don't want to change", "Mesh: many services, strict rules, a platform team"]} no={["Mesh for a monolith and two helpers", "Your own registry, if you already run Kubernetes"]} />
+
+## Interview questions
+
+<Check q="How does one service find another in Kubernetes?">
+By a DNS name such as `stock.shop.svc.cluster.local`, or just `stock`. It leads to a stable virtual address, and each machine passes the connection on to one of the healthy copies.
+</Check>
+<Check q="What's the difference between an API gateway and a service mesh?">
+A gateway stands at the edge and deals with outside clients: keys, plans, limits. A mesh works between services inside: encryption, retries, measurement. Many have both.
+</Check>
+<Check q="What happens to your calls if the service registry is down?">
+Good clients go on with the last list they had. New servers aren't found, and dead ones must be avoided by trying. That's a slow decline and not a sudden stop.
+</Check>
+
+## Try it yourself
+
+1. Register two servers, let one fall silent, and ask after 10 and after 20 seconds. Then make `find` raise a `ConnectionError`.
+2. Search your configuration for IP addresses. What happens to each if that machine is replaced tonight?

@@ -1,0 +1,147 @@
+---
+title: Domain-driven design
+summary: Cut software along the lines of the business, and use the words that people there really use.
+goals: ["Find bounded contexts by listening to words", "Design an aggregate that protects its rules", "Connect contexts without mixing them"]
+needs: [monolith-or-microservices, clean-architecture]
+icon: split
+checked: 2026-12-28
+takeaways: ["The same word means different things in different departments. That's where the borders are.", "An aggregate is changed as a whole, in one transaction, through one door.", "The strategic part (borders and language) helps nearly everyone. The tactical patterns only where it's complicated."]
+related: [modular-monolith, event-driven, clean-architecture, distributed-transactions]
+sources: [["Eric Evans: Domain-Driven Design Reference", "https://www.domainlanguage.com/ddd/reference/"], ["Martin Fowler: BoundedContext", "https://martinfowler.com/bliki/BoundedContext.html"], ["Vaughn Vernon: Effective Aggregate Design", "https://www.dddcommunity.org/library/vernon_2011/"], ["Alberto Brandolini: EventStorming", "https://www.eventstorming.com/"]]
+---
+Your `Product` class has 94 fields. Weight, for shipping. Tax class, for accounting. SEO title, for marketing. Shelf number, for the warehouse. Six teams change it, and each change frightens the other five.
+
+The mistake isn't the class. The mistake is believing that there's **one** product.
+
+<Note title="Think of it like this">
+Ask in a hospital: "What's a patient?" For the reception, a name and an insurance. For the surgeon, a knee. For the kitchen, "no nuts, room 12". For billing, a list of numbers. Nobody is wrong. If you force them all to use one big form, everyone hates it. Give each their own, and one number that connects them.
+</Note>
+
+## Language first
+
+Domain-driven design (DDD) comes from Eric Evans. Its first advice has nothing to do with code: **talk like the people who do the work**, and let the code use the same words. If the accountant says "write off", your method isn't called `setStatusInactive`. Then a business person can follow a conversation about code, and misunderstandings show up in the meeting instead of in production.
+
+## Bounded contexts
+
+Go through the company and listen for one word that **changes its meaning**. There's the border.
+
+```mermaid "Product" in three contexts. Only the number is shared.
+flowchart TD
+  C[Catalogue: name, photos, text] ---|sku| S[Sales: price, discount]
+  S ---|sku| W[Warehouse: weight, shelf, count]
+  class C range
+  class S done
+  class W extra
+```
+
+Within a border, each word has exactly one meaning, and there's one model, one team, and its own tables. Catalogue may change its photos as it likes. The warehouse doesn't notice.
+
+These borders are the best candidates for modules, and later perhaps for [services](/learn/system-design/monolith-or-microservices). Better than "one service for each table", which cuts right through everything that belongs together.
+
+**How do you find them?** Event storming: put everybody in a room, with sticky notes. Write down everything that **happens**, in the past tense: order placed, parcel packed, payment failed. Put them in order of time. The groups, and the places where people start to argue, show you the borders. An afternoon of this is worth more than weeks of drawing.
+
+## Not all parts are equal
+
+| Kind | Example for a shop | What to do |
+|---|---|---|
+| **Core**: what makes you special | How you set prices | Your best people, careful design |
+| **Supporting**: needed, but not special | Stock lists | Simple and solid |
+| **Generic**: everybody has it | Login, invoices, e-mail | Buy it |
+
+Most projects spend their energy evenly, or worse, on the third line.
+
+## Aggregates
+
+Inside a context: which objects must always **fit together**? An order and its items: the sum must be right, at most 20 items, nothing changes after shipping. These form an **aggregate**. You reach it through one door, the root, and it's loaded and saved as a whole.
+
+```python
+from dataclasses import dataclass, field
+
+@dataclass(frozen=True)
+class Money:
+    """A value: no identity, never changes. Two times 5 rupees are the same."""
+    paise: int
+    def __add__(self, other): return Money(self.paise + other.paise)
+    def times(self, n): return Money(self.paise * n)
+
+class Broken(Exception):
+    pass
+
+@dataclass
+class Order:
+    """The root. Nobody touches the lines except through these methods."""
+    id: str
+    customer_id: str                                     # only the number, not the customer
+    _lines: dict = field(default_factory=dict)
+    state: str = "open"
+    events: list = field(default_factory=list)
+
+    def add(self, sku, price, count=1):
+        if self.state != "open":
+            raise Broken("it has been placed already")
+        if sku not in self._lines and len(self._lines) >= 20:
+            raise Broken("at most 20 different things")
+        old = self._lines.get(sku, (price, 0))[1]
+        self._lines[sku] = (price, old + count)
+
+    @property
+    def total(self):
+        return sum((p.times(n) for p, n in self._lines.values()), Money(0))
+
+    def place(self):
+        if not self._lines:
+            raise Broken("nothing in it")
+        self.state = "placed"
+        self.events.append(("OrderPlaced", self.id, self.total.paise))
+```
+
+Three rules of thumb:
+
+- **Small.** Not the customer with all his orders. Otherwise two orders by the same customer block each other.
+- **One transaction, one aggregate.** Whatever has to be right **this very moment** belongs inside. Everything else follows a moment later, by [events](/learn/system-design/event-driven).
+- **Point to others only by their number.** Then nobody can change half the shop through `order.customer.address`.
+
+The question that decides: "Is it a **disaster** if these two differ for two seconds?" The sum of an order: yes. The customer's loyalty points: no.
+
+## Between contexts
+
+How does Sales get a weight from the Warehouse?
+
+- **Events**: the warehouse announces what others need to know.
+- **An open interface** with a clear format.
+- **A translator** (anti-corruption layer): the old ERP system calls a customer `KUNNR` and has 12 states for "maybe". Don't let that into your model. One place translates, and behind it everything is clean.
+
+```python
+def from_old_erp(row):
+    """The only place that knows how the old system thinks."""
+    return {"customer_id": row["KUNNR"].lstrip("0"), "active": row["LOEVM"] != "X", "name": row["NAME1"].strip().title()}
+```
+
+What you should **avoid** is a shared database or a common library with "the" customer class. Then you have one big context again, only spread out.
+
+<Note kind="trap" title="Common mistake: only the patterns">
+A team creates folders called `entities`, `value_objects`, `aggregates` and `repositories`, and has never talked to anyone from the business. It's more code, and the borders are still wrong. The valuable half of DDD is language and borders. You can do that with plain functions.
+</Note>
+
+**Security:** borders help here too. If health data lives only in one context, only that one needs the strictest rules.
+
+<Trade gain={["Code and business speak the same language", "Teams that don't get in each other's way", "Rules that are protected in one place"]} cost={["Time with business people, regularly", "The same thing stored in several shapes", "Borders that turn out wrong and have to be moved"]} />
+
+<Fit yes={["Complicated rules, several departments", "Before you split a large program", "Finding borders: nearly always"]} no={["Aggregates and the rest: for simple forms over tables", "A technical tool without a business language of its own"]} />
+
+## Interview questions
+
+<Check q="What's a bounded context?">
+An area in which every word has one clear meaning and one model applies. Outside, the same word may mean something else. It's the natural line for modules, teams and services.
+</Check>
+<Check q="How large should an aggregate be?">
+As small as possible: exactly what must be right together in one transaction. If two users often want to change different parts at the same time, it's too large.
+</Check>
+<Check q="Order and stock are different aggregates. How do you avoid overselling?">
+The stock is an aggregate that protects its own rule: "reserved is never more than there is". The order asks for a reservation, and is only confirmed when it has it. Between the two there's a short time in which the order is pending. See [sagas](/learn/system-design/distributed-transactions).
+</Check>
+
+## Try it yourself
+
+1. Ask three people in your company what a "customer" is. Write down the answers word for word.
+2. Take your largest class. Colour each field by the department that uses it. How many colours do you need?

@@ -1,0 +1,161 @@
+---
+title: Multi-tenant systems
+summary: Many customers, one system. How to keep their data apart, and stop the biggest from crushing the rest.
+goals: ["Compare shared tables, schemas and databases", "Make it impossible to forget the tenant filter", "Deal with noisy neighbours"]
+needs: [sharding, data-modelling]
+icon: user
+checked: 2026-12-28
+takeaways: ["Sharing is cheap, separating is safe. Most systems need both, for different customers.", "Don't rely on developers to remember `WHERE tenant_id`. Let the database insist.", "Limit each tenant, or one of them will use up everything."]
+related: [sharding, hot-partitions, rate-limiting, cost]
+sources: [["PostgreSQL: Row security policies", "https://www.postgresql.org/docs/current/ddl-rowsecurity.html"], ["AWS: SaaS tenant isolation strategies", "https://docs.aws.amazon.com/whitepapers/latest/saas-tenant-isolation-strategies/saas-tenant-isolation-strategies.html"], ["Azure Architecture: Tenancy models", "https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/considerations/tenancy-models"], ["AWS Builders' Library: Workload isolation using shuffle-sharding", "https://aws.amazon.com/builders-library/workload-isolation-using-shuffle-sharding/"]]
+---
+You sell software for repair shops. 800 shops use it, each a **tenant**. One day shop 17 opens its customer list and sees the names and phone numbers of shop 42.
+
+A developer had written a new report and forgotten one condition. Nothing else. For many companies, that's the last day.
+
+<Note title="Think of it like this">
+Living together. A **shared flat**: cheap, but anyone can open anyone's fridge, and if one plays the drums, all suffer. A **house with flats**: own doors, common pipes. **Detached houses**: complete peace, and each needs its own roof and boiler. People choose by price and by how much quiet they need. So do your customers.
+</Note>
+
+## Three models
+
+```mermaid From cheap and shared to expensive and separate.
+flowchart TD
+  subgraph A [Shared tables]
+    T1[(All tenants, with tenant_id)]
+  end
+  subgraph B [Own schema]
+    T2[(shop17.orders)]
+    T3[(shop42.orders)]
+  end
+  subgraph C [Own database]
+    T4[(Database 17)]
+    T5[(Database 42)]
+  end
+  A --> B --> C
+```
+
+| | Shared tables | A schema each | A database each |
+|---|---|---|---|
+| Cost for each small tenant | Almost nothing | Small | A server, or a part of one |
+| 100,000 tenants | Fine | Painful: 100,000 × 50 tables | Hardly |
+| A mistake shows foreign data | **Possible** | Less likely | Very unlikely |
+| Restore **one** tenant to yesterday | Hard | Medium | Easy |
+| Changing a table | Once | 800 times | 800 times |
+| Reports over all | Easy | Hard | Harder |
+| Data must stay in Germany | Hard | Hard | Easy |
+
+Frappe and ERPNext take the third way: one database for each site. Most large online products take the first for small customers and the third for a few large ones who pay for it. It's called *pool* and *silo*.
+
+## Never trust memory
+
+With shared tables, every query needs `tenant_id`. There are 400 queries. Someone will forget one. So make it **impossible to forget**.
+
+**In the database.** PostgreSQL can add the condition by itself, to each query, whoever writes it:
+
+```sql
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+CREATE POLICY only_mine ON orders
+  USING (tenant_id = current_setting('app.tenant')::bigint);
+
+-- at the start of each request, inside the transaction:
+SET LOCAL app.tenant = '17';
+SELECT * FROM orders;             -- shows only tenant 17
+```
+
+If the setting is missing, you get an **error**, and not all rows. That's how a safety device should fail. `FORCE` is there because the owner of the table is otherwise exempt. And `SET LOCAL`, not `SET`: with a [connection pool](/learn/system-design/connection-pools), the next request would inherit the tenant.
+
+**In the code.** As a second layer, a data access that can't even be created without a tenant:
+
+```python
+class Leak(Exception):
+    pass
+
+class TenantTable:
+    """The only way to the data. There's no method without a tenant."""
+    def __init__(self, rows):
+        self._rows = rows
+    def for_tenant(self, tenant):
+        if tenant is None:
+            raise Leak("no tenant")
+        return _View(self._rows, tenant)
+
+class _View:
+    def __init__(self, rows, tenant):
+        self._rows, self._tenant = rows, tenant
+    def all(self):
+        return [r for r in self._rows if r["tenant"] == self._tenant]
+    def add(self, **values):
+        if values.get("tenant", self._tenant) != self._tenant:
+            raise Leak("someone else's tenant")
+        self._rows.append({**values, "tenant": self._tenant})
+```
+
+And don't forget what isn't in the database: keys in the [cache](/learn/system-design/cache-patterns), file names, search indexes, jobs in the queue, log lines. Each needs the tenant.
+
+**Where does the tenant come from?** From the login, never from the address or a form field. `?tenant=42` is an invitation.
+
+## Noisy neighbours
+
+Shop 42 imports 2 million rows at noon, and 799 others wait. Shared systems need limits **for each tenant**:
+
+- [Rate limits](/learn/system-design/rate-limiting), and a maximum number of requests at the same time.
+- Fair queues: not one long line, but one for each tenant, served in turn:
+
+```python
+from collections import OrderedDict, deque
+
+class FairQueue:
+    """Round robin over tenants. A thousand jobs of one don't hold up the single job of another."""
+    def __init__(self):
+        self.lines = OrderedDict()
+    def put(self, tenant, job):
+        self.lines.setdefault(tenant, deque()).append(job)
+    def take(self):
+        if not self.lines:
+            return None
+        tenant, line = self.lines.popitem(last=False)
+        job = line.popleft()
+        if line:
+            self.lines[tenant] = line              # back to the end of the row
+        return tenant, job
+```
+
+- Time limits for queries, and separate workers for heavy jobs.
+- Metrics **by tenant**, or you'll never find out who it was. (In traces and logs. As a [metric label](/learn/system-design/time-series) only if there are few.)
+
+### Shuffle sharding
+
+A clever trick. You have 8 servers. Instead of giving tenants fixed groups, give each a **random pair**. There are 28 pairs. If one tenant brings down its two servers, only those with exactly the same pair lose everything, about 1 in 28. All others still have at least one of theirs. With 100 servers and 5 for each, it's 1 in 75 million.
+
+## Cells
+
+At large size, build the **whole system** several times, small: a cell with 1,000 tenants has its own servers, database and queue. A bad release or a runaway tenant reaches at most one cell. New versions go into the smallest cell first. A thin layer in front knows who lives where. The size is also a gift: you know exactly that one cell carries 1,000 tenants, because you tested it.
+
+<Note kind="trap" title="Common mistake: special wishes in the code">
+`if tenant == 42: discount = 0.15`. Five years later there are 200 such lines, and nobody dares to touch them. Turn wishes into **settings** that any tenant could have, or say no.
+</Note>
+
+**Moving a tenant** from the pool into its own database will come, when one gets big enough. If each row has a tenant and ids are [unique everywhere](/learn/system-design/unique-ids), it's copying. If ids are `1, 2, 3` for all together, it's a project.
+
+<Trade gains="Sharing" costs="Separating" gain={["Cheap for each customer", "One change, one update for all", "But one mistake reaches everyone", "And neighbours can be loud"]} cost={["Strong walls", "Restore, move and delete one by itself", "But more to run and to update", "And small customers don't pay for it"]} />
+
+<Fit yes={["Shared: many small customers, similar needs", "Separate: few large ones, strict laws, own update times"]} no={["Shared without row-level security or something equally strict", "A schema for each of 50,000 customers"]} />
+
+## Interview questions
+
+<Check q="How do you make sure that no query leaks data between tenants?">
+Several layers: the tenant comes from the login only, the database enforces it with row-level security, the code offers no access without a tenant, and automatic tests log in as tenant A and try to reach B's data by every address.
+</Check>
+<Check q="A customer wants all its data deleted. How hard is it in each model?">
+With its own database: drop it. With shared tables: delete by tenant in every table, plus files, search index, caches and logs. Backups keep it until they expire. Say so in the contract.
+</Check>
+<Check q="One customer makes up 40% of the load. What do you do?">
+First limits, so that others are safe. Then move it to its own shard or cell. And check that its price fits what it uses.
+</Check>
+
+## Try it yourself
+
+1. Give `FairQueue` 100 jobs of tenant A and then one of B. When is B's job served?
+2. Turn on row-level security on a test table, and forget `SET LOCAL` on purpose. What do you see?

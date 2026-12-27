@@ -1,0 +1,157 @@
+---
+title: Modular monoliths and the strangler pattern
+summary: One program with real walls inside. And how to replace an old system piece by piece, without a big bang.
+goals: ["Build modules that keep their promises", "Take a module out as a service", "Replace a legacy system step by step"]
+needs: [monolith-or-microservices, domain-driven-design]
+icon: gate
+checked: 2026-12-28
+takeaways: ["A module has a small public door, and nobody reads its tables.", "Walls that aren't checked by a machine disappear.", "Strangler: put a layer in front, move one piece at a time, delete the old one."]
+related: [service-mesh, zero-downtime, outbox-and-cdc, clean-architecture]
+sources: [["Martin Fowler: StranglerFigApplication", "https://martinfowler.com/bliki/StranglerFigApplication.html"], ["Shopify Engineering: Deconstructing the Monolith", "https://shopify.engineering/deconstructing-monolith-designing-software-maximizes-developer-productivity"], ["Azure Architecture: Strangler Fig pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/strangler-fig"], ["Branch by abstraction", "https://martinfowler.com/bliki/BranchByAbstraction.html"]]
+---
+Your program is eight years old. Everything knows everything. Payment reads the tables of the warehouse, and the report calls a function in the login. A small change in one place breaks something at the other end.
+
+"We rewrite it as microservices," somebody says. Two years later there are two systems, and neither does everything. There's a calmer way.
+
+<Note title="Think of it like this">
+Some fig trees grow around an old tree. A seed falls into the branches, roots grow down, year by year it gets stronger. One day it stands on its own, and the old tree inside has gone. At no moment was there a hole. Martin Fowler named a way of replacing software after it.
+</Note>
+
+## First: walls inside
+
+A **modular monolith** is one program, one deploy and one database server. But inside there are modules, along the lines of the [business](/learn/system-design/domain-driven-design), with three rules:
+
+1. Each module has a **small public door**. The rest is private.
+2. **Nobody reads another module's tables.** Not even with a quick JOIN.
+3. No circles: if A uses B, B doesn't use A.
+
+```text
+shop/
+  catalogue/
+    api.py          the door: these functions may be used by others
+    _models.py      private
+    _prices.py      private
+  orders/
+    api.py
+    _models.py
+```
+
+```mermaid Modules talk through doors. The crossed arrow is what ruins it.
+flowchart TD
+  O[orders] -->|api| C[catalogue]
+  O -->|api| P[payments]
+  O -.->|event| N[notifications]
+  C --> CT[(catalogue tables)]
+  P --> PT[(payment tables)]
+  O -.->|never!| PT
+  class PT clash
+```
+
+You keep the good things: a call takes nanoseconds, a transaction can reach over two modules if it must, and one stack trace shows everything. And when a module really needs to leave, its door is already the line to cut along.
+
+### A machine must guard it
+
+Good intentions last until the next deadline. So the build checks every import. `import-linter` does this for Python. The idea fits in a few lines:
+
+```python
+import ast
+
+def broken_walls(files, allowed):
+    """files: path -> source. allowed: module -> modules it may use. Returns every violation."""
+    bad = []
+    for path, source in files.items():
+        me = path.split("/")[0]
+        for node in ast.walk(ast.parse(source)):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names] if isinstance(node, ast.Import) else []
+            for name in names:
+                other, _, inner = name.partition(".")
+                if other == me or other not in allowed:
+                    continue                                       # my own code, or a library
+                if other not in allowed[me]:
+                    bad.append(f"{path}: {me} may not use {other}")
+                elif inner != "api":
+                    bad.append(f"{path}: use {other}.api, not {name}")
+    return bad
+```
+
+For the tables: a separate PostgreSQL schema for each module, and if you're serious, its own database user that can't see the others. Shopify wrote about [taking this path](https://shopify.engineering/deconstructing-monolith-designing-software-maximizes-developer-productivity) with a very large Rails program, instead of cutting it into services.
+
+## Taking one module out
+
+Only when it [really hurts](/learn/system-design/monolith-or-microservices). The order matters:
+
+1. All calls already go through `api.py`. If not, start there.
+2. Give the module its **own tables**, and replace joins with calls or with copies fed by events.
+3. Build the service. Behind `api.py`, call it over the network. A switch decides which way is used.
+4. Let a small part of the traffic use it, compare, increase.
+5. Delete the old code. **Really** delete it.
+
+Step 2 is 80% of the work. Code is easy to move. Data isn't.
+
+## The strangler pattern
+
+And what if it's an old foreign system that you can't clean up from the inside? Put something **in front**:
+
+```mermaid Traffic moves over one piece at a time. At every step, everything works.
+flowchart TD
+  U[Users] --> F[Router in front]
+  F -->|/search| N1[New search]
+  F -->|/orders, 10 percent| N2[New orders]
+  F -->|the rest| O[Old system]
+  N2 <-->|kept in step| O
+  class F look
+  class O extra
+```
+
+```python
+import zlib
+
+class Router:
+    """Decides for each request: old or new? A user always gets the same answer."""
+    def __init__(self):
+        self.share = {}                                   # path prefix -> percent for the new system
+    def target(self, path, user):
+        for prefix, percent in self.share.items():
+            if path.startswith(prefix):
+                return "new" if zlib.crc32(f"{prefix}:{user}".encode()) % 100 < percent else "old"
+        return "old"
+```
+
+`router.share["/orders"] = 10` sends a tenth of the users to the new one. If it doesn't work, set it to 0, and you're back within a second.
+
+**What do you move first?** Not the hardest part, and not the least important either. Take something with clear borders and visible use, so that you learn, and everyone sees that it works. Search is a classic, as it only reads.
+
+### Comparing in secret
+
+Before the new part answers for real, let it **run along**: each request goes to both, the user gets the old answer, and you write down the differences. After two weeks of "0 differences" you can sleep. Differences that you find are often bugs of the **old** system that nobody knew about, and then you must decide which behaviour is right. Only do this with reading, or you'll send every mail twice.
+
+### Data in two places
+
+While both live, both need the data. One side is in charge for each piece, never both. The other follows through [change data capture](/learn/system-design/outbox-and-cdc). At some point you turn the direction round. Write down for each table who's in charge at present.
+
+<Note kind="trap" title="Common mistake: stopping at 80%">
+The easy pieces have moved, the last are nasty, and other things are more important. So for ten years you run the old system, the new one **and** the bridge in between. Plan the end from the start. Before you begin with the next piece, the last one must be switched off, including its tables and its server.
+</Note>
+
+**Security:** old systems often trust everything that comes from the "inside". When you put a router in front, make sure nobody can get past it. And don't carry over old rights unchecked.
+
+<Trade gains="Step by step" costs="All at once" gain={["Something useful after weeks, not years", "You can go back at any time", "You learn while the risk is small", "But for a time you run both"]} cost={["No bridge between old and new", "But nothing to show for a long time", "And one frightening weekend"]} />
+
+<Fit yes={["Modular monolith: most products with up to some dozen developers", "Strangler: old systems that must keep running"]} no={["Strangler for something small. Rewriting it in two weeks is fine", "Modules without checks: they're only folders"]} />
+
+## Interview questions
+
+<Check q="What's the difference between a modular monolith and an ordinary one?">
+Enforced borders. Modules use each other only through a public interface, have their own tables, and a check in the build prevents shortcuts. It's still one program with one deploy.
+</Check>
+<Check q="Two modules need data from one table. What do you do?">
+Decide who owns it. The other asks through the owner's interface, or gets a copy by events. If both change it all the time, the border is in the wrong place, and they belong together.
+</Check>
+<Check q="How do you replace a system that nobody fully understands any more?">
+From the outside, piece by piece. Put a router in front, record what goes in and comes out, rebuild one function, let it run along and compare, then switch over in small steps. The comparison replaces the missing documentation.
+</Check>
+
+## Try it yourself
+
+1. Run `broken_walls` with a small example: orders uses `catalogue._prices`. Then allow orders to use nothing, and look again.
+2. Set `share` to 10 and then to 20, and check with 1,000 users that nobody goes back from new to old.
