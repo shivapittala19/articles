@@ -1,0 +1,97 @@
+---
+title: Disks and shared files
+summary: A disk for one machine, or a folder for many. When you need them, and what they quietly tie you to.
+cover: { viz: zones/standby, step: 0 }
+needs: [object-storage, virtual-machines]
+checked: 2026-12-28
+---
+[Object storage](/learn/cloud/object-storage) handles most files. But a database needs to change a few bytes in the middle of a huge file, thousands of times a second. And some older software simply expects a folder.
+
+That leaves two more kinds of storage.
+
+- **Block storage** is a disk. It's attached to one machine and it's very fast.
+- **File storage** is a shared folder. Many machines open it at the same time.
+
+<Services rows={[["A disk", "EBS", "Managed Disks", "Persistent Disk, Hyperdisk"], ["A shared folder", "EFS, FSx", "Azure Files, NetApp Files", "Filestore"], ["Fast disk that vanishes", "Instance store", "Temporary disk", "Local SSD"], ["A copy at a point in time", "EBS snapshot", "Disk snapshot", "Disk snapshot"]]} />
+
+## Which one?
+
+| | Object | Block | File |
+|---|---|---|---|
+| Looks like | A web address | A disk | A folder |
+| Used by | Anyone allowed | Usually one machine | Many machines |
+| Speed of one read | Tens of milliseconds | Around a millisecond | A few milliseconds |
+| Size | Grows by itself | You choose it | Usually grows by itself |
+| Cost per GB | Lowest | Medium | Highest |
+| Good for | Photos, backups, logs | Databases | Older apps, shared tools |
+
+## A disk lives in one zone
+
+This surprises people. A normal cloud disk belongs to **one zone**. If that zone fails, the disk is out of reach until it comes back. You can't attach it to a machine in another zone.
+
+Your ways out:
+
+- **Snapshots.** Copies that are kept at the region level. You can make a new disk from one in any zone. You lose whatever changed since the last snapshot.
+- **Disks copied across two zones.** Azure (ZRS disks) and Google Cloud (regional disks) offer these. They cost more and write a little slower.
+- **Let the database do it.** A [managed database](/learn/cloud/relational-databases) keeps a second copy in another zone. This is usually the best answer.
+
+<Note kind="story" title="It really happened: disks without power">
+In the May 2026 cooling failure in Virginia, AWS said that machines **and disks** on the affected hardware [had lost power](https://shattered.io/aws-outage-28-hours-us-east-1-2026/). A server is easy to start again somewhere else. A disk that exists in only one zone isn't.
+</Note>
+
+## Speed has two numbers
+
+**IOPS** is how many reads and writes happen each second. **Throughput** is how many megabytes. A database makes many small requests, so it needs IOPS. Video editing makes a few huge ones, so it needs throughput.
+
+With current general-purpose disks you can often set size and speed separately. With some older types, a bigger disk is also a faster one, so people buy 1 TB just to get the speed. Check which type you have before you pay for empty space.
+
+<Note>
+A machine has its own limit on disk traffic as well. A very fast disk on a very small machine is a waste. When a disk seems slow, check both.
+</Note>
+
+## A real situation
+
+A company moves its old content system to the cloud. It writes uploads into `/var/www/uploads`, and it now needs two servers instead of one. A photo uploaded to server A isn't on server B, so half of all visitors see a broken image.
+
+1. **Today:** put a shared folder (EFS, Azure Files or Filestore) at that path on both servers. The code doesn't change.
+2. **This quarter:** change the code to use object storage. It's cheaper, faster through a CDN, and has no folder to look after.
+
+Step 1 is a perfectly good step, as long as someone remembers step 2.
+
+<Note kind="trap" title="Common mistake: paying for disks nobody uses">
+When you delete a machine, its extra disks often stay behind, and so do old snapshots. Both go on costing money. List the unattached ones every month.
+</Note>
+
+<ByCloud title="Find disks that aren't attached to anything">
+<Fragment slot="aws">
+
+```bash
+aws ec2 describe-volumes --filters Name=status,Values=available \
+  --query "Volumes[].[VolumeId,Size,CreateTime]" --output table
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az disk list --query "[?diskState=='Unattached'].{name:name, gb:diskSizeGB}" --output table
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud compute disks list --filter="-users:*"
+```
+
+</Fragment>
+</ByCloud>
+
+## Check yourself
+
+<Check q="Can you put a busy PostgreSQL database on a shared folder?">
+It's a bad idea in most cases. Databases need fast, reliable small writes, and shared folders add delay. Use a disk, or better, a managed database.
+</Check>
+<Check q="A fast local disk is included with your machine for free. Why not keep your database there?">
+It's erased when the machine stops or fails. It's great for temporary files and caches, and dangerous for anything you'd miss.
+</Check>

@@ -1,0 +1,66 @@
+---
+title: Load balancers
+summary: One address in front of many servers. It spreads the work and hides the failures.
+cover: { viz: network/balance, step: 5 }
+needs: [virtual-networks]
+checked: 2026-12-28
+---
+One server can't be repaired, updated or lost without everyone noticing. Two servers can, if something in front of them decides where each request goes. That's a **load balancer**.
+
+<Viz name="network/balance" />
+
+## Two kinds
+
+They're named after the layers of the network.
+
+| | Layer 7, for web requests | Layer 4, for connections |
+|---|---|---|
+| Sees | Address, headers, cookies | Only the IP address and port |
+| Can do | Route by path, redirect, handle certificates | Pass traffic on, very quickly |
+| Use it for | Websites and APIs | Games, databases, anything that isn't HTTP |
+
+<Services rows={[["Layer 7, in one region", "Application Load Balancer", "Application Gateway", "Regional Application Load Balancer"], ["Layer 7, worldwide", "CloudFront, Global Accelerator", "Front Door", "Global Application Load Balancer"], ["Layer 4", "Network Load Balancer", "Load Balancer", "Network Load Balancer"], ["Blocks common attacks", "WAF", "Web Application Firewall", "Cloud Armor"]]} />
+
+If you're building a website or an API, start with layer 7.
+
+## How does it choose?
+
+- **Round robin:** take turns. Fine when requests are alike.
+- **Fewest open requests:** better when some requests take much longer than others.
+- **By user or address:** the same person always reaches the same server. Avoid this if you can. It usually means something is being stored on the server that belongs in a [cache](/learn/cloud/caching).
+
+## Health checks decide everything
+
+A load balancer is only as clever as its health check. Two settings matter.
+
+**What it checks.** A page that always says "OK" proves only that the web server runs. But a check that tests the database, the cache and three other companies fails whenever any of them has a bad minute. Check that **this server** can do its job.
+
+**How quickly it reacts.** Checking every 10 seconds, with 3 failures needed, means up to 30 seconds of errors. Make it too sensitive, and one slow moment removes a good server.
+
+<Note kind="trap" title="Common mistake: every server fails together">
+All your servers check the same database. It slows down, every check fails, and the load balancer has nobody left. A slow site has just become a dead one. Many load balancers protect you by sending traffic to **everyone** when nobody looks healthy, but don't rely on it.
+</Note>
+
+## What else it does for you
+
+- **Certificates.** It handles HTTPS, and renews certificates by itself.
+- **Draining.** Before removing a server, it lets open requests finish.
+- **Gradual releases.** Send 5% of traffic to the new version, watch the errors, then send the rest.
+- **Protection.** Attach a web application firewall, and limit how fast one address may ask.
+
+## A real situation
+
+An online shop has a page that builds PDF invoices. Each takes ten seconds. During month end, all the servers are busy with PDFs, and nobody can open the shop.
+
+Send `/invoices/*` to a **separate group** of servers. Now invoices can only be slow for other invoices. Splitting work so that one problem can't sink everything is called a **bulkhead**, after the walls inside a ship. Better still, build the PDFs from a [queue](/learn/cloud/queues) and email them.
+
+<Trade gain={["Servers can fail, update and scale unseen", "One place for certificates and security rules", "Traffic can move between zones by itself"]} cost={["A base price every month, even with no traffic", "One more step for each request, about a millisecond", "Wrong health checks can take down a working site"]} />
+
+## Check yourself
+
+<Check q="Your app sees every visitor coming from the same address. Why?">
+It sees the load balancer. The real address is in the `X-Forwarded-For` header. Trust it only when the request really came through your load balancer, because anyone can write that header.
+</Check>
+<Check q="Uploads fail after exactly 60 seconds. Where do you look?">
+At the load balancer's idle timeout, which is often 60 seconds. Raise it, or better, let people [upload straight to storage](/learn/cloud/object-storage).
+</Check>

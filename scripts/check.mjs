@@ -11,11 +11,13 @@ for (const f of readdirSync("src/viz/algos")) {
     const name = `${f.replace(".ts", "")}/${key}`, lines = viz.code.split("\n").length;
     names.add(name);
     const picks = viz.inputs?.find((i) => i.kind === "pick")?.options ?? [null];
-    for (const pick of picks) {
+    for (const pick of picks) for (const cloud of viz.clouds ? ["aws", "azure", "gcp"] : [null]) {
       const { args, error } = parse(viz.inputs, (viz.inputs ?? []).map((i) => (i.kind === "pick" ? pick : i.value)));
       if (error) { fail(`${name}: ${error}`); continue; }
-      const frames = viz.run(...args);
+      const frames = cloud ? viz.run(cloud, ...args) : viz.run(...args);
       for (const x of frames) {
+        // About 5.9 units a letter in an architecture picture.
+        for (const b of x.scene) for (const p of b.type === "system" ? b.parts : []) if (p.text.length * 5.9 > (p.w ?? 78)) fail(`${name} (${cloud}): "${p.text}" is too long for its box`);
         if ([x.line ?? []].flat().some((l) => l < 1 || l > lines)) fail(`${name}: points at a line that doesn't exist`);
         if (/undefined|NaN/.test(draw(x.scene, lanesOf(frames)) + x.say)) fail(`${name}: "${x.say}" has a missing value`);
       }

@@ -1,0 +1,104 @@
+---
+title: Object storage
+summary: Nearly unlimited space for files, cheap and very hard to lose. The most useful service in any cloud.
+cover: { viz: stores/upload, step: 3 }
+needs: [regions-and-zones]
+checked: 2026-12-28
+---
+Where do you keep ten million photos? Not on a server's disk, which fills up and dies with the server. Not in a database, which is built for small records.
+
+Object storage keeps each file as an **object** with a name. You put it in, get it out, or delete it, all over HTTP. There's no disk to fill and nothing to resize.
+
+<Services rows={[["The service", "S3", "Blob Storage", "Cloud Storage"], ["The container", "Bucket", "Container, in a storage account", "Bucket"], ["A temporary link", "Presigned URL", "SAS token", "Signed URL"], ["Told about new files by", "S3 event notifications", "Event Grid", "Pub/Sub, Eventarc"], ["Moves old files for you", "Lifecycle rules, Intelligent-Tiering", "Lifecycle rules", "Lifecycle rules, Autoclass"]]} />
+
+## Why it's so hard to lose a file
+
+By default, S3 and Cloud Storage keep your object in **several zones**. Both are designed for eleven nines of durability. Put simply: store ten million objects, and you'd expect to lose one every ten thousand years. On Azure you choose: locally redundant storage stays in one building, and zone-redundant storage (ZRS) spreads across three zones.
+
+That protects you from broken disks. It does **not** protect you from yourself. Delete a file, and it's deleted eleven nines as reliably. Turn on **versioning** or soft delete, so that a mistake can be undone.
+
+## Let people upload straight to it
+
+This pattern is worth learning by heart. Your server hands out permission, and never touches the file.
+
+<Viz name="stores/upload" />
+
+<ByCloud title="Create a link that allows one upload">
+<Fragment slot="aws">
+
+```py
+import boto3
+
+url = boto3.client("s3").generate_presigned_url(
+    "put_object",
+    Params={"Bucket": "photos", "Key": f"raw/{photo_id}.jpg", "ContentType": "image/jpeg"},
+    ExpiresIn=300,
+)
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```py
+from datetime import datetime, timedelta, timezone
+from azure.storage.blob import BlobSasPermissions, generate_blob_sas
+
+token = generate_blob_sas(
+    account_name="shopfiles", container_name="raw", blob_name=f"{photo_id}.jpg",
+    user_delegation_key=delegation_key,
+    permission=BlobSasPermissions(create=True, write=True),
+    expiry=datetime.now(timezone.utc) + timedelta(minutes=5),
+)
+url = f"https://shopfiles.blob.core.windows.net/raw/{photo_id}.jpg?{token}"
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```py
+from datetime import timedelta
+from google.cloud import storage
+
+blob = storage.Client().bucket("photos").blob(f"raw/{photo_id}.jpg")
+url = blob.generate_signed_url(
+    version="v4", method="PUT", content_type="image/jpeg", expiration=timedelta(minutes=5),
+)
+```
+
+</Fragment>
+</ByCloud>
+
+**You** choose the file name, not the user. Otherwise someone will overwrite another person's photo.
+
+## Paying less for old files
+
+Most files are read often in their first month and hardly ever again. Colder classes store them for less and charge you more to read them. They also have a **minimum stay**: delete sooner, and you pay for the rest anyway.
+
+<Services head="How often it's read" rows={[["Often", "Standard", "Hot", "Standard"], ["About monthly", "Standard-IA, 30 days", "Cool, 30 days", "Nearline, 30 days"], ["About quarterly", "Glacier Instant Retrieval, 90 days", "Cold, 90 days", "Coldline, 90 days"], ["Almost never", "Glacier Deep Archive, 180 days", "Archive, 180 days", "Archive, 365 days"], ["Wait to read the coldest", "[9 to 48 hours](https://docs.aws.amazon.com/AmazonS3/latest/userguide/glacier-storage-classes.html)", "Hours", "[None](https://docs.cloud.google.com/storage/docs/storage-classes)"]]} />
+
+Notice the last row. Google's archive opens at once, while the others can take hours. If your recovery plan depends on old backups, that difference matters.
+
+A simple rule covers most needs: standard for 30 days, then a colder class, then delete after a year.
+
+## It isn't a file system
+
+- You can't change the middle of an object. You replace the whole thing.
+- Folders aren't real. `2026/12/cat.jpg` is one long name. Renaming a "folder" of a million files means copying a million objects.
+- Each request takes tens of milliseconds, so thousands of tiny files are slow. Bundle them.
+
+If your software needs real folders and edits, look at [shared file storage](/learn/cloud/disks-and-files).
+
+<Trade gain={["No size to plan, and no servers", "Extremely safe, and cheap per gigabyte", "Readable from anywhere, by many readers at once"]} cost={["Slower than a disk for each request", "No edits inside a file", "You pay for requests and for data leaving the cloud"]} />
+
+<Note kind="trap" title="Common mistake: a public bucket">
+Leaked buckets have caused some of the most embarrassing data losses. New S3 buckets have blocked public access by default since 2023. Leave that on, and use signed links or a [CDN](/learn/cloud/cdn-and-dns) when the public needs a file.
+</Note>
+
+## Check yourself
+
+<Check q="Your app writes one small log file a second to a cold class. Why is the bill high?">
+You pay for each request, colder classes charge more for them, and small objects may be billed as if they were bigger. Collect logs into larger files first, and move them to cold storage later.
+</Check>
+<Check q="Is eleven nines of durability the same as a backup?">
+No. It protects against hardware failing. A bug, an attacker or a tired person can still delete everything. Keep versions, and a copy in a separate account.
+</Check>

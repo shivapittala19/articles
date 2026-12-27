@@ -1,0 +1,103 @@
+---
+title: Paying less
+summary: Where the money really goes, and the few changes that make most of the difference.
+cover: { viz: capacity/commitment, step: 3 }
+needs: [virtual-machines]
+checked: 2026-12-28
+---
+In the cloud, every engineer can spend money, and nobody sees a price tag. A forgotten GPU machine can cost more in a month than a laptop. The bill arrives weeks later, with thousands of lines.
+
+The good news is that waste is rarely spread evenly. A few big things usually make up most of it.
+
+## See it first
+
+1. **Label everything** with a team, a service and an environment. Without labels, a bill is only a number.
+2. Set a **budget with an alert**, on the first day.
+3. Turn on **unusual spending** alerts. All three platforms have them.
+4. Once a week, look at the five biggest lines, and ask what changed.
+
+<ByCloud title="See what each service cost">
+<Fragment slot="aws">
+
+```bash
+aws ce get-cost-and-usage --granularity MONTHLY --metrics UnblendedCost \
+  --time-period Start=2026-12-01,End=2027-01-01 \
+  --group-by Type=DIMENSION,Key=SERVICE
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az consumption usage list --start-date 2026-12-01 --end-date 2026-12-31 \
+  --query "[].{service:consumedService, cost:pretaxCost}" --output table
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```sql
+-- in BigQuery, after switching on the billing export
+SELECT service.description, ROUND(SUM(cost), 2) AS cost
+FROM billing.gcp_billing_export_v1_XXXXXX
+WHERE usage_start_time >= '2026-12-01'
+GROUP BY 1 ORDER BY cost DESC
+```
+
+</Fragment>
+</ByCloud>
+
+## The order to fix things in
+
+**1. Switch off what nobody uses.** Test environments don't need nights and weekends. Running 50 hours a week instead of 168 saves about 70%. Look for unattached disks, old snapshots and idle load balancers.
+
+**2. Make it the right size.** Many servers use under 10% of their CPU. Halve the size, watch for a week, and repeat.
+
+**3. Then commit.** Only now promise to use something for a year. If you commit first, you lock in the waste.
+
+<Viz name="capacity/commitment" />
+
+**4. Use cheaper kinds.** ARM processors, spot machines for work that can restart, and colder storage for old files.
+
+## The costs nobody expects
+
+| Surprise | About how much | What to do |
+|---|---|---|
+| Sending data to the internet | $0.09 per GB on AWS, $0.087 on Azure and $0.12 on Google's premium network, in the US | [CDN](/learn/cloud/cdn-and-dns), compression, smaller images |
+| NAT gateway | About $0.045 an hour **plus** $0.045 per GB, on AWS and Azure | [Private endpoints](/learn/cloud/virtual-networks) for storage |
+| Traffic between zones | $0.01 per GB each way on AWS | Keep chatty services in the same zone when you can |
+| Public IPv4 addresses | $0.005 an hour each on AWS | Release the ones you don't use |
+| Logs | Often as much as the servers | Keep less, for a shorter time |
+
+Prices were checked in December 2026 from public comparisons ([egress and NAT](https://www.alekseialeinikov.com/en/blog/topics/cloud/cloud-cost-optimization-2026-aws-vs-gcp-vs-azure), [zones and egress](https://cloudfathom.com/egress-fees/), [addresses](https://www.cloudcostchefs.com/blog/cloud-networking-costs-ipv4-egress-2026)). They vary by region, so look yours up before you decide.
+
+Data coming **in** is free. Data going **out** isn't. This is a big part of why leaving a cloud is harder than joining one.
+
+## Worked example
+
+A site sends 5 TB of images a month straight from storage.
+
+- 5,000 GB at about $0.09 is roughly **$450 a month**.
+- Modern image formats (WebP or AVIF) can halve the size: about $225.
+- With a CDN in front, most of what's left is served from copies, at the CDN's price.
+
+One afternoon's work, and it saves money every month from then on.
+
+## Measure what matters
+
+A bill that doubles may be good news, if customers tripled. Divide by something real: **cost per order**, or per active user. When that number rises, look closer. When the total rises and that number falls, you're growing well.
+
+<Trade gains="Commitments give you" costs="They take away" gain={["Big, simple savings on steady load", "No change to your software"]} cost={["The freedom to leave or shrink", "Money, if you guess too high"]} />
+
+<Note kind="trap" title="Common mistake: saving on the wrong thing">
+Two engineers spend a month saving $80 a month. Look at the biggest lines first. And don't remove the second zone or the backups to save money. That isn't waste. It's insurance.
+</Note>
+
+## Check yourself
+
+<Check q="Your bill jumped 40% in a week, with no new traffic. Where do you look first?">
+Group the cost by service and compare it with the week before. Common causes are a function that calls itself, a new debug log, a job copying data between regions, or a machine someone forgot.
+</Check>
+<Check q="You need 10 servers by night and 30 by day. How many should you commit to?">
+About 10, because they're always in use. Cover the rest on demand or with spot. You can commit to a little more once the savings are worth the hours you'd waste.
+</Check>

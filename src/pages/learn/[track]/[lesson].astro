@@ -4,7 +4,7 @@ import Reading from "@/layouts/Reading.astro";
 import Icon from "@/components/Icon.astro";
 import Problems from "@/components/Problems.astro";
 import { components } from "@/components/mdx";
-import { getTracks, type Lesson, type Track } from "@/content";
+import { day, getTracks, type Lesson, type Track } from "@/content";
 import { site } from "@/site";
 
 export async function getStaticPaths() {
@@ -12,7 +12,7 @@ export async function getStaticPaths() {
 }
 const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
 const { Content, headings } = await render(lesson.entry);
-const { problems, needs } = lesson.entry.data;
+const { problems, needs, checked } = lesson.entry.data;
 const part = track.parts.find((p) => p.id === lesson.part)!;
 const before = needs.map((n) => {
   const found = track.lessons.find((l) => l.slug === n);
@@ -34,6 +34,7 @@ const all = problems.length ? [...headings, { depth: 2, slug: "practice", text: 
   <Fragment slot="facts">
     <span>Lesson {i + 1} of {track.lessons.length}</span>
     <span>{lesson.minutes} min read</span>
+    {checked && <span>Facts checked {day(checked)}</span>}
     {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
   </Fragment>
   <Content components={components} />

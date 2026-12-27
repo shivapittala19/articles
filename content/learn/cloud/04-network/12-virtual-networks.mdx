@@ -1,0 +1,92 @@
+---
+title: Private networks
+summary: Your own walled-off space, and how a request gets through it. Most of cloud security starts here.
+cover: { viz: network/packet, step: 3 }
+needs: [regions-and-zones]
+checked: 2026-12-28
+---
+A new database with a public address is found by scanners within minutes. They try common passwords all day, every day. The best protection is that they can't reach it at all.
+
+A **virtual network** is a private space inside the cloud. Things in it can talk to each other. Nothing gets in or out unless you allow it.
+
+<Services rows={[["The network", "VPC", "Virtual Network (VNet)", "VPC network"], ["It covers", "One region", "One region", "The whole world"], ["A subnet covers", "One zone", "The whole region", "The whole region"], ["Firewall on a machine", "Security group", "Network security group", "Firewall rules"], ["Way out for private machines", "NAT gateway", "NAT Gateway", "Cloud NAT"], ["Private door to other services", "PrivateLink, gateway endpoints", "Private Link", "Private Service Connect"]]} />
+
+## Public and private
+
+You divide the network into **subnets**.
+
+- A **public** subnet has a route to the internet. Put only the front door there: the load balancer.
+- A **private** subnet doesn't. Put everything else there: servers, databases, caches.
+
+Follow three different requests.
+
+<Viz name="network/packet" />
+
+## Rules that name each other
+
+The most useful habit is to write rules that point at a **group**, not at an address.
+
+| Who | May be reached by | On port |
+|---|---|---|
+| Load balancer | Anyone | 443 |
+| Servers | The load balancer's group | 8080 |
+| Database | The servers' group | 5432 |
+
+Servers come and go with autoscaling, and their addresses change. The rule keeps working, because it's about **what they are**, not where they are.
+
+```hcl
+# Terraform, AWS: only the app servers may reach the database
+resource "aws_vpc_security_group_ingress_rule" "db_from_app" {
+  security_group_id            = aws_security_group.db.id
+  referenced_security_group_id = aws_security_group.app.id
+  ip_protocol                  = "tcp"
+  from_port                    = 5432
+  to_port                      = 5432
+}
+```
+
+## Choosing addresses
+
+A network has a range such as `10.0.0.0/16`. The number after the slash says how many bits are fixed. A smaller number means a bigger network.
+
+| Range | Addresses | Good for |
+|---|---|---|
+| `/16` | 65,536 | A whole network |
+| `/20` | 4,096 | A subnet for containers |
+| `/24` | 256 | A small subnet |
+
+You can't easily change this later. Two mistakes hurt most: subnets too small for all your containers, and two networks that use the **same** range, which can then never be connected. Keep a list, and give each network its own range.
+
+## Connecting networks
+
+| You need | Use |
+|---|---|
+| Two networks to talk | Peering |
+| Many networks to talk | A hub: Transit Gateway, Virtual WAN or Network Connectivity Center |
+| Your office, cheaply | A VPN over the internet |
+| Your data centre, fast and steady | A private line: Direct Connect, ExpressRoute or Cloud Interconnect |
+
+## A real situation
+
+A team's servers read about 1 TB of files from S3 every day. They sit in a private subnet, so all of it goes through the NAT gateway, which charges [about $0.045 for each gigabyte](https://egresscost.com/aws/data-transfer-pricing/). That comes to roughly $1,350 a month, to talk to a service in the same region.
+
+A **gateway endpoint** for S3 is a private route that skips the NAT gateway. On AWS it's free, and it takes one line in a route table. Check this one first when a network bill looks strange.
+
+<Trade gains="Private subnets give you" costs="They cost you" gain={["No address for attackers to find", "One controlled way in, and one way out", "A mistake in one rule isn't a disaster"]} cost={["A NAT gateway, by the hour and by the gigabyte", "You need a safe way in for yourself", "More to understand when something can't connect"]} />
+
+<Note>
+You don't need a public jump server to reach private machines. Session Manager (AWS), Bastion (Azure) and Identity-Aware Proxy (Google Cloud) let you in with your normal sign-in, and they record who connected.
+</Note>
+
+<Note kind="trap" title="Common mistake: 0.0.0.0/0 to fix a connection">
+When something won't connect, it's tempting to open the port to everyone and close it again later. Later rarely comes. Go along the path instead: route, firewall, is it listening, and is it healthy.
+</Note>
+
+## Check yourself
+
+<Check q="Your server can't reach the internet to download updates. What do you check?">
+Does its subnet have a route to a NAT gateway? Is the gateway in a **public** subnet? Do the outbound rules allow it? Does name lookup work?
+</Check>
+<Check q="Why put a private subnet in each of several zones?">
+So that servers and databases can run in more than one. On AWS, a subnet belongs to one zone, so you need one for each zone you use.
+</Check>

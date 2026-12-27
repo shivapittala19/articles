@@ -24,6 +24,8 @@ const learn = defineCollection({
     /** Slugs of lessons in the same track to read first. */
     needs: z.array(z.string()).default([]),
     problems: z.array(problem).default([]),
+    /** When limits, prices and names were last checked. Shown on the page. */
+    checked: z.coerce.date().optional(),
   }),
 });
 

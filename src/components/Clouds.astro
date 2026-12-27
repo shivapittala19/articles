@@ -1,0 +1,23 @@
+---
+/** Picks the platform for every picture and example on the site. The choice is remembered in this browser. */
+const names = { aws: "AWS", azure: "Azure", gcp: "Google Cloud" };
+---
+<span class="clouds" role="group" aria-label="Cloud platform">
+  {Object.entries(names).map(([id, name]) => <button type="button" data-pick={id}>{name}</button>)}
+</span>
+<script>
+  const root = document.documentElement;
+  const mark = () => document.querySelectorAll<HTMLElement>("[data-pick]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.pick === root.dataset.cloud)));
+  document.addEventListener("click", (e) => {
+    const b = (e.target as Element).closest<HTMLElement>("[data-pick]");
+    if (!b || b.dataset.pick === root.dataset.cloud) return;
+    // Pictures and examples above this one may change height. Keep the button under the reader's finger.
+    const before = b.getBoundingClientRect().top;
+    root.dataset.cloud = b.dataset.pick;
+    try { localStorage.cloud = b.dataset.pick; } catch {}
+    mark();
+    document.dispatchEvent(new Event("cloud"));
+    scrollBy({ top: b.getBoundingClientRect().top - before, behavior: "instant" });
+  });
+  mark();
+</script>

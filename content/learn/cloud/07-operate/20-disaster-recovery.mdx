@@ -1,0 +1,74 @@
+---
+title: Surviving a disaster
+summary: How much can you lose, and how fast must you be back? Four plans, and what real outages teach.
+cover: { viz: zones/disaster, step: 1 }
+needs: [regions-and-zones, relational-databases]
+checked: 2026-12-28
+---
+One day a whole region will be unreachable, or someone will delete the wrong thing. You can't choose **whether**. You can choose how much it hurts, and what you pay for that in advance.
+
+Two numbers describe any plan.
+
+- **RPO, recovery point:** how much data may you lose? With a backup every night, up to a day.
+- **RTO, recovery time:** how long may you be down?
+
+Ask the business, not the engineers. "Zero for both" is always the first answer, until someone sees the price.
+
+## Four plans
+
+Try each one.
+
+<Viz name="zones/disaster" />
+
+Different parts can have different plans. Payments may need a warm standby, while the blog is fine with a backup.
+
+<Services rows={[["Copy a database to another region", "Aurora Global Database, cross-region replicas", "Failover groups, geo-replicas", "Cross-region replicas, Spanner"], ["Copy files to another region", "S3 Cross-Region Replication", "Geo-redundant storage", "Dual-region buckets"], ["Send users to the other region", "Route 53", "Front Door, Traffic Manager", "Global load balancer"], ["Backups in one place", "AWS Backup", "Azure Backup", "Backup and DR Service"]]} />
+
+## What real outages teach
+
+<Note kind="story" title="A race in the machinery: AWS, October 2025">
+Two copies of an automatic system updated the same DNS records at once, and [the address of DynamoDB in Virginia vanished](https://aws.amazon.com/message/101925/). It was fixed in under three hours, but new servers couldn't start properly for many hours more, because the systems that launch them had fallen behind. **Lesson:** recovery that depends on starting new servers can fail exactly when you need it. Keep enough running already.
+</Note>
+
+<Note kind="story" title="One blank field: Google Cloud, June 2025">
+New code had been running quietly for two weeks. Then a policy with [empty fields was copied around the world within seconds](https://status.cloud.google.com/incidents/ow5i3PPK96RduMcb1SsW), and the service that checks every request crashed in every region. **Lesson:** more regions don't help against a fault that is copied to all of them. Roll out your own changes one region at a time, configuration included.
+</Note>
+
+<Note kind="story" title="Deleted by a default: UniSuper, 2024">
+A setting was left blank when Google set up a private cloud for this Australian pension fund. It silently got a one-year life, and after a year [it was deleted automatically](https://cloud.google.com/blog/products/infrastructure/details-of-google-cloud-gcve-incident), across both its zones. Over 600,000 members lost access to their accounts for more than a week. Backups that were kept **separately** brought it back. **Lesson:** a copy in the same place, under the same control, isn't a backup.
+</Note>
+
+<Note kind="story" title="Locked out: Railway, May 2026">
+This hosting company lost its Google Cloud production account for [about eight hours](https://www.matthewswong.com/en/blog/cloud-outages-2026-year-in-review/), when an automatic check suspended it. No machine had failed. **Lesson:** your account itself is a single point of failure. Keep backups that another account, or another company, can open.
+</Note>
+
+## Backups that work
+
+The old rule is still a good one: **3-2-1**. Three copies, in two kinds of place, with one of them far away. For the cloud, add two more.
+
+- One copy that **can't be deleted**, even by an administrator, for a fixed time. Attackers go for the backups first.
+- **Zero errors** the last time you restored one. That means you have to try.
+
+## Practise
+
+A plan nobody has tried is a story you tell yourself. Twice a year, pretend.
+
+1. Pick a date and tell everyone.
+2. Follow the written steps exactly. Let someone who **didn't** write them do it.
+3. Time it. Compare with your RTO.
+4. Fix what surprised you. There's always something: a forgotten password, a hard-coded address, or a service that exists only in the first region.
+
+<Trade gains="A second region gives you" costs="It costs you" gain={["You survive the loss of a whole area", "You can move away before a planned change", "Users far away can get faster pages"]} cost={["Up to double the running cost", "Data copied over a distance, so it's slightly behind", "A switch-over that has to be practised"]} />
+
+<Note kind="trap" title="Common mistake: copying is not backing up">
+Copying sends mistakes along too. Delete a table, and it's gone in both places a second later. You need both: copies for lost buildings, and backups for lost data.
+</Note>
+
+## Check yourself
+
+<Check q="Your backup runs at midnight. The database is lost at 6 p.m. What is your actual RPO?">
+Eighteen hours. If the business said one hour, you need backups far more often, or continuous ones that let you return to any moment.
+</Check>
+<Check q="Everything is ready in a second region, but the steps to switch are on a wiki in the first one. What do you do?">
+Keep the instructions, passwords and DNS access somewhere that survives. In a real disaster, people often lose the most time on exactly this.
+</Check>

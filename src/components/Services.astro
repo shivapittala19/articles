@@ -1,0 +1,13 @@
+---
+/** Each row is [what it is, AWS, Azure, Google Cloud]. */
+import { rich } from "@/viz/draw.ts";
+interface Props { head?: string; rows: [string, string, string, string][] }
+const { head = "What you need", rows } = Astro.props;
+const names = ["AWS", "Azure", "Google Cloud"], ids = ["aws", "azure", "gcp"];
+---
+<table class="services">
+  <thead><tr><th>{head}</th>{names.map((n, i) => <th class={`col-${ids[i]}`}>{n}</th>)}</tr></thead>
+  <tbody>
+    {rows.map(([what, ...by]) => <tr><th scope="row" set:html={rich(what)} />{by.map((v, i) => <td class={`col-${ids[i]}`} data-name={names[i]}><span set:html={rich(v)} /></td>)}</tr>)}
+  </tbody>
+</table>

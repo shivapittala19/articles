@@ -1,0 +1,109 @@
+---
+title: Infrastructure as code
+summary: Write down what you want, and let a tool make it so. Repeatable, reviewable and undoable.
+cover: { viz: operate/plan, step: 4 }
+needs: [what-is-the-cloud]
+checked: 2026-12-28
+---
+Someone built production by clicking, two years ago. They've left. Now you need the same thing in another region, and nobody knows every setting. Is that port open on purpose?
+
+With **infrastructure as code** (IaC), your servers, networks and permissions are described in files. The files are in Git, so you can see who changed what, and why.
+
+<Viz name="operate/plan" />
+
+## The tools
+
+<Services rows={[["The platform's own", "CloudFormation, CDK", "Bicep", "Infrastructure Manager"], ["Works with all three", "Terraform, OpenTofu, Pulumi", "Terraform, OpenTofu, Pulumi", "Terraform, OpenTofu, Pulumi"]]} />
+
+Terraform and its open-source relative OpenTofu work with every platform, but the files aren't portable. A bucket on AWS and a bucket on Google Cloud are described differently. What carries over is the way of working.
+
+<ByCloud title="A private bucket that keeps old versions">
+<Fragment slot="aws">
+
+```hcl
+resource "aws_s3_bucket" "photos" {
+  bucket = "shop-photos-prod"
+  lifecycle { prevent_destroy = true }
+}
+
+resource "aws_s3_bucket_versioning" "photos" {
+  bucket = aws_s3_bucket.photos.id
+  versioning_configuration { status = "Enabled" }
+}
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```hcl
+resource "azurerm_storage_account" "shop" {
+  name                            = "shopphotosprod"
+  resource_group_name             = azurerm_resource_group.shop.name
+  location                        = "centralindia"
+  account_tier                    = "Standard"
+  account_replication_type        = "ZRS"
+  allow_nested_items_to_be_public = false
+  blob_properties { versioning_enabled = true }
+  lifecycle { prevent_destroy = true }
+}
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```hcl
+resource "google_storage_bucket" "photos" {
+  name                        = "shop-photos-prod"
+  location                    = "ASIA-SOUTH1"
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  versioning { enabled = true }
+  lifecycle { prevent_destroy = true }
+}
+```
+
+</Fragment>
+</ByCloud>
+
+## The state file
+
+Terraform has to remember which real thing belongs to which line of your files. It writes this in the **state**. Treat it with care.
+
+- Keep it in shared storage, not on a laptop.
+- **Lock** it, so that two people can't apply at the same time.
+- It can contain passwords in plain text, so limit who can read it.
+- Split it up. If one state holds everything, one mistake can reach everything. Keep networks, databases and apps apart.
+
+## A good way to work
+
+1. Change a file in a branch.
+2. The build system runs `plan` and posts the result.
+3. A person reads it. Look for the words **destroy** and **replace**.
+4. After approval, the build system runs `apply`. Nobody applies from a laptop.
+
+In an emergency, someone will use the console, and that's all right. Write the change into the files the next day, or the next `apply` will quietly undo the fix.
+
+<Trade gain={["Build the same thing again in minutes", "Every change is reviewed and recorded", "Testing really matches production"]} cost={["Slower than clicking, for the first one", "The state is one more thing to protect", "A wrong file can remove a lot, very quickly"]} />
+
+## A real situation
+
+A company has test, staging and production, and a bug appears only in production. After two days they find the cause: someone had raised a timeout by hand, a year ago, in the other two.
+
+They describe the environment **once**, as a module, and use it three times with different sizes. Now the differences between environments fit on one screen, because they're the only thing written down for each.
+
+<Note>
+Bringing something that already exists under control is called **importing**. Do it piece by piece, starting with what changes most. You're finished with a piece when `plan` says there is nothing to change.
+</Note>
+
+<Note kind="trap" title="Common mistake: secrets in the files">
+A password in a Terraform file is a password in Git. Let the tool create it straight in a [secrets manager](/learn/cloud/secrets-and-encryption), or let the database look after its own password.
+</Note>
+
+## Check yourself
+
+<Check q="The plan says '1 to destroy, 1 to add' for your database, and you only changed its name. What happened?">
+Some settings can't be changed on a running thing, so the tool makes a new one and deletes the old. Stop. Find another way, or move the data first.
+</Check>
+<Check q="Why run plan every night, even when nobody changed the files?">
+To catch drift. If the plan isn't empty, someone or something changed reality without the files, and you'd rather know today.
+</Check>

@@ -1,0 +1,90 @@
+---
+title: Observability
+summary: Metrics, logs and traces. How to find out what's wrong before your customers tell you.
+cover: { viz: operate/trace, step: 3 }
+needs: [load-balancers]
+checked: 2026-12-28
+---
+"The site is slow." That's all the message says. You have twelve services, three databases and no idea where to begin.
+
+Three kinds of signals answer three different questions.
+
+| Signal | Answers | Example | Cost |
+|---|---|---|---|
+| **Metric** | Is something wrong? | Checkout takes 900 ms | Low |
+| **Trace** | Where? | 440 ms of it in the price service | Medium |
+| **Log** | Why? | The query that ran five times | High, because there are so many |
+
+<Viz name="operate/trace" />
+
+<Services rows={[["Metrics and alerts", "CloudWatch", "Azure Monitor", "Cloud Monitoring"], ["Logs", "CloudWatch Logs", "Log Analytics", "Cloud Logging"], ["Traces", "X-Ray, CloudWatch", "Application Insights", "Cloud Trace"], ["Who changed what", "CloudTrail", "Activity log", "Cloud Audit Logs"]]} />
+
+Collect them with **OpenTelemetry**, an open standard that all three accept. Then you can change where the data goes without changing your code.
+
+## Four numbers to start with
+
+For each service, watch these. Google calls them the four golden signals.
+
+1. **Latency.** How long requests take.
+2. **Traffic.** How many there are.
+3. **Errors.** How many fail.
+4. **Saturation.** How close to full you are.
+
+Don't use averages for latency. If 95 people wait 100 ms and 5 people wait 10 seconds, the average is about 600 ms, which describes nobody. Use **percentiles**. The p95 is the time that 95% of requests beat. The slow 5% are often your biggest customers, because they have the most data.
+
+## How reliable should it be?
+
+100% isn't the answer. It's impossible, and even trying costs far too much. Choose a target you can defend, and turn it into minutes.
+
+| Target | Downtime in 30 days | Suits |
+|---|---|---|
+| 99% | 7.2 hours | An internal tool |
+| 99.9% | 43 minutes | Most products |
+| 99.99% | 4.3 minutes | Payments, sign-in |
+
+Those minutes are your **error budget**. While there's some left, release often. When it's used up, slow down and fix what keeps breaking. It turns an argument between "faster" and "safer" into arithmetic.
+
+## Alerts people don't ignore
+
+An alert at 3 a.m. should mean two things: **customers are affected**, and **a person can do something about it now**.
+
+- Alert on what people feel: errors and slow pages. Not on CPU at 80%, which may be perfectly fine.
+- Link every alert to a short page that says what to check first.
+- If an alert fires and nobody does anything, change it or delete it. Ten false alarms teach everyone to ignore the eleventh.
+
+## Logs you can search
+
+```python
+import json, sys
+
+def log(level, message, **fields):
+    """One line of JSON: easy for a machine to search."""
+    print(json.dumps({"level": level, "message": message, **fields}), file=sys.stdout)
+
+log("error", "payment failed", request_id="7f3a", order_id=981, reason="timeout", ms=3004)
+```
+
+Now you can ask for every payment that failed with a timeout and took over three seconds. With a plain sentence, you can't.
+
+Give each request an ID at the front door, pass it to every service, and write it in every line. That single habit is worth more than any tool.
+
+<Note kind="trap" title="Common mistake: logging everything for ever">
+Logs can cost more than the servers that write them. Keep detailed ones for a week or two, move the rest to [cheap storage](/learn/cloud/log-pipeline), and keep only a sample of ordinary successful requests. Never log passwords, tokens or card numbers.
+</Note>
+
+## A real situation
+
+A shop has 200 graphs, and it still hears about problems from customers on social media.
+
+They start again with one question: **can people buy?** A small script places a test order every minute, from outside. If it fails twice, someone is called. That one check catches a broken payment provider, an expired certificate and a wrong DNS record. All 200 graphs were green each time.
+
+<Trade gain={["Minutes to find a fault instead of hours", "Proof that a change helped", "Calm nights, when alerts mean something"]} cost={["Real money for storing it all", "A little work in every service", "Discipline: bad alerts must be fixed or removed"]} />
+
+## Check yourself
+
+<Check q="CPU, memory and error graphs all look normal, but sales have dropped to zero. What's missing?">
+A measure of the business itself: orders each minute. Perhaps the Buy button is broken in the browser, so your servers never see a request.
+</Check>
+<Check q="Your p50 is 80 ms and your p99 is 6 seconds. What does that suggest?">
+Most requests are fine, and one kind is very slow. Look at traces of only the slow ones, and ask what they have in common: a big customer, a cold start, or a missing index.
+</Check>

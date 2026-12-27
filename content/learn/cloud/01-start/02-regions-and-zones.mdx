@@ -1,0 +1,88 @@
+---
+title: Regions and availability zones
+summary: Where your things actually live, and how to survive losing a building.
+cover: { viz: zones/failure, step: 2 }
+needs: [what-is-the-cloud]
+checked: 2026-12-28
+---
+The cloud is made of buildings. They lose power, they overheat, and occasionally something far worse happens. The platforms are honest about this and give you a map, so you can decide what you're willing to lose.
+
+- A **region** is a place, such as Mumbai. Choose it to be near your users and to follow the law.
+- A **zone** is one or more data centres inside a region, with separate power, cooling and network. Zones are close enough to talk quickly, usually within a millisecond or two, and far enough apart that one fire doesn't reach the next.
+- An **edge location** is a small site in hundreds of cities that keeps copies of your content. See [CDN and DNS](/learn/cloud/cdn-and-dns).
+
+<Viz name="zones/failure" />
+
+## What exists today
+
+<Services head="" rows={[["How many regions", "40, with 127 zones", "More than 80 announced", "43, with 130 zones"], ["In India", "Mumbai, Hyderabad", "Central, South and West India", "Mumbai, Delhi"], ["Zone names", "`ap-south-1a`", "`1`, `2`, `3`", "`asia-south1-a`"], ["Services that span zones", "S3, DynamoDB, Lambda", "Zone-redundant options", "Cloud Storage, Cloud Run"]]} />
+
+Azure counts regions it has announced, so the numbers don't compare directly. Not every Azure region has zones, so check before you choose one.
+
+<Note>
+On AWS, zone names are shuffled. Your `ap-south-1a` may not be the same building as another account's. When accounts have to agree, use the zone **ID**, such as `aps1-az1`.
+</Note>
+
+## What does each step protect you from?
+
+| You run in | You survive | Extra cost | Extra effort |
+|---|---|---|---|
+| One zone | One machine failing | None | None |
+| Several zones | A building failing | Small: some spare capacity, and traffic between zones | Low |
+| Several regions | A whole city failing | Large: often close to double | High, because data must be copied over a distance |
+
+For most products, **several zones in one region** is the right answer. Go further when an hour of downtime costs more than running twice.
+
+<Note kind="story" title="It really happened: one hot room in Virginia">
+On 7 May 2026, cooling units failed in a single AWS data hall in Virginia, and servers in one zone lost power. Machines and disks there were unavailable, and [full recovery took about 28 hours](https://shattered.io/aws-outage-28-hours-us-east-1-2026/). Coinbase, FanDuel and CME Group were all affected. Systems spread across zones had somewhere to go. Systems with one important piece in that zone did not.
+</Note>
+
+<Note kind="story" title="It really happened: when zones weren't enough">
+In March 2026, drone strikes damaged AWS facilities in the UAE and Bahrain. Several zones in the same region were hit. In September, AWS said it [couldn't restore data that was stored only in Bahrain](https://www.matthewswong.com/en/blog/cloud-outages-2026-year-in-review/). Zones protect you from accidents. Only a copy **in another region** protects you from something that hits a whole area.
+</Note>
+
+## How to choose a region
+
+1. **Law first.** Some data must stay in a country. Payment data in India is one example.
+2. **Then distance.** Light in a cable needs about 1 ms for every 100 km, there and back. Mumbai to Virginia is roughly 200 ms for each round trip.
+3. **Then services.** New features reach the largest regions first. Check that yours has what you need.
+4. **Then price.** The same machine can cost noticeably more in one region than in another.
+
+## Try it
+
+See how far each region is from you.
+
+<ByCloud title="List the regions">
+<Fragment slot="aws">
+
+```bash
+aws ec2 describe-regions --query "Regions[].RegionName" --output text
+curl -s -o /dev/null -w "%{time_connect}s\n" https://ec2.ap-south-1.amazonaws.com
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az account list-locations --query "[].{name:name, place:displayName}" --output table
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud compute regions list
+gcloud compute zones list --filter="region:asia-south1"
+```
+
+</Fragment>
+</ByCloud>
+
+## Check yourself
+
+<Check q="You run three servers in three zones, each 90% busy. Are you safe if one zone fails?">
+No. The other two would need to do 135% of what they can. With three zones, keep each below about 65%, so that two can carry everything.
+</Check>
+<Check q="Your servers are in three zones, but your database is in one. What have you gained?">
+Very little. If the database's zone fails, everything fails. The whole chain has to survive, not just the easy part.
+</Check>

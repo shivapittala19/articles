@@ -2,12 +2,14 @@
 import Base from "@/layouts/Base.astro";
 import Thumb from "@/components/Thumb.astro";
 import Legend from "@/components/Legend.astro";
+import Clouds from "@/components/Clouds.astro";
 import Icon from "@/components/Icon.astro";
 import { getTracks, type Track } from "@/content";
 export const getStaticPaths = async () => (await getTracks()).map((track) => ({ params: { track: track.id }, props: { track } }));
 const { track } = Astro.props as { track: Track };
 const problems = track.lessons.flatMap((l) => l.entry.data.problems);
 const count = new Set(problems.map((p) => p.url)).size;
+const clouds = track.lessons.some((l) => /<ByCloud|<Services/.test(l.entry.body ?? ""));
 const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.length ?? 0), 0);
 ---
 <Base title={track.title} description={track.summary}>
@@ -20,6 +22,7 @@ const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.l
         <a class="btn main" data-continue href={track.lessons[0].url}>Start with lesson 1</a>
         {count > 0 && <a class="btn" href={`${track.url}/practice`}>All practice problems</a>}
       </div>
+      {clouds && <div class="pick"><p>Show pictures and examples for</p><Clouds /></div>}
       <div class="meter"><i></i></div>
       <p class="quiet-text" data-count>0 of {track.lessons.length} lessons finished</p>
     </header>

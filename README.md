@@ -27,6 +27,7 @@ You can also write on your phone: open the folder on GitHub, choose **Add file**
 | `content/problems` | Single problems, worked through | `/problems/...` |
 | `content/cheatsheets` | Quick references | `/cheatsheets/...` |
 | `content/learn/dsa` | Data structures and algorithms | `/learn/dsa/...` |
+| `content/learn/cloud` | AWS, Azure and Google Cloud, side by side | `/learn/cloud/...` |
 | `content/learn/system-design` | System design, ready for its first lesson | `/learn/system-design/...` |
 | `content/learn/hld` | High-level design, ready for its first lesson | `/learn/hld/...` |
 | `content/learn/lld` | Low-level design, ready for its first lesson | `/learn/lld/...` |
@@ -56,6 +57,7 @@ Pages are Markdown, plus these. Nothing needs importing.
 
 <Note>Something useful to know.</Note>
 <Note kind="trap">A mistake people make.</Note>
+<Note kind="story">Something that really happened.</Note>
 
 <Check q="A question?">The answer, hidden until it is opened.</Check>
 
@@ -79,7 +81,9 @@ They mean the same thing in every picture.
 
 ### Add an animation
 
-An animation is a small function in `src/viz/algos` that runs the algorithm and takes a "shot" at each step. Copy a short one, such as `binary` in `search.ts`, and change it. `src/viz/types.ts` lists everything you can draw: rows, grids, graphs, stacks, chips and time spans.
+An animation is a small function in `src/viz/algos` that runs the algorithm and takes a "shot" at each step. Copy a short one, such as `binary` in `search.ts`, and change it. `src/viz/types.ts` lists everything you can draw: rows, grids, graphs, stacks, chips, time spans and systems (boxes joined by arrows).
+
+For cloud lessons there are also `<Services>` (one row per idea, one column per platform), `<ByCloud>` (a different example for each platform) and `<Trade>` (what you gain, what you give up). An animation with `clouds: true` receives the chosen platform and uses its service names, which live in `src/viz/clouds.ts`. Prices and limits change, so set `checked: 2026-12-28` at the top of a lesson when you last confirmed them.
 
 ## Check your work
 

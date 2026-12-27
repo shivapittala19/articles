@@ -1,0 +1,102 @@
+---
+title: Containers and Kubernetes
+summary: Package your app once and run it anywhere. Then decide how much machinery you really need.
+cover: { viz: deploys/rolling, step: 2 }
+needs: [virtual-machines]
+checked: 2026-12-28
+---
+"It works on my machine" is a real problem. Your laptop has one version of Python, the server has another, and a missing library takes the site down.
+
+A **container** packs your app together with everything it needs. The same package runs on your laptop, in testing and in production. Unlike a virtual machine, it doesn't bring a whole operating system, so it's small and starts in a second or so.
+
+## The pieces
+
+1. **Image.** The package, built from a `Dockerfile`.
+2. **Registry.** The shelf where images are stored.
+3. **Orchestrator.** The manager that keeps the right number of copies running, replaces broken ones and releases new versions.
+
+<Services rows={[["Registry", "ECR", "Container Registry", "Artifact Registry"], ["The simple way", "ECS on Fargate", "Container Apps", "Cloud Run"], ["Kubernetes", "EKS", "AKS", "GKE"], ["Kubernetes, fewer machines to manage", "EKS Auto Mode", "AKS Automatic", "GKE Autopilot"], ["Down to zero when idle", "No, on Fargate", "Yes", "Yes"]]} />
+
+## Releasing without downtime
+
+An orchestrator replaces copies **a few at a time**, and checks each new one before it gets any traffic. Try the broken version too.
+
+<Viz name="deploys/rolling" />
+
+Everything rests on the **health check**. A good one answers quickly and says no when the app really can't serve. Keep two questions apart.
+
+- **Ready?** Should this copy get traffic now? Say no while starting up, or while the database can't be reached.
+- **Alive?** Is it stuck for good and in need of a restart? Don't check the database here. If you do, one slow database restarts every copy you have.
+
+```yaml
+# Kubernetes: two different questions
+readinessProbe:
+  httpGet: { path: /ready, port: 8080 }
+  periodSeconds: 5
+livenessProbe:
+  httpGet: { path: /alive, port: 8080 }
+  periodSeconds: 10
+  failureThreshold: 6
+```
+
+## Do you need Kubernetes?
+
+Kubernetes is powerful and works the same way on every cloud. It's also a system you have to learn, upgrade and secure. Most teams with a handful of services don't need it.
+
+| Your situation | Use |
+|---|---|
+| A few web services and workers | ECS on Fargate, Container Apps or Cloud Run |
+| One small container that's often idle | Cloud Run or Container Apps, scaled to zero |
+| Dozens of services and a team to look after the platform | Kubernetes |
+| You must run the same way on several clouds or on site | Kubernetes |
+| Special needs: GPUs, unusual networking, your own scheduling | Kubernetes |
+
+<Trade gains="What Kubernetes gives you" costs="What it asks for" gain={["The same tools on every cloud", "A huge set of ready-made add-ons", "Fine control over almost everything"]} cost={["Regular version upgrades that you must plan", "Many more parts that can be set up wrong", "Someone whose job is to look after it"]} />
+
+## A real situation
+
+A company runs one large app. A small change to invoices means releasing everything, so they release only once a month, and every release is scary.
+
+They don't start with fifty tiny services. They put the **whole app** in one container first. Now testing and production match, and releases can be rolled back in a minute. Only then do they split off the part that changes most. The container solved the release problem. Splitting solves a team problem, and it can wait.
+
+## Try it
+
+<ByCloud title="Release a new version">
+<Fragment slot="aws">
+
+```bash
+aws ecs update-service --cluster shop --service web --task-definition web:12
+aws ecs wait services-stable --cluster shop --services web
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az containerapp update --name web --resource-group shop \
+  --image shopregistry.azurecr.io/web:12
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud run deploy web --region=asia-south1 \
+  --image=asia-south1-docker.pkg.dev/my-project/shop/web:12
+```
+
+</Fragment>
+</ByCloud>
+
+<Note kind="trap">
+Don't release an image called `latest`. You can't tell which version is running, and you can't go back to the one before. Use a version number or the commit ID.
+</Note>
+
+## Check yourself
+
+<Check q="During a release, some users see an error about a missing database column. Why?">
+Both versions run side by side for a while. The new code dropped a column that the old code still uses. Do it in two releases: first stop using the column, then remove it.
+</Check>
+<Check q="Your container is stopped and loses half its requests. What did it miss?">
+A polite shutdown. The platform sends a stop signal (`SIGTERM`) and then waits a little. Stop taking new requests, finish the open ones, and then exit.
+</Check>

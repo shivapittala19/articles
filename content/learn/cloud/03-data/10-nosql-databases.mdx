@@ -1,0 +1,77 @@
+---
+title: NoSQL databases
+summary: Databases that grow almost without limit, if you know your questions in advance.
+cover: { viz: stores/hotKeys, step: 5 }
+needs: [relational-databases]
+checked: 2026-12-28
+---
+A relational database lives mainly on one machine. When that isn't enough, someone has to split the data over many. NoSQL databases do this from the first day. In return, they ask you to give something up: you can't ask any question you like and expect it to be fast.
+
+<Services rows={[["Key-value and documents", "DynamoDB", "Cosmos DB", "Firestore"], ["Very wide tables, huge volumes", "Keyspaces", "Cosmos DB for Cassandra", "Bigtable"], ["MongoDB-style", "DocumentDB", "DocumentDB, Cosmos DB for MongoDB", "Firestore with MongoDB compatibility"], ["Pay per", "Read and write", "Request unit (RU)", "Document read and written, or per node"]]} />
+
+## The partition key is everything
+
+Each record has a **partition key**. The database runs it through a [hash](/learn/dsa/hashing) to pick the machine. Records with the same key live together. A good key spreads the work, and a bad one sends it all to the same place.
+
+Try all three keys below.
+
+<Viz name="stores/hotKeys" />
+
+The limits are real. One DynamoDB partition handles [1,000 writes and 3,000 reads a second](https://docs.aws.amazon.com/en_us/amazondynamodb/latest/developerguide/warm-throughput-scenarios.html). In Cosmos DB, everything under one key shares [10,000 request units a second and 20 GB](https://learn.microsoft.com/azure/cosmos-db/concepts-limits). The whole table can be enormous, and one busy key will still be refused.
+
+| Good keys | Bad keys |
+|---|---|
+| User ID, order ID, device ID | Today's date |
+| Anything with very many different values | Status, country, yes or no |
+| Values that are used about equally | One huge customer among small ones |
+
+## Design from your questions
+
+With SQL, you design the data and work out the queries later. Here it's the reverse. **Write down every question first.**
+
+For a shop, that might be:
+
+1. Show one customer's profile.
+2. Show that customer's orders, newest first.
+3. Show one order with its items.
+
+One table can answer the first two with a single read each, because related things share a key and are sorted by a second one.
+
+| Partition key | Sort key | Data |
+|---|---|---|
+| `CUSTOMER#42` | `PROFILE` | Asha, Bengaluru |
+| `CUSTOMER#42` | `ORDER#2026-12-28#981` | ₹499, paid |
+| `CUSTOMER#42` | `ORDER#2026-12-20#944` | ₹1,250, delivered |
+| `ORDER#981` | `ITEM#1` | Blue mug, 2 |
+
+"All orders above ₹1,000 last month, by city" isn't on the list. This design can't answer it cheaply. Send a copy to a [data warehouse](/learn/cloud/data-warehouses) for questions like that.
+
+## Fresh or fast?
+
+Copies of your data live on several machines. You choose how careful a read should be.
+
+- **Strong:** always the newest value. It costs more, or takes longer.
+- **Eventual:** perhaps a moment old. Cheaper and faster.
+
+DynamoDB reads are eventual unless you ask, and a strong read costs twice as much. Cosmos DB offers five levels between the two. Firestore reads are strong by default. Use strong for money and stock, and eventual for likes and view counts.
+
+## When it's the right choice
+
+<Trade gains="Choose NoSQL when" costs="Stay with SQL when" gain={["You need very high traffic with steady speed", "You know the questions, and they're simple lookups", "Traffic jumps up and down, and you want to pay per request"]} cost={["You're still discovering what the product does", "You need joins, reports and new questions every week", "Your data fits on one good machine, which it usually does"]} />
+
+<Note kind="story" title="In the real world">
+Amazon's own shops run on DynamoDB. At a talk in December 2025, its engineers said the stores business [peaked at 151 million requests a second](https://dev.to/kazuya_dev/aws-reinvent-2025-an-insiders-look-into-architecture-choices-for-amazon-dynamodb-dat436-49dl) on Prime Day. That's possible because each request is a simple lookup by key, spread over a very large number of partitions.
+</Note>
+
+<Note kind="trap" title="Common mistake: scanning">
+If you find yourself reading the whole table and filtering in your code, the design doesn't match the question. A scan is slow, and you pay for every record it reads. Add an index, or store the data a second way.
+</Note>
+
+## Check yourself
+
+<Check q="A celebrity joins your app, and one user ID now gets half of all reads. What can you do?">
+Put a [cache](/learn/cloud/caching) in front for that profile. For writes, split that one key into several, such as `USER#7#0` to `USER#7#9`, and combine them when reading.
+</Check>
+<Check q="Why is an order's time a poor partition key but a good sort key?">
+As a partition key, everything written now goes to one partition. As a sort key it only orders records **within** a customer, which is exactly how you want to read them.
+</Check>

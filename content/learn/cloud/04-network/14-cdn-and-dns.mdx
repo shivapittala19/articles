@@ -1,0 +1,67 @@
+---
+title: CDN and DNS
+summary: Bring your content close to people, and decide where their requests go in the first place.
+cover: { viz: network/edge, step: 4 }
+needs: [load-balancers]
+checked: 2026-12-28
+---
+You can't make light go faster. A page that needs ten round trips from London to Mumbai takes over a second before it shows anything, however good your code is. The only cure is to be **closer**.
+
+A **content delivery network** (CDN) keeps copies in hundreds of cities.
+
+<Viz name="network/edge" />
+
+<Services rows={[["CDN", "CloudFront", "Front Door", "Cloud CDN, Media CDN"], ["DNS", "Route 53", "Azure DNS, Traffic Manager", "Cloud DNS"], ["Code at the edge", "CloudFront Functions, Lambda@Edge", "Front Door rules", "Service Extensions"]]} />
+
+## You decide what is copied
+
+The CDN does what your headers tell it.
+
+| Content | Header | Why |
+|---|---|---|
+| `app.9f2c.js`, with a version in its name | `max-age=31536000, immutable` | It never changes, so keep it for a year |
+| The home page | `max-age=60, stale-while-revalidate=300` | Fresh within a minute, and never slow |
+| Someone's account page | `private, no-store` | It must **never** be shared |
+
+The last row is a safety rule. If a CDN stores one person's account page, it can show it to the next visitor.
+
+Even for pages that can't be cached, a CDN helps. The secure connection is set up nearby, and the rest of the way uses the platform's own fast network.
+
+## DNS: the first question
+
+Before anything else, a browser asks: where is `shop.example.com`? **DNS** answers with an address, and the answer is remembered for a while. That time is the **TTL**.
+
+A smart DNS service can give different people different answers.
+
+- **Nearest region:** send people in Europe to Frankfurt.
+- **By weight:** send 5% to the new system.
+- **Failover:** if the first region is unhealthy, answer with the second.
+
+DNS failover isn't instant. Some networks keep old answers longer than they should. Lower the TTL to about 60 seconds **a day before** a planned move, not at the moment you need it.
+
+<Note kind="story" title="It really happened: Azure Front Door, October 2025">
+On 29 October 2025, a faulty configuration spread through Azure Front Door across the world. Sites behind it, including Microsoft's own, had errors [from about 15:45 to 00:05 UTC](https://helpdeskgeek.com/microsoft-azure-outage-what-happened-and-how-it-was-fixed/), over eight hours. The servers behind it were fine. People just couldn't reach them. A worldwide service is also a worldwide risk, so know how you'd [go around it](https://techcommunity.microsoft.com/blog/azurenetworkingblog/-/4479416) before you need to.
+</Note>
+
+<Note kind="story" title="It really happened: an empty DNS answer, October 2025">
+Nine days earlier, two automatic systems at AWS raced each other, and the DNS record for DynamoDB in Virginia [ended up empty](https://aws.amazon.com/message/101925/). The database was running, but nobody could find it. Many other AWS services depend on DynamoDB, so the effects lasted into the next afternoon. When everything seems to be down, check DNS.
+</Note>
+
+## It saves money too
+
+Sending data out to the internet is one of the more expensive things a cloud does. A CDN answers from its own copy, often at a lower price per gigabyte, and your servers do less. For sites with many images or videos, a CDN usually pays for itself. See [cloud cost](/learn/cloud/cloud-cost).
+
+<Trade gain={["Fast pages for people far away", "Sudden crowds are absorbed before they reach you", "Protection from many kinds of attack"]} cost={["Old copies, if names and headers are careless", "One more place to look when something is wrong", "A mistake in caching can show private data"]} />
+
+<Note kind="trap" title="Common mistake: clearing the cache on every release">
+Clearing copies worldwide takes time and sometimes costs money. Give each file a new name when its content changes. Then there's nothing to clear.
+</Note>
+
+## Check yourself
+
+<Check q="You fixed a spelling mistake on the home page an hour ago. Some people still see the old one. Why?">
+A copy is still valid somewhere: at the CDN, or in their own browser. You can clear the CDN, but not their browser. Use short times for pages, and long times only for files with a version in the name.
+</Check>
+<Check q="Does a CDN help an API whose answers are different for everyone?">
+A little. The connection is set up closer to the user, and attacks are stopped early. The answers themselves still come from your servers.
+</Check>

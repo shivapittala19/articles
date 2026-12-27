@@ -1,0 +1,108 @@
+---
+title: Identity and access
+summary: Who may do what, on which thing. The most important service in any cloud, and the easiest to get wrong.
+cover: { viz: guard/policy, step: 4, block: 1 }
+needs: [what-is-the-cloud]
+checked: 2026-12-28
+---
+In your own building, a locked door protects the servers. In the cloud, **permission** is the door. Anyone with the right permission can copy your data or delete your company, from anywhere in the world.
+
+Every request, from a person, a server or a function, is checked before it happens.
+
+<Viz name="guard/policy" />
+
+Remember three rules.
+
+1. If nothing says yes, the answer is **no**.
+2. A clear **deny** beats every allow.
+3. Give the least that works, and add more when something fails.
+
+## The words, on each platform
+
+<Services rows={[["Identity for a person", "IAM Identity Center user", "Entra ID user", "Google account, Cloud Identity"], ["Identity for software", "**Role**", "**Managed identity**", "**Service account**"], ["The permissions", "Policy", "Role definition", "Role"], ["Connecting the two", "Attach a policy to a role", "Role assignment, at a scope", "Binding, on a resource"], ["Limits for the whole company", "Service control policies", "Azure Policy, management groups", "Organization policies, deny policies"]]} />
+
+One trap: the word "role" means different things. In AWS, a role is **who you become**. In Azure and Google Cloud, a role is **a set of permissions** that you give to someone.
+
+## Software shouldn't have passwords
+
+An access key in your code is a password that never expires. It gets copied into a chat, a laptop, a public repository. Bots find leaked keys within minutes.
+
+Give the **machine itself** an identity instead. The platform hands it short-lived credentials and changes them all the time. Your code contains no secret at all.
+
+<ByCloud title="Let the app read photos, and nothing else">
+<Fragment slot="aws">
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": "s3:GetObject",
+    "Resource": "arn:aws:s3:::shop-photos/*"
+  }]
+}
+```
+
+Attach this policy to the role that your server, container or function uses.
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az role assignment create \
+  --assignee-object-id "$APP_IDENTITY" --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Reader" \
+  --scope "$STORAGE_ID/blobServices/default/containers/photos"
+```
+
+`APP_IDENTITY` is the managed identity of your app.
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud storage buckets add-iam-policy-binding gs://shop-photos \
+  --member="serviceAccount:web@my-project.iam.gserviceaccount.com" \
+  --role="roles/storage.objectViewer"
+```
+
+</Fragment>
+</ByCloud>
+
+The same idea works for releases. GitHub Actions can sign in to all three clouds with a short-lived token (OIDC), so you don't need to store a cloud key in GitHub.
+
+<Note kind="story" title="It really happened: Capital One, 2019">
+A firewall server at Capital One was set up in a way that let an outsider use it to make requests **on its behalf**. From it, they got the temporary credentials of the server's role. That role had [far more access than a firewall needs](https://krebsonsecurity.com/2019/08/what-we-can-learn-from-the-capital-one-hack/): it could list and read files in the bank's storage. Data about [roughly 100 million people in the US and 6 million in Canada](https://www.cloudsek.com/pt-br/knowledge-base/capital-one-data-breach) was taken. One mistake let someone in. The wide permissions turned it into a disaster.
+</Note>
+
+Two lessons from that. First, give each part its own small role. Second, on AWS, require version 2 of the instance metadata service (IMDSv2), which blocks the simple form of this trick.
+
+## How to give the least
+
+1. Start from a ready-made role that is close to what you need.
+2. Run the app for a few weeks.
+3. Ask the platform what was **really used**: Access Analyzer on AWS, access reviews on Azure, or IAM Recommender on Google Cloud.
+4. Remove the rest.
+
+Do it in that order. If you try to guess the perfect policy on the first day, you'll get stuck and give everyone admin.
+
+## People
+
+- Sign in through one place, with **multi-factor** for everyone. When someone leaves, you switch off one account.
+- Nobody works as an administrator all day. Ask for more rights when needed, for an hour, with a reason that gets recorded.
+- Lock away the root or global admin account. Use it for emergencies, and get an alert whenever it signs in.
+
+<Trade gains="Tight permissions give you" costs="They cost you" gain={["One stolen credential does little harm", "A mistyped command can't delete production", "A clear answer to who did what"]} cost={["Things fail at first, with confusing errors", "Someone has to review access regularly", "A little friction, every day"]} />
+
+<Note kind="trap" title="Common mistake: a star in both places">
+`"Action": "*", "Resource": "*"` makes the error go away and gives your thumbnail function the power to delete your backups. Read the error message. It nearly always names the one permission that is missing.
+</Note>
+
+## Check yourself
+
+<Check q="Your function has permission to read the bucket but still gets 'access denied'. Name two reasons.">
+The files are encrypted, and the function may not use the **key**. Or something else says no: a bucket policy, or a rule for the whole organisation.
+</Check>
+<Check q="A former employee's access key still works. How do you make sure it can't happen again?">
+Stop creating long-lived keys. People sign in through a central system and get credentials that last hours, so removing the person removes everything.
+</Check>

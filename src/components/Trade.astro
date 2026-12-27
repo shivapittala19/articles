@@ -1,0 +1,10 @@
+---
+/** What a choice gives you, and what it costs. */
+import { rich } from "@/viz/draw.ts";
+interface Props { gain: string[]; cost: string[]; gains?: string; costs?: string }
+const { gain, cost, gains = "You gain", costs = "You give up" } = Astro.props;
+---
+<div class="trade">
+  <div class="gain"><p>{gains}</p><ul>{gain.map((x) => <li set:html={rich(x)} />)}</ul></div>
+  <div class="cost"><p>{costs}</p><ul>{cost.map((x) => <li set:html={rich(x)} />)}</ul></div>
+</div>

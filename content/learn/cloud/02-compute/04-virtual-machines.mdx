@@ -1,0 +1,108 @@
+---
+title: Virtual machines and autoscaling
+summary: A whole computer that you rent by the second, and a rule that adds more when it gets busy.
+cover: { viz: capacity/autoscale, step: 5 }
+needs: [regions-and-zones]
+checked: 2026-12-28
+---
+A virtual machine (VM) is a slice of a big server that behaves like a computer of your own. You choose the size and the operating system, and you can install anything you like. It's the oldest cloud service, and everything else is built on top of it.
+
+<Services rows={[["The service", "EC2", "Virtual Machines", "Compute Engine"], ["A group that scales", "Auto Scaling group", "Virtual Machine Scale Set", "Managed instance group"], ["The disk image", "AMI", "Managed image", "Custom image"], ["A small, cheap size", "`t3.micro`", "`B1s`", "`e2-micro`"], ["Pick the exact size", "From a list", "From a list", "Custom CPU and memory too"]]} />
+
+## Choosing a size
+
+Sizes come in families. Work out what your program runs out of **first**.
+
+| It runs out of | Choose | For example |
+|---|---|---|
+| Nothing in particular | General purpose | Web servers |
+| CPU | Compute optimised | Video, builds, game servers |
+| Memory | Memory optimised | Large caches, big databases |
+| Quick bursts, mostly idle | Burstable | Small sites, test machines |
+| Matrix maths | GPU | Training and running models |
+
+Start smaller than you think, measure for a week, and adjust. Changing the size later takes a restart, not a purchase order.
+
+Look at ARM processors as well (Graviton on AWS, Cobalt on Azure, Axion on Google Cloud). They often do the same work for less, if your software runs on them.
+
+## Autoscaling
+
+You write a rule, such as "keep the average CPU near 60%". The platform adds and removes machines to follow it.
+
+<Viz name="capacity/autoscale" />
+
+Three things decide whether it works on the day you need it.
+
+1. **Start-up time.** A machine that takes five minutes to install its software is five minutes too late. Bake everything into the image beforehand.
+2. **The right signal.** CPU is fine for web servers. For workers, use the **length of the queue**.
+3. **Known peaks.** If the sale starts at ten, scale up at half past nine.
+
+<Note kind="trap" title="Common mistake: keeping things on the machine">
+Autoscaling deletes machines. If uploaded files or sign-in sessions live on their disks, they go too. Keep files in [object storage](/learn/cloud/object-storage) and sessions in a [cache](/learn/cloud/caching), so that any machine can answer any request. This is what people mean by **stateless**.
+</Note>
+
+## Three ways to pay
+
+| | Discount | The catch | Use it for |
+|---|---|---|---|
+| On demand | None | None | Anything new or unpredictable |
+| Commitment, 1 or 3 years | Often 30 to 70% | You pay even when you don't use it | The load that's always there |
+| Spot | Up to about 90% | It can be taken back at short notice | Work that can restart |
+
+A spot machine gives you very little warning: [two minutes on AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-best-practices.html), about 30 seconds on Azure, and [up to 30 seconds on Google Cloud](https://docs.cloud.google.com/compute/docs/instances/spot) by default. That suits video processing, tests and batch jobs. It doesn't suit your only database.
+
+A common mix is commitments for the base, on demand for the normal ups and downs, and spot for background work.
+
+## A real situation
+
+A news site gets 20 times its normal traffic when a big story breaks, and nobody can predict when.
+
+- Two servers in different [zones](/learn/cloud/regions-and-zones) run all the time.
+- A [CDN](/learn/cloud/cdn-and-dns) answers most readers, so the servers only see a small part of the rush.
+- Autoscaling adds servers from a ready-made image that starts in under a minute.
+- There is a **maximum**, so an attack or a bug can't create a thousand servers.
+
+## Try it
+
+<ByCloud title="Start one, then delete it">
+<Fragment slot="aws">
+
+```bash
+aws ec2 run-instances --instance-type t3.micro \
+  --image-id resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+aws ec2 terminate-instances --instance-ids i-0123456789abcdef0
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az group create --name demo --location centralindia
+az vm create --resource-group demo --name web1 --image Ubuntu2404 --size Standard_B1s --generate-ssh-keys
+az group delete --name demo      # removes everything in the group
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud compute instances create web1 --zone=asia-south1-a \
+  --machine-type=e2-micro --image-family=debian-12 --image-project=debian-cloud
+gcloud compute instances delete web1 --zone=asia-south1-a
+```
+
+</Fragment>
+</ByCloud>
+
+## When to use one
+
+<Trade gains="Choose a VM when" costs="Look elsewhere when" gain={["You need a particular system, driver or GPU", "You're moving old software as it is", "The load is steady and you want the lowest price"]} cost={["Nobody wants to patch operating systems", "Your app is already a [container](/learn/cloud/containers)", "The work is rare and short, so a [function](/learn/cloud/serverless) is enough"]} />
+
+## Check yourself
+
+<Check q="Your average CPU is 50%, but people complain at 9 a.m. every day. Why doesn't autoscaling help?">
+The rush arrives faster than machines can start. Schedule extra capacity for 8:45, make start-up faster, and keep a little more spare room.
+</Check>
+<Check q="Can you run a web service on spot machines?">
+Yes, if you mix them with ordinary ones, use several sizes and zones so they aren't all taken at once, and stop cleanly when the warning arrives.
+</Check>

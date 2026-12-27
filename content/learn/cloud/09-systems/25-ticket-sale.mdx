@@ -1,0 +1,101 @@
+---
+title: "Real system: a ticket sale"
+summary: Ten thousand seats, a million people, one second. How to stay up and never sell a seat twice.
+cover: { viz: systems/sale, step: 4 }
+needs: [caching, queues, load-balancers]
+checked: 2026-12-28
+---
+Tickets for a concert go on sale at 10:00. There are 10,000 seats, and a million people are waiting. This is the hardest shape of traffic there is: almost nothing, and then everything at once.
+
+Two things must be true at the end of the day. **The site stayed up**, and **no seat was sold twice**.
+
+## Do the maths first
+
+A million people, refreshing every 5 seconds, is **200,000 requests a second**. A good relational database might handle a few thousand writes a second. So the design has one main job: keep almost everybody away from the database.
+
+But only 10,000 people can buy. Everyone else needs a quick, honest answer.
+
+<Viz name="systems/sale" />
+
+## The choices
+
+| Problem | Choice | Why not the obvious way? |
+|---|---|---|
+| A million page views | Static pages on a [CDN](/learn/cloud/cdn-and-dns) | Adding servers costs more and is slower |
+| Everyone buys at once | A waiting room | Without it, the fastest scripts win and people see errors |
+| Servers start too slowly | Start them at 9:30 | [Autoscaling](/learn/cloud/virtual-machines) reacts in minutes, and the crowd comes in one second |
+| Two people, one seat | One atomic step in the cache | "Check, then save" lets both through |
+| Abandoned baskets | A hold that runs out | A clean-up job can fail |
+| Slow database | A [queue](/learn/cloud/queues) in front | Writing directly would overload it |
+
+## Holding a seat, safely
+
+This is the heart of it. The wrong way looks fine and fails under load.
+
+```python
+seats = {}
+
+def hold_wrong(seat, user):
+    if seat not in seats:            # two people can both get past this line
+        seats[seat] = user           # and the second one overwrites the first
+        return True
+    return False
+```
+
+Between the check and the write, someone else can check too. You need **one step** that does both. In Redis that is a single command:
+
+```text
+SET seat:A7 user-42 NX EX 300
+```
+
+`NX` means "only if it doesn't exist", and `EX 300` means "forget it after 300 seconds". Redis runs one command at a time, so exactly one person gets the seat.
+
+In a database, a unique rule does the same job:
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE sold (seat TEXT PRIMARY KEY, buyer TEXT)")
+
+def sell(seat, buyer):
+    """The database itself refuses to sell a seat twice."""
+    try:
+        with db:
+            db.execute("INSERT INTO sold VALUES (?, ?)", (seat, buyer))
+        return True
+    except sqlite3.IntegrityError:
+        return False
+```
+
+Use **both**. The cache is fast and gives quick answers. The database is the final guard, because a cache can lose data when it restarts.
+
+## What if something fails?
+
+| It fails | What happens | What saves you |
+|---|---|---|
+| The cache restarts | Holds are lost, and two people may pay for A7 | The unique rule refuses the second. Refund them automatically. |
+| The payment company is slow | Holds run out while people are paying | Give more time once payment has begun |
+| The database is slow | The queue grows | Nothing is lost. Confirmations come a little later. |
+| A zone fails | A third of the servers are gone | You run in [three zones](/learn/cloud/regions-and-zones), with room to spare |
+
+## Be fair
+
+Bots will come. Give each account one place in the waiting room, limit tickets for each person, and shuffle everyone who arrived **before** 10:00 into a random order. Then it doesn't pay to press refresh.
+
+Tell people the truth: their place in line, and when the tickets are gone. A clear "sold out" makes people less angry than a spinner.
+
+<Trade gain={["The site stays up at 200 times normal traffic", "No seat is sold twice", "You pay for a big system for one hour"]} cost={["More parts to build and test", "Some people wait, and don't get a ticket", "It has to be rehearsed with fake traffic"]} />
+
+<Note>
+The same shape appears everywhere: flash sales, exam results, vaccination slots, game launches. Learn it once.
+</Note>
+
+## Check yourself
+
+<Check q="Why not just use a much bigger database?">
+It might reach ten times the speed, but you need a hundred. And you'd pay for it all year, for one hour of use. Keeping people away from it is cheaper and safer.
+</Check>
+<Check q="The page shows 'seats left: 412'. Does it have to be exact?">
+No. Update it every few seconds from a cache. It only has to be exact at the moment someone holds a seat.
+</Check>

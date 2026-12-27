@@ -1,0 +1,83 @@
+---
+title: Data warehouses
+summary: Ask questions of billions of rows without touching the database your customers use.
+cover: { viz: insight/columns, step: 2 }
+needs: [relational-databases, object-storage]
+checked: 2026-12-28
+---
+Your manager asks for sales by city for the last three years. You run the query on the live database, and the shop slows to a crawl for ten minutes.
+
+Your main database is built to find **one order quickly**. A **data warehouse** is built to add up **all of them**. The difference is how the data is laid out.
+
+<Viz name="insight/columns" />
+
+<Services rows={[["Warehouse", "Redshift", "Fabric, Synapse Analytics", "BigQuery"], ["Ask questions of files directly", "Athena", "Fabric, Synapse serverless", "BigQuery external tables"], ["Move and clean data", "Glue", "Data Factory", "Dataflow, Datastream"], ["Open table format", "Apache Iceberg on S3", "Delta Lake in OneLake", "Apache Iceberg with BigQuery"], ["Dashboards", "Quick Sight", "Power BI", "Looker"]]} />
+
+## Two very different jobs
+
+| | Your app's database | A warehouse |
+|---|---|---|
+| Typical question | Show order 981 | Total sales by city and month |
+| Rows it reads | A few | Millions or billions |
+| Speed | Milliseconds | Seconds |
+| Changes | Constantly, one row at a time | In batches, or as a stream |
+| Laid out by | Row | Column |
+
+## Getting the data there
+
+1. **Extract.** Copy from a read replica, or follow the database's change log. Don't query the live one.
+2. **Load** it as it is.
+3. **Transform** it inside the warehouse, with SQL that is kept in Git.
+
+This order is called ELT. It's popular because the original data stays available. When you find a mistake in step 3, you fix the SQL and run it again.
+
+## Make queries cheap
+
+Many warehouses can charge by **how much data they read**. BigQuery's on-demand price works this way, and so does Athena. Two settings make an enormous difference.
+
+```sql
+-- BigQuery: only open the days and shops you ask for
+CREATE TABLE shop.orders
+PARTITION BY DATE(ordered_at)
+CLUSTER BY shop_id
+AS SELECT * FROM shop.raw_orders;
+
+SELECT city, SUM(amount) AS total
+FROM shop.orders
+WHERE ordered_at >= '2026-12-01'      -- skips every other partition
+GROUP BY city;
+```
+
+- **Partition** by day, so that "last week" opens seven pieces instead of a thousand.
+- **Name your columns.** `SELECT *` reads all of them. And adding `LIMIT 10` usually doesn't make it cheaper, because the data has already been read.
+
+Also set a limit on how much one query, or one person, may read. One careless query on a huge table can cost more than a month of normal use.
+
+## Lake, warehouse, lakehouse
+
+- A **data lake** is a pile of files in [object storage](/learn/cloud/object-storage). It's cheap, takes anything, and easily turns into a mess.
+- A **warehouse** has tables, rules and speed, and costs more per gigabyte.
+- A **lakehouse** keeps open files in cheap storage and adds table features on top, using formats such as Iceberg or Delta. Several tools can read the same data, and you aren't tied to one.
+
+If you're small, start with a warehouse alone. You'll know when you've outgrown it.
+
+## A real situation
+
+A chain of 40 shops has sales in one system, website visits in another and advertising costs in a spreadsheet. Nobody can say whether an advert worked.
+
+Every night, all three are copied into one warehouse, and a few SQL models line them up by day and city. The Monday report used to take a person a full day. Now it's ready before breakfast, and it shows that one advert brings visitors who never buy.
+
+<Trade gain={["Huge questions answered in seconds", "The live database is left in peace", "All your sources in one place"]} cost={["The data is minutes or hours old", "Copying and cleaning is real, ongoing work", "Careless queries cost money"]} />
+
+<Note kind="trap" title="Common mistake: two versions of the truth">
+Sales says 1,204 new customers, and marketing says 1,377. They count differently. Define each number **once**, in the warehouse, and let every dashboard use that definition.
+</Note>
+
+## Check yourself
+
+<Check q="Can your app read from the warehouse to show a user their orders?">
+It would work and feel slow, and each view might cost money. Warehouses are for a few big questions, not thousands of small ones. Copy the results back into a normal database or cache.
+</Check>
+<Check q="A dashboard refreshes every minute and scans two years of data each time. What do you change?">
+Build a small summary table once an hour and point the dashboard at that. Partition the big table, so that even the hourly job reads only what's new.
+</Check>

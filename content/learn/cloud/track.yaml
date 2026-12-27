@@ -1,0 +1,31 @@
+title: "Cloud: AWS, Azure and Google Cloud"
+summary: What the big platforms really offer, side by side. Each idea starts with a problem you'll meet, shows how it works, and is honest about the tradeoffs.
+order: 2
+parts:
+  01-start:
+    title: Getting started
+    summary: What you're really renting, where it lives, and how the three platforms differ.
+  02-compute:
+    title: Running your code
+    summary: Virtual machines, containers and functions, from most control to least work.
+  03-data:
+    title: Storing data
+    summary: Files, disks, databases and caches. Picking the right one saves the most pain later.
+  04-network:
+    title: Networking
+    summary: Private networks, load balancers, and getting close to your users.
+  05-events:
+    title: Queues and events
+    summary: Letting parts of a system work at their own speed.
+  06-security:
+    title: Security
+    summary: Who may do what, and how to keep secrets secret.
+  07-operate:
+    title: Running it well
+    summary: Seeing problems, surviving disasters, repeating your setup and paying less.
+  08-insight:
+    title: Data and AI
+    summary: Asking questions of billions of rows, and using models on your own documents.
+  09-systems:
+    title: Putting it together
+    summary: Four complete systems, the problems they face, and the choices behind them.

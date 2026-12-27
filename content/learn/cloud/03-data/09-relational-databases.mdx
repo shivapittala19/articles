@@ -1,0 +1,101 @@
+---
+title: Managed relational databases
+summary: PostgreSQL and MySQL without the 3 a.m. phone call. What you still have to get right.
+cover: { viz: zones/standby, step: 3 }
+needs: [regions-and-zones]
+checked: 2026-12-28
+---
+You can install PostgreSQL on a virtual machine in five minutes. Then you own the backups, the security patches, the failed disks and the move to a bigger machine. A **managed** database does those for you, and you still get ordinary PostgreSQL.
+
+If you don't know which database you need, start here. A relational database with good [indexes](/learn/dsa/binary-search-trees) takes most products a very long way.
+
+<Services rows={[["Ordinary PostgreSQL or MySQL", "RDS", "Database for PostgreSQL, for MySQL", "Cloud SQL"], ["SQL Server", "RDS for SQL Server", "Azure SQL Database", "Cloud SQL for SQL Server"], ["Rebuilt for the cloud, still compatible", "Aurora", "Azure SQL Hyperscale", "AlloyDB"], ["Writes spread over many regions", "Aurora DSQL", "Cosmos DB, with other rules", "Spanner"], ["Connection pool", "RDS Proxy", "Built-in PgBouncer", "Managed connection pooling"]]} />
+
+## Surviving a failure
+
+Switch on **high availability**, and the platform keeps a second copy in another zone.
+
+<Viz name="zones/standby" />
+
+On AWS, switching over [typically takes 60 to 120 seconds](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Concepts.MultiAZ.Failover.html), or [under 35 seconds](https://aws.amazon.com/rds/features/multi-az) with the newer setup that has two readable standbys. The others are in the same range. During that time every connection breaks, so your app must **reconnect and try again**. Test this before it happens for real. Each platform has a button that forces it.
+
+## Two kinds of copy
+
+| | Standby | Read replica |
+|---|---|---|
+| Why | Survive a failure | Handle more reads |
+| Copying | At the same time as the write | A moment later |
+| Can you read from it? | Often not | Yes |
+| Can it be out of date? | No | Yes |
+
+That last row causes a classic bug. Someone changes their address, the page reloads from a replica, and the old address is still there. They change it again. After a write, read **that person's** data from the primary for a few seconds.
+
+## Two connections per person don't scale
+
+PostgreSQL uses a whole process for every connection, so a few hundred is a lot. Fifty containers with twenty connections each is already a thousand.
+
+A **connection pool** sits in between. Many callers share a few real connections. If you use [functions](/learn/cloud/serverless), you almost certainly need one.
+
+## Growing, in the right order
+
+1. **Fix the slow queries.** One missing index can cost more than a bigger machine. Look at the slowest ten first.
+2. **Cache** what is read again and again. See [caching](/learn/cloud/caching).
+3. **Add read replicas** when most of the work is reading.
+4. **Get a bigger machine.** Boring, quick and effective.
+5. **Split the data** only when all of that is used up. It changes how you write every query.
+
+## Backups are only as good as your last restore
+
+Managed databases back up every day and can usually return to any second within the last days or weeks. Three things remain your job.
+
+- Set how long to keep them. The default is often about a week.
+- Keep one copy in **another account and another region**.
+- **Restore one**, on a schedule, and time it. A backup you've never restored is a hope.
+
+<Note kind="story" title="It really happened: GitLab, 2017">
+A tired engineer removed the data folder on the wrong server, the live one. GitLab then found that [none of its five backup methods was working properly](https://about.gitlab.com/blog/2017/02/01/gitlab-dot-com-database-incident/). They recovered from a copy that someone happened to have made about six hours earlier. They told the story in public, and it has saved many others since.
+</Note>
+
+<Trade gain={["Backups, patches and failover without a specialist", "A new copy or a bigger size in a few clicks", "The same PostgreSQL or MySQL you know"]} cost={["It costs more than running it yourself", "No access to the machine, and not every extension", "Updates happen in a window you must plan for"]} />
+
+## Try it
+
+<ByCloud title="Create one that survives losing a zone">
+<Fragment slot="aws">
+
+```bash
+aws rds create-db-instance --db-instance-identifier shop \
+  --engine postgres --db-instance-class db.t4g.medium --allocated-storage 50 \
+  --multi-az --backup-retention-period 14 --deletion-protection \
+  --master-username shop --manage-master-user-password
+```
+
+</Fragment>
+<Fragment slot="azure">
+
+```bash
+az postgres flexible-server create --name shop-db --resource-group shop \
+  --location centralindia --tier GeneralPurpose --sku-name Standard_D2ds_v5 \
+  --zonal-resiliency Enabled --backup-retention 14
+```
+
+</Fragment>
+<Fragment slot="gcp">
+
+```bash
+gcloud sql instances create shop --database-version=POSTGRES_17 \
+  --edition=enterprise --tier=db-custom-2-8192 --region=asia-south1 \
+  --availability-type=REGIONAL --deletion-protection
+```
+
+</Fragment>
+</ByCloud>
+
+## Check yourself
+
+<Check q="Someone deletes the customers table by mistake. Does the standby save you?">
+No. The delete is copied to the standby at once. You need a backup, restored to the moment just before it happened.
+</Check>
+<Check q="You add a read replica, but the primary is still overloaded. What might be going on?">
+Perhaps the load is mostly writes, which replicas don't reduce. Or the app still sends its reads to the primary, because nobody changed the address.
+</Check>

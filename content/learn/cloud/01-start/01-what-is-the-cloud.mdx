@@ -1,0 +1,64 @@
+---
+title: What the cloud really is
+summary: Renting computers by the second, and what changes when you do.
+cover: { viz: capacity/elastic, step: 6 }
+checked: 2026-12-28
+---
+You're opening an online shop. How many servers should you buy?
+
+Buy for a normal day, and your shop goes down on the first big sale. Buy for the sale, and expensive machines sit idle for the rest of the year. You also need to order them weeks ahead, find a room with good cooling, and replace the disks that fail.
+
+The cloud's answer is simple: **don't buy. Rent, by the second.**
+
+<Viz name="capacity/elastic" />
+
+Try your own numbers above. The more your traffic goes up and down, the more renting wins. If it's perfectly flat, owning can be cheaper.
+
+## What you're paying for
+
+It isn't "someone else's computer". It's four things that are hard to build yourself.
+
+- **Elasticity.** Get a hundred servers in minutes, and hand them back an hour later.
+- **Managed services.** A database that backs itself up, patches itself and moves to a new machine when the old one dies.
+- **Reach.** Run in Mumbai, Frankfurt and São Paulo without visiting any of them.
+- **An API for everything.** If a button can create it, so can a script. This makes [infrastructure as code](/learn/cloud/infrastructure-as-code) possible.
+
+## How much do you hand over?
+
+Think about pizza. You can make it at home, buy a frozen one, order delivery, or eat out. Each step means less work and less control.
+
+| Level | You look after | The cloud looks after | Example |
+|---|---|---|---|
+| Infrastructure (IaaS) | The system, your app, your data | Buildings, hardware, network | A virtual machine |
+| Platform (PaaS) | Your app, your data | All of that, plus the system | A managed database |
+| Serverless | Your code, your data | All of that, plus scaling | A function |
+| Software (SaaS) | Your data and who can see it | Everything else | Gmail |
+
+A good default is to start as far **down** this table as your problem allows, and move up only when you hit a real limit.
+
+## The part people get wrong: who is responsible?
+
+The platform protects the building, the hardware and the services. **You** protect what you put in them: your data, who has access, and how you've set things up. This split is called the **shared responsibility model**, and all three platforms use it.
+
+If a disk fails, that's their problem. If you leave a database open to the internet with a weak password, that's yours.
+
+<Trade gain={["Start in minutes, and stop paying when you stop", "Experts run the hard parts, day and night", "Try an idea cheaply, and throw it away if it fails"]} cost={["Steady, predictable loads can cost more than owning", "Leaving gets harder the more special services you use", "When the platform has a bad day, so do you"]} />
+
+## The same shop, two ways
+
+**On your own servers.** Weeks to buy and set up. You pay for the peak all year. A failed disk at 3 a.m. is your phone call.
+
+**In the cloud.** An afternoon to set up. The [load balancer](/learn/cloud/load-balancers) and [autoscaling](/learn/cloud/virtual-machines) handle the sale. The [managed database](/learn/cloud/relational-databases) replaces its own failed disk. But if nobody watches the [bill](/learn/cloud/cloud-cost), a forgotten test server can run for a year.
+
+<Note kind="trap">
+Before you create anything, turn on two things: **multi-factor sign-in** for the main account, and a **budget alert**. The first stops someone else spending your money, and the second stops you.
+</Note>
+
+## Check yourself
+
+<Check q="Your traffic never changes: 40 busy servers, all day, every day. Is the cloud the cheapest option?">
+Perhaps not. Elasticity is worth little to you. You could still save with a [commitment discount](/learn/cloud/cloud-cost), or decide that managed services and quick recovery are worth paying extra for.
+</Check>
+<Check q="A customer list leaks from a storage bucket that someone made public. Whose responsibility was it?">
+Yours. The platform kept the storage service safe. Who may read your bucket is your setting.
+</Check>

@@ -1,0 +1,43 @@
+---
+title: Cloud services, side by side
+summary: What each thing is called on AWS, Azure and Google Cloud.
+updated: 2026-12-28
+tags: [cloud]
+---
+Pick your platform to highlight its column.
+
+<Clouds />
+
+## Running code
+
+<Services rows={[["Virtual machine", "EC2", "Virtual Machines", "Compute Engine"], ["Group that scales", "Auto Scaling group", "VM Scale Set", "Managed instance group"], ["Containers, simply", "ECS on Fargate", "Container Apps", "Cloud Run"], ["Kubernetes", "EKS", "AKS", "GKE"], ["Image registry", "ECR", "Container Registry", "Artifact Registry"], ["Functions", "Lambda", "Functions", "Cloud Run functions"], ["Batch jobs", "Batch", "Batch", "Batch"], ["Steps in order", "Step Functions", "Logic Apps, Durable Functions", "Workflows"]]} />
+
+## Storing data
+
+<Services rows={[["Objects", "S3", "Blob Storage", "Cloud Storage"], ["Disk", "EBS", "Managed Disks", "Persistent Disk, Hyperdisk"], ["Shared folder", "EFS, FSx", "Azure Files", "Filestore"], ["PostgreSQL, MySQL", "RDS, Aurora", "Database for PostgreSQL, MySQL", "Cloud SQL, AlloyDB"], ["SQL Server", "RDS for SQL Server", "Azure SQL", "Cloud SQL for SQL Server"], ["Relational, worldwide", "Aurora DSQL", "–", "Spanner"], ["Key-value, documents", "DynamoDB", "Cosmos DB", "Firestore, Bigtable"], ["Cache", "ElastiCache", "Managed Redis", "Memorystore"], ["Search", "OpenSearch Service", "AI Search", "Vector Search"], ["Warehouse", "Redshift, Athena", "Fabric, Synapse", "BigQuery"]]} />
+
+## Networking
+
+<Services rows={[["Private network", "VPC", "Virtual Network", "VPC"], ["Firewall rules", "Security group", "Network security group", "Firewall rules"], ["Way out", "NAT gateway", "NAT Gateway", "Cloud NAT"], ["Private access to services", "PrivateLink, endpoints", "Private Link", "Private Service Connect"], ["Web load balancer", "Application Load Balancer", "Application Gateway", "Application Load Balancer"], ["CDN", "CloudFront", "Front Door", "Cloud CDN"], ["DNS", "Route 53", "Azure DNS", "Cloud DNS"], ["Web firewall", "WAF", "WAF", "Cloud Armor"], ["Private line to your office", "Direct Connect", "ExpressRoute", "Cloud Interconnect"]]} />
+
+## Messages and events
+
+<Services rows={[["Queue", "SQS", "Service Bus", "Pub/Sub, Cloud Tasks"], ["Topic", "SNS", "Service Bus topics", "Pub/Sub"], ["Event router", "EventBridge", "Event Grid", "Eventarc"], ["Stream", "Kinesis", "Event Hubs", "Pub/Sub"], ["Managed Kafka", "MSK", "Event Hubs", "Managed Kafka"], ["Schedule", "EventBridge Scheduler", "Functions timer, Logic Apps", "Cloud Scheduler"]]} />
+
+## Security
+
+<Services rows={[["Permissions", "IAM", "Entra ID, Azure RBAC", "IAM"], ["Identity for software", "IAM role", "Managed identity", "Service account"], ["Sign-in for staff", "IAM Identity Center", "Entra ID", "Cloud Identity"], ["Sign-in for customers", "Cognito", "Entra External ID", "Identity Platform"], ["Secrets", "Secrets Manager", "Key Vault", "Secret Manager"], ["Encryption keys", "KMS", "Key Vault", "Cloud KMS"], ["Who changed what", "CloudTrail", "Activity log", "Cloud Audit Logs"], ["Finds threats", "GuardDuty, Security Hub", "Defender for Cloud", "Security Command Center"]]} />
+
+## Operations
+
+<Services rows={[["Metrics, logs, alerts", "CloudWatch", "Azure Monitor", "Cloud Monitoring, Logging"], ["Traces", "X-Ray", "Application Insights", "Cloud Trace"], ["Infrastructure as code", "CloudFormation, CDK", "Bicep", "Infrastructure Manager"], ["Backups", "AWS Backup", "Azure Backup", "Backup and DR"], ["Costs", "Cost Explorer", "Cost Management", "Cloud Billing"], ["Advice", "Trusted Advisor", "Advisor", "Recommender"]]} />
+
+## AI
+
+<Services rows={[["Models through an API", "Bedrock", "Microsoft Foundry", "Gemini Enterprise Agent Platform"], ["Train your own", "SageMaker AI", "Machine Learning", "The same platform"], ["Images", "Rekognition", "AI Vision", "Cloud Vision"], ["Documents", "Textract", "Document Intelligence", "Document AI"], ["Speech", "Transcribe, Polly", "AI Speech", "Speech-to-Text, Text-to-Speech"]]} />
+
+## How things are organised
+
+<Services rows={[["Company", "Organization", "Tenant", "Organization"], ["Group", "Organizational unit", "Management group", "Folder"], ["Where bills and limits live", "Account", "Subscription", "Project"], ["Things that belong together", "Tags, stacks", "Resource group", "Project, labels"]]} />
+
+For how each one works and when to use it, see the [cloud course](/learn/cloud).

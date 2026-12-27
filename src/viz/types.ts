@@ -43,7 +43,19 @@ export interface Stack { type: "stack"; label?: string; items: Val[]; tones?: To
 export interface Chips { type: "chips"; label?: string; items: (Val | [Val, Val])[]; tones?: Tones; empty?: string }
 export interface Spans { type: "spans"; label?: string; max: number; items: { from: number; to: number; tone?: Tone; text?: string }[]; at?: number }
 
-export type Block = Row | Grid | Graph | Stack | Chips | Spans;
+/** Services, the areas they sit in, and requests moving between them. x runs from 0 to 340. */
+export interface Part { id: string; x: number; y: number; text: string; icon?: Icon; tone?: Tone; note?: string; w?: number }
+export type Icon = "user" | "server" | "db" | "bucket" | "queue" | "fn" | "lock" | "globe" | "split" | "box" | "bell" | "chart" | "brain" | "key" | "cache" | "gate";
+export interface Area { x: number; y: number; w: number; h: number; text: string; tone?: Tone }
+export interface Link { a: string; b: string; tone?: Tone; text?: string; both?: boolean; dash?: boolean }
+/** A request. It slides when `at` changes to another part. */
+export interface Packet { id: Val; at: string; tone?: Tone; text?: Val }
+export interface System { type: "system"; label?: string; h: number; areas?: Area[]; parts: Part[]; links?: Link[]; packets?: Packet[] }
+
+export type Block = Row | Grid | Graph | Stack | Chips | Spans | System;
+
+/** The three platforms. An animation with clouds: true gets the reader's choice as its first argument. */
+export type Cloud = "aws" | "azure" | "gcp";
 
 export interface Frame { say: string; line?: number | number[]; vars?: Record<string, Val>; scene: Block[] }
 
@@ -59,7 +71,7 @@ export interface Input {
   unique?: boolean;
   options?: string[];
 }
-export interface Viz { title: string; code: string; inputs?: Input[]; run: (...args: any[]) => Frame[] }
+export interface Viz { title: string; code: string; clouds?: boolean; inputs?: Input[]; run: (...args: any[]) => Frame[] }
 
 /** Collects frames while an algorithm runs. */
 export function film() {

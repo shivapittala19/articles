@@ -1,13 +1,13 @@
-import type { Block, Chips, Frame, Graph, Grid, Row, Spans, Stack, Tone, Val } from "./types.ts";
+import type { Block, Chips, Frame, Graph, Grid, Icon, Row, Spans, Stack, System, Tone, Val } from "./types.ts";
 
 // Frames become HTML strings, so the same code draws at build time and in the browser.
 const esc = (v: Val | undefined) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const cls = (t?: Tone) => (t ? ` t-${t}` : "");
 const label = (b: Block) => (b.label ? `<p class="b-label">${esc(b.label)}</p>` : "");
 
-/** `code` and **bold** in captions. */
+/** `code`, **bold** and [links](/somewhere) in captions and tables. */
 export const rich = (s: string) =>
-  esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]*)\)/g, '<a href="$2">$1</a>');
 
 function row(b: Row, lanes: number) {
   const n = Math.max(b.values.length, 1);
@@ -95,6 +95,62 @@ function spans(b: Spans) {
   return `<div class="b spans">${label(b)}<div class="lane">${items}${now}</div></div>`;
 }
 
+// Small line drawings, 16 units wide, centred on 0,0.
+const icons: Record<Icon, string> = {
+  user: "M0-1a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM-6 7c0-3.500 2.500-5.500 6-5.500S6 3.500 6 7",
+  server: "M-7-6H7V-1H-7ZM-7 1H7V6H-7ZM-4-3.500h.1M-4 3.500h.1",
+  db: "M-6-4.500c0-3.300 12-3.300 12 0s-12 3.300-12 0v9c0 3.300 12 3.300 12 0v-9M-6 0c0 3.300 12 3.300 12 0",
+  bucket: "M-7-5H7L5 7H-5ZM-7-5c0-2.500 14-2.500 14 0",
+  queue: "M-8-4h4v8h-4ZM-2-4h4v8h-4ZM4-4h4v8H4Z",
+  fn: "M-5 7 0-3M-5-7h2.500L5 7",
+  lock: "M-5.500-1h11v8h-11ZM-3.500-1v-3a3.500 3.500 0 0 1 7 0v3",
+  globe: "M0-7a7 7 0 1 0 0 14A7 7 0 0 0 0-7ZM-7 0H7M0-7c4 4 4 10 0 14M0-7c-4 4-4 10 0 14",
+  split: "M-7 0h5M-2 0 6-5M-2 0 6 5M-2 0h8",
+  box: "M0-7 7-3.500v7L0 7-7 3.500v-7ZM-7-3.500 0 0l7-3.500M0 0v7",
+  bell: "M-5.500 4c1.500-1.500 1.500-3 1.500-5a4 4 0 0 1 8 0c0 2 0 3.500 1.500 5ZM-1.500 7h3",
+  chart: "M-7-7V7H7M-3 4V0M1 4v-7M5 4v-4",
+  brain: "M0-7l1.800 5.200L7 0 1.800 1.800 0 7l-1.800-5.200L-7 0l5.200-1.800Z",
+  key: "M-3 4a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7ZM.500.500H8M5 .500v3",
+  cache: "M1-7-5 1H0l-1 6 6-8H0Z",
+  gate: "M-7 6v-9L0-7l7 4v9M-3 6V0h6v6",
+};
+const H = 25;
+function system(b: System) {
+  const at = new Map(b.parts.map((p) => [p.id, p]));
+  const half = (p: { w?: number }) => (p.w ?? 78) / 2;
+  // Where a line from the middle of a box leaves its edge.
+  const edge = (p: { x: number; y: number; w?: number }, tx: number, ty: number, gap: number) => {
+    const dx = tx - p.x, dy = ty - p.y, k = Math.min((half(p) + gap) / (Math.abs(dx) || 1e-6), (H + gap) / (Math.abs(dy) || 1e-6));
+    return [p.x + dx * k, p.y + dy * k];
+  };
+  const areas = (b.areas ?? []).map((a) => `<g class="area${cls(a.tone)}"><rect x="${a.x}" y="${a.y}" width="${a.w}" height="${a.h}" rx="10"/></g>`).join("");
+  // Names go above the lines, so that nothing is drawn through them.
+  const areaNames = (b.areas ?? []).map((a) => `<text class="area-name" x="${a.x + 9}" y="${a.y + 13}">${esc(a.text)}</text>`).join("");
+  const links = (b.links ?? [])
+    .map((l) => {
+      const p = at.get(l.a), q = at.get(l.b);
+      if (!p || !q) return "";
+      const [x1, y1] = edge(p, q.x, q.y, l.both ? 5 : 1), [x2, y2] = edge(q, p.x, p.y, 5);
+      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, w = String(l.text ?? "").length * 5.6 + 8;
+      return `<g class="edge${cls(l.tone)}" data-k="l${esc(l.a)}-${esc(l.b)}"><path d="M${f(x1)} ${f(y1)}L${f(x2)} ${f(y2)}"${l.dash ? ' stroke-dasharray="4 4"' : ""}/>${headAt(x2, y2, x1, y1)}${l.both ? headAt(x1, y1, x2, y2) : ""}${l.text ? `<rect x="${f(mx - w / 2)}" y="${f(my - 8)}" width="${f(w)}" height="16" rx="4"/><text x="${f(mx)}" y="${f(my)}">${esc(l.text)}</text>` : ""}</g>`;
+    })
+    .join("");
+  const parts = b.parts
+    .map((p) => `<g class="part-box${cls(p.tone)}" data-k="b${esc(p.id)}" style="transform:translate(${f(p.x)}px,${f(p.y)}px)"><rect x="${-half(p)}" y="${-H}" width="${half(p) * 2}" height="${H * 2}" rx="8"/><path d="${icons[p.icon ?? "server"]}" transform="translate(0 -9)"/><text y="13">${esc(p.text)}</text>${p.note ? `<text class="note" y="35">${esc(p.note)}</text>` : ""}</g>`)
+    .join("");
+  // Several requests in one place line up along the top edge of the box.
+  const count: Record<string, number> = {};
+  const packets = (b.packets ?? [])
+    .map((k) => {
+      const p = at.get(k.at);
+      if (!p) return "";
+      const i = (count[k.at] = (count[k.at] ?? -1) + 1);
+      return `<g class="packet${cls(k.tone)}" data-k="k${esc(k.id)}" style="transform:translate(${f(p.x + half(p) - 9 - i * 16)}px,${f(p.y - H)}px)"><circle r="8"/><text>${esc(k.text ?? "")}</text></g>`;
+    })
+    .join("");
+  return `<div class="b system">${label(b)}<svg viewBox="0 0 340 ${b.h}" aria-hidden="true">${areas}${links}${areaNames}${parts}${packets}</svg></div>`;
+}
+
 export function draw(scene: Block[], lanes = 0): string {
   return scene
     .map((b) => {
@@ -105,6 +161,7 @@ export function draw(scene: Block[], lanes = 0): string {
         case "stack": return stack(b);
         case "chips": return chips(b);
         case "spans": return spans(b);
+        case "system": return system(b);
       }
     })
     .join("");

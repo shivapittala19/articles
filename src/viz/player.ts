@@ -1,4 +1,4 @@
-import type { Frame, Viz } from "./types.ts";
+import type { Cloud, Frame, Viz } from "./types.ts";
 import { parse } from "./types.ts";
 import { draw, drawVars, lanesOf, rich } from "./draw.ts";
 
@@ -32,6 +32,7 @@ export class Player {
   timer = 0;
   lanes = 0;
   $: Record<string, HTMLElement>;
+  raw: string[] = [];
   constructor(public el: HTMLElement, public viz: Viz) {
     const q = (s: string) => el.querySelector<HTMLElement>(s)!;
     this.$ = { stage: q(".v-stage"), say: q(".v-say"), vars: q(".v-vars"), play: q("[data-do=play]"), back: q("[data-do=back]"), next: q("[data-do=next]"), seek: q("input[type=range]"), count: q(".v-count"), form: q("form"), error: q(".v-error") };
@@ -50,6 +51,8 @@ export class Player {
       this.stop();
       this.load([...this.$.form.querySelectorAll<HTMLInputElement>("[name]")].map((i) => i.value));
     });
+    // The reader picked another platform: relabel, and stay on the same step.
+    if (viz.clouds) document.addEventListener("cloud", () => { const at = this.at; this.stop(); this.load(this.raw); this.show(at); });
     let width = el.offsetWidth;
     new ResizeObserver(() => el.offsetWidth !== width && ((width = el.offsetWidth), this.measure())).observe(el);
     document.fonts?.ready.then(() => this.measure());
@@ -59,7 +62,8 @@ export class Player {
     const { args, error } = parse(this.viz.inputs, raw);
     if (this.$.error) this.$.error.textContent = error ?? "";
     if (!args) return;
-    this.frames = this.viz.run(...args);
+    this.raw = raw;
+    this.frames = this.viz.clouds ? this.viz.run((document.documentElement.dataset.cloud ?? "aws") as Cloud, ...args) : this.viz.run(...args);
     this.lanes = lanesOf(this.frames);
     (this.$.seek as HTMLInputElement).max = String(this.frames.length - 1);
     this.measure();

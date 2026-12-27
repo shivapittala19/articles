@@ -1,0 +1,77 @@
+---
+title: Serverless functions
+summary: Code that runs when something happens and costs nothing when it doesn't.
+cover: { viz: deploys/coldStart, step: 3 }
+needs: [containers]
+checked: 2026-12-28
+---
+A restaurant wants an email whenever someone fills in the booking form. That's perhaps thirty times a day, for a tenth of a second each. Renting a server for that means paying for 24 hours to use three seconds.
+
+A **function** is a piece of code the platform runs when an event arrives. There's no server for you to look after, and no charge while nothing happens. There are servers, of course. They just aren't your problem.
+
+## What happens when a request arrives
+
+Run it with 1 request per copy, then with 4.
+
+<Viz name="deploys/coldStart" />
+
+Cold starts matter when a person is waiting. They hardly matter for work in the background.
+
+## The limits that shape your design
+
+These are real limits from the documentation, and they decide what fits.
+
+<Services head="Limit" rows={[["Longest run", "15 minutes", "30 minutes by default, and you can remove the limit. Web requests must answer within 230 seconds", "60 minutes for each request"], ["Most memory", "10 GB", "4 GB on the Flex Consumption plan", "32 GB"], ["Requests per copy", "One at a time by default", "Several, and you set how many", "Up to 1,000"], ["Largest request", "6 MB", "210 MB", "32 MB over HTTP/1"]]} />
+
+Sources: [Lambda](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html), [Azure Functions](https://learn.microsoft.com/azure/azure-functions/functions-scale), [Cloud Run](https://docs.cloud.google.com/run/quotas).
+
+## Where functions shine
+
+- **Glue.** A file lands in storage, so make a thumbnail.
+- **Schedules.** Every night at two, delete old records.
+- **Webhooks.** Another company calls you now and then.
+- **Spiky traffic.** Nothing for an hour, then a thousand requests.
+
+## Where they hurt
+
+- **Constant heavy load.** Paying per request costs more than a server that is always busy.
+- **Long jobs.** You'll hit the time limit. Split the job, or run it in a container.
+- **Relational databases.** A thousand copies each open their own connection, and the database runs out. Put a [connection pool](/learn/cloud/relational-databases) in between.
+- **Long chains.** Function calls function calls function. It's slow, hard to follow, and you pay for each one while it waits.
+
+<Note kind="story" title="It really happened: Prime Video went the other way">
+Amazon's Prime Video team built a tool that checks live streams for faults, using functions and a workflow service. It was quick to build. At scale, every video frame meant extra steps and extra trips to storage, and the design [couldn't grow to thousands of streams](https://infoq.com/news/2023/05/prime-ec2-ecs-saves-costs). They moved all the steps into one process running in containers, and the cost of running it fell by 90%. Both choices were right **at the time**. Serverless got them started, and the numbers told them when to change.
+</Note>
+
+## Function, container or machine?
+
+| Question | Function | Container service | Virtual machine |
+|---|---|---|---|
+| Starts in | Milliseconds to seconds | Seconds | Around a minute |
+| Cost when idle | None | None or small | Full price |
+| Cost when always busy | Highest | Medium | Lowest |
+| Longest job | Limited | Nearly unlimited | Unlimited |
+| You look after | Code | Code and image | Everything above the hardware |
+
+Start with the simplest one that fits. Moving from a function to a container later is easy if your logic sits in ordinary code and the function's entry point is only a few lines.
+
+```python
+def make_greeting(name):              # ordinary code: easy to test and to move
+    return f"Booked for {name.strip().title()}"
+
+def handler(event, context):          # the thin part the platform calls
+    return {"statusCode": 200, "body": make_greeting(event["name"])}
+```
+
+<Note kind="trap" title="Common mistake: a function that triggers itself">
+A function saves its result into the same bucket that wakes it up. Each result wakes it again, and you find out from the bill. Write to a different place, and set a maximum number of copies.
+</Note>
+
+## Check yourself
+
+<Check q="A report takes 40 minutes to build, once a night. Which would you pick?">
+A container job. On AWS it's too long for one Lambda call. On any platform, a container job has more time and is easier to run on your laptop.
+</Check>
+<Check q="Why should slow setup, such as opening a connection, sit outside the handler?">
+Code outside the handler runs once for each copy, during the cold start. Every warm request after that reuses it.
+</Check>

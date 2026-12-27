@@ -1,0 +1,69 @@
+---
+title: AWS, Azure and Google Cloud compared
+summary: The same building blocks under different names, and the differences that matter when you choose.
+cover: { viz: systems/sale, step: 6 }
+needs: [what-is-the-cloud]
+checked: 2026-12-28
+---
+Learn one platform well and you already know most of the others. All three rent the same building blocks. What changes is the names, the defaults, and what each one is best at.
+
+Everything in this course uses this switch. Pick a platform, and every picture and example follows.
+
+<Clouds />
+
+## The same thing, three names
+
+<Services rows={[["Virtual machine", "EC2", "Virtual Machines", "Compute Engine"], ["Containers, simply", "ECS on Fargate", "Container Apps", "Cloud Run"], ["Kubernetes", "EKS", "AKS", "GKE"], ["Functions", "Lambda", "Azure Functions", "Cloud Run functions"], ["Files and objects", "S3", "Blob Storage", "Cloud Storage"], ["Relational database", "RDS, Aurora", "Azure SQL, Database for PostgreSQL", "Cloud SQL, AlloyDB, Spanner"], ["Key-value database", "DynamoDB", "Cosmos DB", "Firestore, Bigtable"], ["Queue", "SQS", "Service Bus", "Pub/Sub, Cloud Tasks"], ["Private network", "VPC", "Virtual Network", "VPC"], ["Who may do what", "IAM", "Entra ID and Azure RBAC", "IAM"], ["Data warehouse", "Redshift, Athena", "Microsoft Fabric", "BigQuery"], ["AI models", "Bedrock", "Microsoft Foundry", "Gemini Enterprise Agent Platform"]]} />
+
+There's a longer version in the [cheatsheet](/cheatsheets/cloud-services).
+
+## How each one is organised
+
+The first real difference is the container that everything lives in. It decides how you separate teams, environments and bills.
+
+| | Top | Middle | Where things live |
+|---|---|---|---|
+| AWS | Organization | Organizational units | **Account** |
+| Azure | Tenant, management groups | Subscription | **Resource group** |
+| Google Cloud | Organization | Folders | **Project** |
+
+Keep production and testing in **separate** accounts, subscriptions or projects. It's the simplest wall you can build, and a mistake in testing can't get through it.
+
+One more difference surprises people. In AWS and Azure, a private network belongs to **one region**. In Google Cloud, a network is **global**, and only its subnets belong to a region.
+
+## What each one is known for
+
+**AWS** started first and has the widest range of services. There are more people who know it, more tutorials and more answers to strange errors. The price is choice: there may be five ways to do the same thing.
+
+**Azure** fits companies that already use Microsoft. Sign-in, Windows, SQL Server and Office share one identity system, and existing licences can lower the bill.
+
+**Google Cloud** is strongest with data and containers. BigQuery needs no servers to manage, Kubernetes began at Google, and Cloud Run is one of the simplest ways to run a container anywhere.
+
+In the third quarter of 2026, [Synergy Research](https://sotkn.com/p/aws-vs-azure-vs-google-cloud) put their shares of the market at 26% for AWS, 19% for Microsoft and 16% for Google.
+
+## How to choose
+
+| Your situation | Lean towards |
+|---|---|
+| The team already knows one well | **That one.** Experience beats every other reason. |
+| The company runs on Microsoft 365 and Windows | Azure |
+| The product is mostly analytics | Google Cloud |
+| You need an unusual service or a particular region | AWS, then check the others |
+| A startup with few people | Whichever gives you the simplest managed services, plus credits |
+
+<Note kind="trap" title="Common mistake: using several clouds to be safe">
+Running the same system on two clouds sounds safe. In practice you can use only what both have in common, you need experts in both, and you pay to move data between them. Two **regions** of one cloud protect you from most failures for much less work. Good reasons for a second cloud are a law, a customer's demand, or one service that is clearly better.
+</Note>
+
+<Trade gains="One cloud, used deeply" costs="The price of that" gain={["One set of skills, one bill, one security model", "You can use the best managed services", "Volume discounts add up in one place"]} cost={["Moving away later takes real work", "You depend on one company's prices", "A platform-wide outage hits everything"]} />
+
+You can keep the exit open without using two clouds. Use containers, ordinary PostgreSQL and open formats for the parts that matter most. Accept lock-in where it saves you a lot of work.
+
+## Check yourself
+
+<Check q="Your team knows AWS. A new analytics project would suit BigQuery. Do you move?">
+You can use one service from another cloud without moving everything. Check the cost of copying the data across first, because that is often what decides it.
+</Check>
+<Check q="Why is a separate account for production safer than a naming rule such as prod-*?">
+A name is only a habit. An account is a wall: permissions, limits and bills stop at its edge, so a mistyped command in testing can't touch production.
+</Check>

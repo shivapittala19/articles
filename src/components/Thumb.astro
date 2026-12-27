@@ -7,7 +7,7 @@ const { frames } = shoot(viz);
 const b = { ...frames.at(step >= frames.length ? -1 : step)!.scene[block] };
 delete b.label;
 // Tall pictures shrink a little more, so nothing is cut off.
-const tall = b.type === "graph" ? b.h : b.type === "grid" ? (b.rows.length + (b.top ? 1 : 0)) * 42 : b.type === "stack" ? b.items.length * 36 + 12 : 150;
+const tall = b.type === "graph" || b.type === "system" ? b.h : b.type === "grid" ? (b.rows.length + (b.top ? 1 : 0)) * 42 : b.type === "stack" ? b.items.length * 36 + 12 : 150;
 const fit = Math.min(1, 222 / tall).toFixed(2);
 ---
 <span class="thumb" aria-hidden="true"><span style={`--fit:${fit}`} set:html={draw([b])} /></span>

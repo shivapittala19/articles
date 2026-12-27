@@ -9,5 +9,5 @@ export function shoot(name: string) {
   if (!viz) throw new Error(`There is no animation called "${name}". Look in src/viz/algos.`);
   const { args, error } = parse(viz.inputs, viz.inputs?.map((i) => i.value) ?? []);
   if (!args) throw new Error(`${name}: ${error}`);
-  return { viz, frames: viz.run(...args) };
+  return { viz, frames: viz.clouds ? viz.run("aws", ...args) : viz.run(...args) };
 }

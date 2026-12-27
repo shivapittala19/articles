@@ -3,21 +3,22 @@ import { Code } from "astro:components";
 import { shoot } from "@/viz/server.ts";
 import { draw, drawVars, lanesOf, rich } from "@/viz/draw.ts";
 import Icon from "./Icon.astro";
+import Clouds from "./Clouds.astro";
 interface Props { name: string; title?: string; code?: boolean; autoplay?: boolean }
 const { name, title, code = true, autoplay = false } = Astro.props;
 const { viz, frames } = shoot(name);
-const first = frames[0];
+const first = frames[0], shown = code && viz.code !== "";
 const id = `v-${name.replace("/", "-")}`;
 ---
-<figure class:list={["viz", { bare: !code }]} data-viz={name} data-autoplay={autoplay ? "" : undefined} data-pagefind-ignore>
-  <figcaption id={id}>{title ?? viz.title}</figcaption>
+<figure class:list={["viz", { bare: !shown }]} data-viz={name} data-autoplay={autoplay ? "" : undefined} data-pagefind-ignore>
+  <figcaption><span id={id}>{title ?? viz.title}</span>{viz.clouds && code && <Clouds />}</figcaption>
   <div class="v-body">
     <div class="v-main">
       <div class="v-stage" set:html={draw(first.scene, lanesOf(frames))} />
       <p class="v-say" aria-live="polite" set:html={rich(first.say)} />
       <div class:list={["v-vars", { none: !frames.some((x) => x.vars) }]} set:html={drawVars(first.vars)} />
     </div>
-    {code && <div class="v-code" tabindex="0" role="region" aria-label="Code for this animation"><Code code={viz.code} lang="python" theme="css-variables" /></div>}
+    {shown && <div class="v-code" tabindex="0" role="region" aria-label="Code for this animation"><Code code={viz.code} lang="python" theme="css-variables" /></div>}
   </div>
   <div class="v-bar" role="group" aria-labelledby={id}>
     <button type="button" data-do="play" aria-label="Play" class="v-play"><Icon name="play" /><Icon name="pause" /></button>

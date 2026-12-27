@@ -1,0 +1,105 @@
+---
+title: "Real system: central logging"
+summary: Fifty servers, one search box. How to collect logs without losing them or going broke.
+cover: { viz: systems/logs, step: 4 }
+needs: [observability, events-and-streams]
+checked: 2026-12-28
+---
+It's 2 a.m., and payments are failing. The logs are on fifty servers. You connect to the first one and start searching. By the time you reach the twentieth, autoscaling has removed the server that had the answer.
+
+Logs have to leave the machine **as they're written**, and end up in one place that you can search.
+
+<Viz name="systems/logs" />
+
+## The parts
+
+| Part | Job | Common choices |
+|---|---|---|
+| Collector | Read, label, remove secrets, send | Fluent Bit, Fluentd, OpenTelemetry Collector |
+| Buffer | Absorb bursts | Kinesis, Event Hubs, Pub/Sub, Kafka |
+| Hot store | Fast search of recent logs | OpenSearch, or the platform's own |
+| Cold store | Cheap, for years | [Object storage](/learn/cloud/object-storage) |
+
+<Services rows={[["Everything in one", "CloudWatch Logs", "Azure Monitor Logs", "Cloud Logging"], ["Managed search", "OpenSearch Service", "Azure Data Explorer, Elastic", "Elastic, on the marketplace"], ["Search the cold files", "Athena", "Fabric, Data Explorer", "BigQuery"], ["Move without servers", "Data Firehose", "Event Hubs Capture", "Pub/Sub to Cloud Storage or BigQuery"]]} />
+
+**Do you need all of it?** With a few servers, no. Send logs straight to the platform's own service and stop there. Add a buffer when bursts make you lose lines. Add your own search cluster when the bill, or the features, give you a reason.
+
+## A collector that behaves
+
+```yaml
+# Fluent Bit: read, label, hide secrets, send to OpenSearch
+service:
+  flush: 5
+  storage.path: /var/fluent-bit/buffer      # keeps lines safe if the network is down
+
+pipeline:
+  inputs:
+    - name: tail
+      path: /var/log/app/*.log
+      parser: json
+      tag: app
+      storage.type: filesystem
+  filters:
+    - name: modify
+      match: app
+      add: environment production
+      remove: card_number
+      # better still: don't log it in the first place
+  outputs:
+    - name: opensearch
+      match: app
+      host: logs.internal
+      port: 443
+      tls: on
+      logstash_format: on
+      logstash_prefix: app
+      suppress_type_name: on
+```
+
+Three details matter more than the rest.
+
+1. **A buffer on disk.** If the search cluster is down for ten minutes, lines wait on the server instead of vanishing.
+2. **Its own limits.** The collector must never use so much memory that it hurts the app it's watching.
+3. **Structure.** Send JSON with clear fields. Picking sentences apart later is slow, and breaks when someone changes a word.
+
+## Give each day its own index
+
+In OpenSearch, write to a new index every day, such as `app-2026.12.28`. Deleting old logs is then instant: drop the whole index. Deleting single lines from one big index is slow and hard on the cluster.
+
+Set rules so that this runs by itself: search for 14 days, keep a copy in object storage for a year, and then delete.
+
+## The bill
+
+Search is expensive because everything is indexed and kept on fast disks, usually twice. Send it less.
+
+- Drop health checks. They're often a large share of all lines, and nobody reads them.
+- Keep **every** error, and perhaps one in ten successful requests.
+- Turn debug logs on for an hour when you need them, not for ever.
+
+Suppose you write 100 GB a day. Dropping half and shortening the search period from 30 to 14 days cuts what you keep searchable from 3,000 GB to 700.
+
+## What if something fails?
+
+| It fails | Without care | With care |
+|---|---|---|
+| Search cluster down | Lines are lost | They wait in the buffer or stream |
+| A bug writes a million lines a minute | The cluster fills up and stops for everyone | A limit for each service, and an alert on volume |
+| A field changes from number to text | The index refuses those lines | Agreed field names, and a place for refused lines |
+| The logging system itself is broken | Silence looks like good news | An alert when lines **stop** arriving |
+
+The last row is the one people forget.
+
+<Trade gains="Your own pipeline gives you" costs="It costs you" gain={["Full control over fields, time and price", "The same tools on every cloud", "Logs that outlive the servers"]} cost={["A search cluster to look after", "Storage and upgrades to plan", "Time you could spend on your product"]} />
+
+<Note kind="trap" title="Common mistake: anyone can read everything">
+Logs collect personal details, even when nobody intends it. Limit who can search, remove what you don't need at the collector, and remember that a person's right to be forgotten covers logs too.
+</Note>
+
+## Check yourself
+
+<Check q="During an incident, logs arrive ten minutes late. Where do you look?">
+At each step's queue. Is the collector's disk buffer full? Is the stream's oldest message getting older? Is the cluster refusing writes because it's busy? The first step with a growing queue is just before the slow one.
+</Check>
+<Check q="Why use a stream between the collectors and the search cluster?">
+It holds bursts that the cluster can't take, and lets a second reader copy the same lines into cheap storage without extra load on your servers.
+</Check>

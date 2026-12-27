@@ -1,0 +1,73 @@
+---
+title: Caching
+summary: Keep the answers people ask for most in memory. It's quick to add, and easy to get subtly wrong.
+cover: { viz: stores/aside, step: 3 }
+needs: [relational-databases]
+checked: 2026-12-28
+---
+A product page runs six database queries. It's viewed fifty thousand times an hour, and the product changes about once a week. You're asking the same question fifty thousand times and getting the same answer.
+
+A **cache** keeps that answer in memory. A read takes under a millisecond, and the database gets some rest.
+
+<Services rows={[["Managed Redis or Valkey", "ElastiCache", "Azure Managed Redis", "Memorystore"], ["Built into a database", "DynamoDB Accelerator (DAX)", "Cosmos DB integrated cache", "None built in"], ["Close to the user", "CloudFront", "Front Door", "Cloud CDN"]]} />
+
+## How it works, and how it goes wrong
+
+Most systems use the pattern called **cache-aside**: look in the cache, and if it isn't there, ask the database and keep a copy.
+
+<Viz name="stores/aside" />
+
+```python
+import time
+
+cache = {}                                   # stands in for Redis
+
+def get(key, load, ttl=60, now=time.time):
+    hit = cache.get(key)
+    if hit and hit[1] > now():
+        return hit[0]                        # found, and still fresh
+    value = load()                           # ask the database
+    cache[key] = (value, now() + ttl)
+    return value
+
+def forget(key):                             # call this after every write
+    cache.pop(key, None)
+```
+
+## Three questions to answer first
+
+**How old may the answer be?** A product description can be ten minutes old. A bank balance can't. This sets the expiry time, or **TTL**.
+
+**What happens when it changes?** Delete the cached copy after the write. Keep the TTL as well, because one day the delete will fail.
+
+**What happens when the cache is empty?** After a restart, everything misses at once. If the database can't cope with that, the cache isn't a speed-up any more. It has become a part you can't run without.
+
+## Problems with names
+
+| Name | What happens | The cure |
+|---|---|---|
+| Stampede | A popular item expires, and thousands ask the database together | Let one request refill it. Vary the expiry times a little. |
+| Penetration | People ask for things that don't exist, so nothing is ever cached | Cache "not found" for a short time |
+| Hot key | One item gets most of the traffic, and one cache machine melts | Keep a copy inside each server for a second or two |
+| Stale data | The cache says one thing, the database another | Delete on write, and keep a TTL as a safety net |
+
+## A real situation
+
+A cricket app shows the live score. Two million people refresh every few seconds, and the score changes about once a minute.
+
+Cache it for **one second**. The database now answers at most one request a second from each cache, instead of hundreds of thousands. Nobody notices a score that is a second old. Even a tiny TTL is powerful when many people want the same thing.
+
+<Trade gain={["Pages that are several times faster", "A smaller, cheaper database", "Protection from sudden bursts of reads"]} cost={["Answers can be out of date", "Bugs that appear only sometimes", "One more thing to run, pay for and watch"]} />
+
+<Note kind="trap" title="Common mistake: caching to hide a slow query">
+If a query takes four seconds, someone still waits four seconds on every miss. Fix the query first. Then decide whether you still need the cache.
+</Note>
+
+## Check yourself
+
+<Check q="Your hit rate is 30%. Is the cache helping?">
+Probably not much. Seven in ten requests now make two trips instead of one. Cache things that are asked for more often, or keep them longer.
+</Check>
+<Check q="Why delete the cached value after a write, instead of updating it?">
+If two writes happen close together, their updates can arrive in the wrong order and leave the old value there. Deleting is safe in either order, because the next read fetches the truth.
+</Check>

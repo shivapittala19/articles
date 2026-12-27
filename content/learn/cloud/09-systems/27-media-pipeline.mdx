@@ -1,0 +1,73 @@
+---
+title: "Real system: photos and video"
+summary: From a creator's phone to every kind of screen, without your servers ever touching the file.
+cover: { viz: systems/media, step: 2 }
+needs: [object-storage, queues, cdn-and-dns]
+checked: 2026-12-28
+---
+A creator uploads a 2 GB video. Viewers will watch it on a big television, and on an old phone in a train with one bar of signal. Nobody can wait for a 2 GB download.
+
+You need to turn one large file into many small ones, and deliver them from close by.
+
+<Viz name="systems/media" />
+
+## The choices
+
+**Uploading.** Send the file straight to [object storage](/learn/cloud/object-storage) with a signed link. For big files, upload in parts. When the connection drops at 90%, only the last part is sent again.
+
+**Processing.** Don't do it during the upload. Put a job in a [queue](/learn/cloud/queues), and show "Processing" to the creator. On a quiet morning it takes a minute. On a busy evening it takes ten, and nothing breaks.
+
+**Cutting it into pieces.** A video becomes segments of a few seconds, each in several qualities. The player measures the connection and picks a quality **for each piece**. That's why a video goes blurry for a moment instead of stopping.
+
+**Delivering.** The pieces never change, so the [CDN](/learn/cloud/cdn-and-dns) can keep them for a year.
+
+<Services rows={[["Convert video", "MediaConvert", "Your own FFmpeg containers, or a partner", "Transcoder API"], ["Run your own FFmpeg", "Batch, or ECS on spot", "Container Apps jobs, Batch", "Cloud Run jobs, Batch"], ["Look inside an image", "Rekognition", "Azure AI Vision", "Cloud Vision"], ["Deliver", "CloudFront", "Front Door", "Media CDN, Cloud CDN"]]} />
+
+Azure closed its own video service, Media Services, in 2024. That's worth remembering. The more special a managed service is, the more you should ask how you'd replace it. Plain FFmpeg in a container runs anywhere.
+
+## Managed or your own?
+
+| | Managed converter | FFmpeg on spot machines |
+|---|---|---|
+| Start | Today | A week or two |
+| Price per minute | Higher | Much lower at large volume |
+| Unusual formats | Whatever they support | Anything FFmpeg can do |
+| When it breaks at night | Their problem | Yours |
+
+Start managed. When the bill for converting is larger than an engineer's time to build it, reconsider.
+
+## For photos, do less
+
+You might make five sizes of every photo when it's uploaded. But most photos are seen in one or two sizes, and some are never opened.
+
+The alternative is to make a size **the first time someone asks**, and let the CDN keep it. You store less, and a new design with new sizes needs no work. The first viewer waits a little longer. For photos, that's usually the better deal. For video it isn't, because converting takes too long.
+
+## What if something fails?
+
+- **A spot machine is taken away.** The job goes back to the queue. Work in pieces, and you lose seconds instead of an hour.
+- **A broken file.** After three tries it moves to the dead-letter queue. The creator sees a clear message, not "Processing" for ever.
+- **The same job runs twice.** It writes the same files to the same names, so nothing goes wrong.
+- **Someone uploads a 500 GB file.** Put the size limit into the signed link or check it straight away, before you pay to convert it.
+
+## Costs that matter
+
+For video, **delivery** usually costs far more than storage or converting. A 2 GB film watched 1,000 times is 2 TB of traffic, around $180 at $0.09 per GB, before any discount. So:
+
+- Use modern formats (H.265, AV1) for popular videos. They take more work once and save on every view.
+- Don't make a 4K version until people actually watch it.
+- Move originals to a [colder class](/learn/cloud/object-storage) after a month.
+
+<Trade gain={["Your servers never carry a video", "Busy evenings are slower, not broken", "Smooth playback, even on bad connections"]} cost={["New videos aren't ready at once", "Several copies of everything", "Traffic costs that grow with success"]} />
+
+<Note kind="trap" title="Common mistake: trusting the file name">
+`holiday.jpg` can contain anything. Look at the real content, convert it again yourself, and serve user files from a **separate domain**, so that a hostile file can't act as part of your site.
+</Note>
+
+## Check yourself
+
+<Check q="Viewers complain that new videos take an hour to appear on Sundays. How would you fix it?">
+Scale workers on the **age** of the oldest job. And make one low quality first, so the video can be watched within a minute while the better ones are still being made.
+</Check>
+<Check q="Why cut a video into pieces before converting it?">
+Fifty workers can each convert one piece at the same time. An hour of video is ready in minutes, and a failure costs only one piece.
+</Check>

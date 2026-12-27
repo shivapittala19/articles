@@ -1,0 +1,70 @@
+---
+title: Events and streams
+summary: Tell everyone who cares that something happened, or keep a full history that anyone can replay.
+cover: { viz: events/fanout, step: 2 }
+needs: [queues]
+checked: 2026-12-28
+---
+A [queue](/learn/cloud/queues) has one kind of reader: someone does the job, and the message is gone. But often **many** parts of a system care about the same thing, and they don't even know about each other.
+
+There are two tools for this. A **topic** announces. A **stream** remembers.
+
+## Announce it: topics
+
+<Viz name="events/fanout" />
+
+The order service says "an order was placed". It doesn't say "send an email". That small difference in wording matters: it states a fact, and each listener decides what to do.
+
+## Remember it: streams
+
+<Viz name="events/stream" />
+
+A stream suits a constant flow of small facts: clicks, payments, sensor readings, [logs](/learn/cloud/log-pipeline). Readers can go back and read again, as long as the data is kept.
+
+## Which one?
+
+| | Queue | Topic | Stream |
+|---|---|---|---|
+| Think of | A to-do list | A loudspeaker | A diary |
+| Each message goes to | One worker | Every subscriber | Every reader, at its own speed |
+| Once it's handled | Deleted | Gone | Stays for days or longer |
+| Read it again? | No | No | Yes |
+| Order | Optional | Usually not | Within a partition |
+| Example | Send this email | An order was placed | Every click on the site |
+
+<Services rows={[["Topic", "SNS", "Service Bus topics", "Pub/Sub"], ["Events from cloud services, with filters", "EventBridge", "Event Grid", "Eventarc"], ["Stream", "Kinesis Data Streams", "Event Hubs", "Pub/Sub, with replay"], ["Kafka, managed", "MSK", "Event Hubs speaks Kafka", "Managed Service for Apache Kafka"], ["Several steps in order", "Step Functions", "Logic Apps, Durable Functions", "Workflows"]]} />
+
+They work well together. A very common setup is a topic with **one queue for each subscriber**. The topic makes the copies, and each queue handles retries for its own service.
+
+## Partitions decide order and speed
+
+A stream is split by key, just like a [NoSQL table](/learn/cloud/nosql-databases). Everything with the same key stays in order. The same warning applies: if one key gets most of the traffic, one partition does all the work.
+
+The number of partitions also limits your readers. With 8 partitions, a ninth worker in the same group has nothing to do. Start with more than you need today.
+
+## A real situation
+
+A food delivery app calls eleven services when an order is placed, one after another. Adding a twelfth means changing the order service, and if the loyalty points service is slow, ordering is slow.
+
+They publish one event, `order.placed`, instead. Loyalty points can now be down for an hour without anyone noticing. Three months later, a new team builds delivery predictions by **replaying** last month's stream. The order team never had to hear about it.
+
+It isn't free. When something goes wrong, no single place in the code shows what happens after an order. You need a [trace](/learn/cloud/observability) for that.
+
+<Trade gain={["New features without touching old services", "One slow part doesn't slow the others", "With a stream, you can fix a bug and run history again"]} cost={["Harder to see the whole flow", "Data is briefly different in different places", "Events are a contract, so changing their shape needs care"]} />
+
+<Note>
+Put a version, a unique ID and a time in every event. Add new fields freely, but don't rename or remove old ones. You don't know who is listening.
+</Note>
+
+<Note kind="trap" title="Common mistake: events for everything">
+If you need an answer before you can continue, make a normal call. "Is this card valid?" is a question, not an event. Events are for things that have **already happened**.
+</Note>
+
+## Check yourself
+
+<Check q="Billing needs every payment exactly in order, and analytics just wants totals. Queue, topic or stream?">
+A stream, with the account ID as the key. Billing reads each account in order, and analytics reads the same stream at its own speed.
+</Check>
+<Check q="A new service subscribes to a topic and needs last year's orders too. What do you tell it?">
+A topic only delivers from now on. Load the history from the database or a [warehouse](/learn/cloud/data-warehouses) first, and then follow the events.
+</Check>

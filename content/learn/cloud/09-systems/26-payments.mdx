@@ -1,0 +1,110 @@
+---
+title: "Real system: taking payments"
+summary: Networks fail halfway. How to make sure nobody is charged twice, and no payment disappears.
+cover: { viz: systems/payment, step: 6 }
+needs: [queues, relational-databases, secrets-and-encryption]
+checked: 2026-12-28
+---
+Someone pays ₹499 with UPI. The screen spins, then shows an error. Did the money go? They don't know. Nor do you.
+
+This moment is what makes payments hard. Normal code has two outcomes: it worked, or it failed. Payments have a third: **you don't know yet**. Everything below exists to handle that third one well.
+
+<Viz name="systems/payment" />
+
+## Rule 1: every purchase has one key
+
+The phone makes a random **idempotency key** before the first attempt, and sends the same one with every retry. The server remembers it.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("""CREATE TABLE payments (
+    key TEXT PRIMARY KEY, amount INTEGER NOT NULL, status TEXT NOT NULL)""")
+
+def start(key, amount, charge):
+    """Charges once for each key, however often it's called."""
+    try:
+        with db:
+            db.execute("INSERT INTO payments VALUES (?, ?, 'pending')", (key, amount))
+    except sqlite3.IntegrityError:
+        old = db.execute("SELECT amount, status FROM payments WHERE key = ?", (key,)).fetchone()
+        if old[0] != amount:
+            raise ValueError("same key, different amount")
+        return old[1]                          # tell them how it stands, and don't charge
+    charge(key, amount)                        # give the bank the same key
+    return "pending"
+```
+
+The order matters. Write it down **first**, then ask the bank. If you ask first and crash before writing, the money has moved and you have no record at all.
+
+Store money as whole numbers of the smallest unit: ₹499.00 is `49900` paise. Decimal fractions in ordinary code aren't exact, and the missing paise add up.
+
+## Rule 2: a payment moves in one direction
+
+| From | To | When |
+|---|---|---|
+| `pending` | `paid` | The bank says yes |
+| `pending` | `failed` | The bank says no, or it's too old |
+| `paid` | `refunded` | You send the money back |
+
+Every change checks the old state in the same step. The bank may send the same message three times, or in the wrong order, and the result is still right.
+
+```python
+def mark_paid(key):
+    with db:
+        done = db.execute(
+            "UPDATE payments SET status = 'paid' WHERE key = ? AND status = 'pending'", (key,))
+    return done.rowcount == 1                  # False: someone was here already
+```
+
+Ship the goods only when this returns `True`.
+
+## Rule 3: never trust the browser
+
+"Payment successful" on the customer's screen proves nothing, because anyone can open that page. Trust only two things: a **webhook** from the payment company with a valid signature, or your own server asking them directly.
+
+Check the signature before you read anything else. Compare it with a function that takes the same time for every input, so an attacker can't guess it letter by letter.
+
+```python
+import hashlib, hmac
+
+def genuine(body: bytes, signature: str, secret: bytes) -> bool:
+    expected = hmac.new(secret, body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+```
+
+Put the message in a [queue](/learn/cloud/queues) and answer within a second or so. Many payment companies treat a slow answer as a failure and send it again.
+
+## Rule 4: go looking for trouble
+
+Webhooks get lost. So a small job runs every few minutes, finds payments that have been pending too long, and **asks**. Once a day, compare your list with the bank's, line by line. This is **reconciliation**, and it finds the problems that nothing else does.
+
+Each difference has a meaning.
+
+- They have it and you don't: a customer has paid for nothing. Fix it today.
+- You have it and they don't: you may have shipped something for free.
+- The amounts differ: look for fees, or a bug.
+
+## Where the pieces run
+
+<Services rows={[["Payment API", "ECS or Lambda", "Container Apps or Functions", "Cloud Run"], ["Records", "Aurora or RDS, in several zones", "Azure SQL or PostgreSQL, zone-redundant", "Cloud SQL, regional, or Spanner"], ["Webhook queue", "SQS", "Service Bus", "Cloud Tasks, Pub/Sub"], ["Keys and signing secrets", "Secrets Manager, KMS", "Key Vault", "Secret Manager, Cloud KMS"], ["Checker, every 5 minutes", "EventBridge Scheduler", "Functions timer", "Cloud Scheduler"]]} />
+
+Use a relational database here. You want transactions and strict rules far more than you want endless scale.
+
+**Don't store card numbers.** Let the payment company show the card form. You keep only a token, and a large part of the security rules (PCI DSS) no longer applies to your systems.
+
+<Trade gain={["Nobody is charged twice", "Every rupee can be explained", "A crash at any point can be repaired"]} cost={["Customers sometimes see 'pending' instead of an answer", "More states to build and test", "Someone must look at the daily differences"]} />
+
+<Note kind="trap" title="Common mistake: a new key for every try">
+If the app makes a new key each time the button is pressed, the key protects nothing. Make it when the **purchase** begins, and keep it until the purchase is finished.
+</Note>
+
+## Check yourself
+
+<Check q="You call the bank, and the connection times out. What do you tell the customer?">
+"We're checking your payment." Not "failed", because they'd pay again. Keep it pending, ask the bank, and tell them when you know.
+</Check>
+<Check q="The webhook says paid, but your database says failed. What now?">
+The bank is right about the money. Don't ignore it, and don't overwrite it silently. Put it aside for a person or a clear rule: complete the order if you can, or refund.
+</Check>

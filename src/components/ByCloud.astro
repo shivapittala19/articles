@@ -1,0 +1,11 @@
+---
+/** The same thing on each platform. Give it three slots: aws, azure and gcp. */
+import Clouds from "./Clouds.astro";
+interface Props { title?: string }
+---
+<div class="by-cloud">
+  <div class="by-top">{Astro.props.title && <p>{Astro.props.title}</p>}<Clouds /></div>
+  <div class="on-aws"><p class="only">AWS</p><slot name="aws" /></div>
+  <div class="on-azure"><p class="only">Azure</p><slot name="azure" /></div>
+  <div class="on-gcp"><p class="only">Google Cloud</p><slot name="gcp" /></div>
+</div>

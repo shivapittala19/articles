@@ -1,0 +1,77 @@
+---
+title: Queues
+summary: Answer the customer now and do the slow work later, without losing anything.
+cover: { viz: events/queue, step: 2 }
+needs: [serverless]
+checked: 2026-12-28
+---
+A customer presses "Buy". Your code saves the order, sends an email, tells the warehouse and updates the reports. The email company is slow today, so the customer stares at a spinner for thirty seconds and presses "Buy" again.
+
+Only the first step has to happen now. Put the rest in a **queue**: a safe waiting line between the part that asks and the part that does.
+
+<Viz name="events/queue" />
+
+<Services rows={[["The queue", "SQS", "Service Bus, Storage Queues", "Pub/Sub, Cloud Tasks"], ["Strict order", "FIFO queue", "Sessions", "Ordering keys"], ["Failed messages go to", "Dead-letter queue", "Dead-letter queue", "Dead-letter topic"], ["Largest message", "[1 MB](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html)", "256 KB, more on Premium", "10 MB"], ["Kept for up to", "14 days", "As long as you set", "31 days"]]} />
+
+If a message would be too big, put the data in [object storage](/learn/cloud/object-storage) and send only its name.
+
+## What a queue really buys you
+
+- **Speed for the user.** The slow part happens out of sight.
+- **Patience.** If the warehouse system is down for an hour, orders wait. None are lost.
+- **Smoothing.** A thousand orders in one minute become a steady stream that your database can handle.
+- **Easy scaling.** The length of the queue tells you exactly how many workers you need.
+
+## At least once means sometimes twice
+
+This is the most important thing to know about queues. Most promise to deliver every message **at least once**. Now and then you'll get one twice: a worker finished the job but crashed before it could delete the message.
+
+So make every worker safe to repeat. The word for this is **idempotent**: doing it twice gives the same result as doing it once.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE done (message_id TEXT PRIMARY KEY)")
+db.execute("CREATE TABLE stock (item TEXT PRIMARY KEY, amount INTEGER)")
+db.execute("INSERT INTO stock VALUES ('mug', 10)")
+
+def handle(message_id, item, amount):
+    """Takes stock once, however many times the message arrives."""
+    try:
+        with db:                                   # both changes, or neither
+            db.execute("INSERT INTO done VALUES (?)", (message_id,))
+            db.execute("UPDATE stock SET amount = amount - ? WHERE item = ?", (amount, item))
+        return "taken"
+    except sqlite3.IntegrityError:
+        return "already done"
+```
+
+The trick is to record the message and do the work in **one transaction**. If you check first and write later, two copies can both pass the check.
+
+## Settings that matter
+
+**How long a message stays hidden.** Make it longer than your slowest job. If it's too short, a second worker starts the same job while the first is still busy. On SQS the longest is 12 hours.
+
+**How many tries before giving up.** Between 3 and 5 is common. Wait longer after each failure, so that you don't hammer a service that's trying to recover.
+
+**An alert on the dead-letter queue.** Every message there is a customer whose order didn't go through. If nobody looks, you've built a very reliable bin.
+
+**An alert on age, not length.** A thousand messages may be normal. A message that has waited an hour isn't.
+
+<Note kind="trap" title="Common mistake: saving, then sending">
+Your code saves the order and then puts a message in the queue. If it crashes in between, the order exists but nobody ships it. Write the message into a table in the **same transaction** as the order, and let a small job move it to the queue. This is called the **outbox** pattern.
+</Note>
+
+## When not to use one
+
+<Trade gains="A queue fits when" costs="Skip it when" gain={["The user doesn't need the result right away", "The next system is slow or often unavailable", "Work arrives in bursts"]} cost={["The user is waiting for the answer", "Everything is quick and in one database", "You need several services to read the same event, so use [events](/learn/cloud/events-and-streams)"]} />
+
+## Check yourself
+
+<Check q="Emails are sent twice, but only when the system is very busy. Why?">
+Jobs take longer when it's busy. They pass the hiding time, the message appears again, and a second worker sends the email too. Raise that time, and make the worker idempotent.
+</Check>
+<Check q="Do you need strict order?">
+Rarely for everything. Usually you need order **within** one customer or one account. Use that as the group key, and different customers can still be handled at the same time.
+</Check>

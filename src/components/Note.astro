@@ -1,5 +1,5 @@
 ---
-interface Props { kind?: "tip" | "trap"; title?: string }
-const { kind = "tip", title = kind === "trap" ? "Common mistake" : "Worth knowing" } = Astro.props;
+interface Props { kind?: "tip" | "trap" | "story"; title?: string }
+const { kind = "tip", title = kind === "trap" ? "Common mistake" : kind === "story" ? "It really happened" : "Worth knowing" } = Astro.props;
 ---
 <aside class:list={["note", kind]}><p class="note-title">{title}</p><slot /></aside>
