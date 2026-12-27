@@ -1,0 +1,149 @@
+---
+title: Inside Redis
+summary: One thread, everything in memory, and data structures that do the work for you.
+goals: ["Explain why one thread is fast enough", "Pick the right Redis type for a job", "Say what Redis can lose, and how to lose less"]
+needs: [cache-patterns]
+icon: cache
+checked: 2026-12-28
+takeaways: ["Commands run one after another, so each is atomic, and one slow command stops everybody.", "Think in structures: counter, hash, sorted set, stream. Not just \"get\" and \"set\".", "Memory first, disk second. By default you can lose the last moments."]
+related: [cache-patterns, rate-limiting, locks-and-leases, distributed-cache, dsa/hashing]
+sources: [["Redis: Data types", "https://redis.io/docs/latest/develop/data-types/"], ["Redis: Persistence", "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"], ["Redis: Latency", "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/"], ["Redis: Programmability", "https://redis.io/docs/latest/develop/programmability/"], ["Valkey project", "https://valkey.io/"]]
+---
+Redis runs your commands on **one** thread. Your laptop has 8 cores and uses one of them. It sounds like a mistake from the year 1995.
+
+On my small test machine it answers **150,000 requests a second**. With requests sent in groups of 16, over **2 million**. How?
+
+<Note title="Think of it like this">
+One very quick bartender with every bottle within reach. No arguing about who takes which bottle, no waiting for a colleague to step aside. He serves strictly one after another, and each drink takes a second. But if one guest orders a cocktail with 40 ingredients, the whole bar waits.
+</Note>
+
+## Why one thread is enough
+
+- Everything is in **memory**. A lookup takes far less than a microsecond.
+- So the slow part is the **network**, not the work. Redis uses the operating system's way of watching thousands of connections at once (`epoll`), and only touches those that have something to say. Newer versions can use extra threads for reading and writing the network.
+- One thread needs **no locks**.
+
+And that gives you a gift: **every command is atomic**. `INCR views` can't be interrupted, so 1,000 simultaneous clicks count exactly 1,000.
+
+The other side of it: `KEYS *` on 50 million keys takes seconds, and during that time **nobody** gets an answer. Use `SCAN`, which goes in small steps. The same with deleting a list of ten million entries: use `UNLINK`, which cleans up in the background.
+
+## More than get and set
+
+| Type | Great for | Key commands |
+|---|---|---|
+| String | Cached pages, counters | `SET … EX 60`, `INCR` |
+| Hash | An object with fields | `HSET user:7 name Asha`, `HINCRBY` |
+| List | Simple queues, "the last 100" | `LPUSH`, `BRPOP`, `LTRIM` |
+| Set | Unique things, tags, "who liked it" | `SADD`, `SINTER` |
+| Sorted set | Rankings, feeds, things due at a time | `ZADD`, `ZRANGE … REV` |
+| Stream | An [event log](/learn/system-design/queues-or-streams) with groups of readers | `XADD`, `XREADGROUP` |
+| HyperLogLog | "About how many different visitors?" in 12 KB | `PFADD`, `PFCOUNT` |
+
+The trick is to let Redis do the work. A leaderboard, done badly: load all scores, sort, take ten. Done well:
+
+```py
+# needs a Redis server and: pip install redis
+import redis
+r = redis.Redis(decode_responses=True)
+
+r.zincrby("scores", 25, "asha")                          # add points, atomic
+r.zrange("scores", 0, 9, desc=True, withscores=True)     # the top ten
+r.zrevrank("scores", "asha")                             # her place, among millions
+```
+
+Each takes microseconds, even with a million players. Inside, a sorted set is a hash map plus a **skip list**: a linked list with express lanes. You can build one in a few lines, and it's a nice alternative to a [balanced tree](/learn/dsa/binary-search-trees):
+
+```python
+import random
+
+class SkipList:
+    """Sorted list where about half of the nodes also stand on the next higher lane."""
+    LANES = 16
+
+    def __init__(self, seed=1):
+        self.head, self.rng = [None, [None] * self.LANES], random.Random(seed)
+
+    def _before(self, key):
+        node, path, steps = self.head, [None] * self.LANES, 0
+        for lane in reversed(range(self.LANES)):
+            while node[1][lane] and node[1][lane][0] < key:
+                node, steps = node[1][lane], steps + 1           # drive on in this lane
+            path[lane] = node                                    # change down
+        return path, steps
+
+    def add(self, key):
+        path, _ = self._before(key)
+        height = 1
+        while height < self.LANES and self.rng.random() < 0.5:
+            height += 1
+        node = [key, [None] * self.LANES]
+        for lane in range(height):
+            node[1][lane], path[lane][1][lane] = path[lane][1][lane], node
+
+    def find(self, key):
+        path, steps = self._before(key)
+        node = path[0][1][0]
+        return bool(node and node[0] == key), steps
+```
+
+## Small things are packed
+
+Redis stores a small hash as one tight block of bytes, a *listpack*, instead of a real hash table. It changes over when there are more than 128 fields or a value is longer than 64 bytes. I tried what this means: 100,000 names as separate keys took 5.7 MB. The same names in 1,000 hashes with 100 fields each took **1.2 MB**. `OBJECT ENCODING key` shows you which form is used.
+
+## Several steps at once
+
+**Pipeline**: send many commands without waiting for each answer. In my Python test, 20,000 `SET`s one by one ran at 15,000 a second. In a pipeline: **197,000**. Nothing got faster inside Redis. The waiting for the network went away.
+
+**Script**: when the second step depends on the first, send a small Lua program. It runs as a whole, with nobody in between:
+
+```lua
+-- free a lock, but only if it is still mine
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+```
+
+Doing this with two commands from your app would leave a gap in which the lock could expire and go to somebody else. You'd then delete **their** lock.
+
+## What survives a restart?
+
+| | How | You can lose |
+|---|---|---|
+| Nothing | Pure cache | Everything |
+| RDB | A snapshot now and then | Minutes |
+| AOF, `everysec` | Each command goes to a log, forced to disk once a second | About 1 second |
+| AOF, `always` | Forced on every write | Almost nothing, but much slower |
+
+To write a snapshot, Redis makes a copy of its process (`fork`). While it works, memory that changes is duplicated. So leave room: a Redis that fills 90% of the machine may be killed in the middle of its backup.
+
+A replica takes over with **Sentinel** or in a **Cluster**. Replication is asynchronous, so a write that you were told is done can still disappear in a failover. That's fine for a cache, and it's the reason why a [lock in Redis](/learn/system-design/locks-and-leases) is a helper and not a guarantee.
+
+<Note kind="trap" title="Common mistake: no limit and no end">
+Keys without an expiry time pile up quietly for months. Then memory is full, and Redis refuses writes, or the system kills it. Set `maxmemory`, choose an [eviction rule](/learn/system-design/eviction), and give every cached key a time.
+</Note>
+
+**Security:** Redis trusts whoever reaches it. Open instances on the internet are found within minutes and taken over. Private network, password, TLS, and only the commands each user needs (ACLs).
+
+**About the name:** in 2024 Redis changed its licence, and a group under the Linux Foundation continued the older code as **Valkey**. Commands are the same for nearly everything here, and cloud providers offer both.
+
+<Trade gain={["Answers in well under a millisecond", "Atomic counters, rankings and sets for free", "Easy to learn"]} cost={["All data must fit in memory", "One slow command stops all", "Can lose the newest writes"]} />
+
+<Fit yes={["Cache, sessions, rate limits, leaderboards, short queues", "Data you can lose, or rebuild"]} no={["The only copy of anything important", "Large files. Store them [elsewhere](/learn/system-design/object-storage-inside) and keep the address", "Questions like \"all users over 30 in Pune\""]} />
+
+## Interview questions
+
+<Check q="Why is Redis fast although it's single-threaded?">
+It works in memory, avoids locks and switching between threads, and handles thousands of connections with one loop. The network is the limit, not the processor. To use more cores, you run several and [split the keys](/learn/system-design/distributed-cache).
+</Check>
+<Check q="How would you count unique visitors per day for 100 million people?">
+Exactly: a set, about several GB. If 1% error is fine: a HyperLogLog, 12 KB, whatever the number.
+</Check>
+<Check q="What's the difference between a pipeline and a transaction (MULTI)?">
+A pipeline only saves waiting. Other clients' commands may run in between. `MULTI`/`EXEC` runs the block without interruption, but there's no rollback: if one command fails, the others stay done.
+</Check>
+
+## Try it yourself
+
+1. Put 10,000 numbers in the `SkipList` and look at `steps` for some searches. Compare with 10,000 and with log₂ of it.
+2. Start Redis, add 129 fields to a hash and watch `OBJECT ENCODING` and `MEMORY USAGE` around the change.

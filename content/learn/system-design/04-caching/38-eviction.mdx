@@ -1,0 +1,137 @@
+---
+title: Eviction and expiry
+summary: Memory is full. Who has to go? LRU, LFU, FIFO, and the simple rule that often beats them.
+goals: ["Build an LRU cache and say what it costs", "Choose between LRU and LFU for a kind of traffic", "Use TTLs without creating waves"]
+needs: [cache-patterns]
+cover: { viz: flows/evict, step: 4 }
+checked: 2026-12-28
+takeaways: ["Expiry is about truth. Eviction is about space. You need both.", "LRU is a good default. LFU protects against one-time visitors.", "Real caches approximate, because perfect order is too expensive."]
+related: [cache-patterns, redis-inside, invalidation, dsa/linked-lists]
+sources: [["Redis: Key eviction", "https://redis.io/docs/latest/develop/reference/eviction/"], ["Einziger, Friedman and Manes: TinyLFU", "https://arxiv.org/abs/1512.00727"], ["Yang and others: FIFO queues are all you need for cache eviction (S3-FIFO)", "https://dl.acm.org/doi/10.1145/3600006.3613147"]]
+---
+Your cache has room for a million products. You sell five million. Whichever you keep, four million must stay outside. A good choice gives you 95% hits, a bad one 40%, with the same memory.
+
+Nobody can know what will be asked next. But the past is a good hint.
+
+<Note title="Think of it like this">
+A small kitchen counter. You want the things you use close by, and the rest goes into the cupboard. "Put away what I haven't touched for the longest time" (LRU) works well. Then you make a cake, need 12 odd things once, and they push your daily coffee off the counter. "Put away what I use least" (LFU) would have kept the coffee.
+</Note>
+
+<Viz name="flows/evict" />
+
+## LRU, properly
+
+It must do two things in no time at all: find an entry, and know which one is the oldest. A dictionary finds. A [linked list](/learn/dsa/linked-lists) keeps the order. Python's `OrderedDict` is exactly these two together:
+
+```python
+from collections import Counter, OrderedDict
+
+class LRU:
+    def __init__(self, size):
+        self.size, self.data = size, OrderedDict()
+    def get(self, key):
+        if key not in self.data:
+            return None
+        self.data.move_to_end(key)                  # just used, so it's the youngest
+        return self.data[key]
+    def put(self, key, value):
+        self.data[key] = value
+        self.data.move_to_end(key)
+        if len(self.data) > self.size:
+            self.data.popitem(last=False)           # the oldest goes
+
+class LFU:
+    """Simple version: finds the least used by looking at all."""
+    def __init__(self, size):
+        self.size, self.data, self.uses = size, {}, Counter()
+    def get(self, key):
+        if key in self.data:
+            self.uses[key] += 1
+            return self.data[key]
+    def put(self, key, value):
+        if key not in self.data and len(self.data) >= self.size:
+            victim = min(self.data, key=self.uses.__getitem__)
+            del self.data[victim], self.uses[victim]
+        self.data[key] = value
+        self.uses[key] += 1
+
+def hit_rate(cache, reads):
+    hits = 0
+    for k in reads:
+        if cache.get(k) is None:
+            cache.put(k, True)
+        else:
+            hits += 1
+    return hits / len(reads)
+```
+
+## Each has its enemy
+
+| Rule | Throws out | Good when | Fails when |
+|---|---|---|---|
+| **LRU** | Unused for the longest time | What's popular changes | A **scan**: a report reads everything once and flushes the cache |
+| **LFU** | Used the fewest times | The same things stay popular | Yesterday's star with a million old hits never leaves |
+| **FIFO** | Came first | It has to be simple | The most popular entry leaves when its time comes |
+| **Random** | Anyone | Surprisingly often fine | You want to explain it to someone |
+
+LFU's weakness is repaired by letting counts **fade** with time. Redis does this: counters halve step by step if nobody comes.
+
+Newer research found something funny. Most entries are asked for only **once**, ever. So the best thing you can do is not to let them in at all, or to throw them out quickly. TinyLFU keeps a tiny counter for everything and lets a new entry in only if it's asked for more often than the one it would replace. S3-FIFO puts newcomers into a small waiting room first. Both beat plain LRU on many real workloads. In your own process, use a library that has it, like Caffeine in Java or `cachetools` with a good policy in Python.
+
+## Redis cheats, and that's fine
+
+A perfect order needs two pointers for each key and changes on every read. Redis instead picks a few keys **by chance**, 5 by default, and throws out the worst of them. With a pool of candidates from earlier rounds, it comes very close to real LRU, for almost no memory.
+
+| `maxmemory-policy` | Means |
+|---|---|
+| `noeviction` | Refuse writes when full. The default! |
+| `allkeys-lru`, `allkeys-lfu` | Any key may go. Right for a pure cache |
+| `volatile-lru`, `volatile-lfu` | Only keys with an expiry time |
+| `volatile-ttl` | Those that would expire soonest |
+
+If one Redis holds both cache and sessions, `allkeys` may throw out sessions, and people get logged out when the shop is busy. Use two instances. They cost nothing extra and have different rules.
+
+## Expiry: how long is true?
+
+A TTL (time to live) says how old an answer may get. It's not there to save memory. It's your **safety net**: if you forget to delete something, it's wrong for at most this long.
+
+- Short (seconds) for what changes often and is asked often. Even **one** second helps: at 3,000 requests a second, 2,999 are saved.
+- Long (hours) for what hardly changes, together with [active deleting](/learn/system-design/invalidation).
+- Always with a bit of **chance** in it. A million keys written at 9:00 with exactly 3,600 seconds all die at 10:00. See [cache failures](/learn/system-design/cache-failures).
+
+```python
+import random
+
+def ttl(seconds, spread=0.1, rng=random):
+    """60 becomes something between 54 and 66."""
+    return seconds * rng.uniform(1 - spread, 1 + spread)
+```
+
+Redis removes expired keys in two ways: when someone asks for one, and with a small job that tests some at random several times a second. So an expired key may take up memory for a while, but nobody ever sees it.
+
+<Note kind="trap" title="Common mistake: looking only at the hit rate">
+99% hits, great! But the 1% are the pages of your biggest customers, which take 5 seconds each. A cache should save **cost**, not count hits. Keep expensive things longer than cheap ones of the same size.
+</Note>
+
+**Security:** if one user can fill the cache with rubbish keys (`?x=1`, `?x=2`, …), everybody else's entries are thrown out. Only build keys from parameters you know.
+
+<Trade gains="Choosing the rule with care gives you" costs="And costs" gain={["More hits from the same memory", "Protection against scans and rubbish"]} cost={["Counters and lists to maintain on each read", "Harder to predict what's in the cache"]} />
+
+<Fit yes={["LRU: general use, and if you don't know", "LFU: a stable set of favourites, like products", "`noeviction`: Redis as a queue or store. Then watch the memory!"]} no={["Your data fits into memory completely. Then only expiry matters", "Writing your own for production"]} />
+
+## Interview questions
+
+<Check q="Design an LRU cache with O(1) get and put.">
+A hash map from key to a node, and a doubly linked list of nodes. Reading moves the node to the front. When full, remove the one at the back. The list is doubly linked so that a node can be taken out from the middle without a search.
+</Check>
+<Check q="A nightly report makes the site slow in the morning. Why?">
+It reads every product once. With LRU, a million once-used entries push out the ones people really want. Let the report bypass the cache, or use a policy that resists scans.
+</Check>
+<Check q="Why does Redis not implement exact LRU?">
+It would need extra memory for every key and work on each read. Testing a few random keys gives nearly the same hit rate.
+</Check>
+
+## Try it yourself
+
+1. Compare `hit_rate(LRU(100), …)` and `LFU(100)` for reads in which 80% go to 50 favourites and 20% to random keys. Then insert a scan over 1,000 keys in the middle.
+2. In the animation, find a series of reads in which FIFO beats LRU.

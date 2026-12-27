@@ -1,0 +1,132 @@
+---
+title: HTTP caching, browsers and CDNs
+summary: The fastest cache is the one you don't own. How to steer it with a few headers.
+goals: ["Write the right Cache-Control for five kinds of content", "Explain ETag and 304", "Say how a CDN decides what's the same request"]
+needs: [http-and-tls, invalidation]
+cover: { viz: network/edge, step: 4 }
+checked: 2026-12-28
+takeaways: ["Names that change with the content may be cached for ever. Everything else: ask first.", "`no-cache` means \"ask before using\". `no-store` means \"don't keep it\".", "`private` for anything that belongs to one user. Forgetting it shows Asha's page to Ravi."]
+related: [invalidation, cloud/cdn-and-dns, video-streaming]
+sources: [["RFC 9111: HTTP Caching", "https://www.rfc-editor.org/rfc/rfc9111"], ["MDN: HTTP caching", "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Caching"], ["web.dev: Prevent unnecessary network requests with the HTTP cache", "https://web.dev/articles/http-cache"], ["RFC 5861: stale-while-revalidate", "https://www.rfc-editor.org/rfc/rfc5861"]]
+---
+Your logo is 40 KB. A returning visitor has it on their phone already. Still, the phone asks for it on every page, because nobody told it that it may stop asking.
+
+One line in the answer would do it. HTTP has had caching built in for decades, in every browser and every CDN. Most sites use a tenth of it.
+
+<Note title="Think of it like this">
+Milk has a date printed on it. Until then you just drink it. After it you don't throw it away at once. You smell it: "still good?" That's what a browser does with an ETag. And the CDN is the corner shop: it buys once from the farm and sells to the whole street.
+</Note>
+
+## Three places
+
+```mermaid Each layer may answer. Only what nobody has goes to your server.
+flowchart TD
+  U[Browser cache, one person] -->|miss| E[CDN near the user]
+  E -->|miss| S[CDN shield, one place]
+  S -->|miss| O[Your server]
+  class O look
+```
+
+A **shield** is one CDN location that all others ask first. So a new page is fetched from you once, and not once for each of 300 cities.
+
+<Viz name="network/edge" />
+
+## The header that decides
+
+| Content | Cache-Control | Why |
+|---|---|---|
+| `app.3f9a1c.js` | `public, max-age=31536000, immutable` | New content gets a new name, so this one never changes |
+| A public article | `public, max-age=60, stale-while-revalidate=600` | Fresh within a minute, and nobody ever waits |
+| Asha's order page | `private, no-cache` | Only her browser, and only after asking |
+| Bank balance | `no-store` | Don't leave it on the disk |
+| An API list | `public, max-age=0, s-maxage=30` | The CDN keeps it for 30 s, browsers ask each time |
+
+The words, precisely:
+
+- `max-age`: how many seconds it's **fresh**. Until then, nobody asks you anything.
+- `s-maxage`: the same, for shared caches like a CDN.
+- `private`: only the user's own browser may keep it.
+- `no-cache`: may be kept, but must be **checked** before each use. The most misunderstood word on the web.
+- `no-store`: must not be kept at all.
+
+## "Is mine still good?"
+
+When the time is up, the browser needn't download again. The server had given it a fingerprint, the **ETag**:
+
+```http
+GET /article/7                        → 200, ETag: "a81f", 48 KB
+GET /article/7
+If-None-Match: "a81f"                 → 304 Not Modified, 0 KB
+```
+
+On the server that's a small wrapper:
+
+```python
+import hashlib
+
+def respond(body, asked_with=None, cache="no-cache"):
+    """Returns (status, headers, body), and sends no body if the client has it already."""
+    tag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
+    headers = {"ETag": tag, "Cache-Control": cache}
+    if asked_with and tag in [t.strip().removeprefix("W/") for t in asked_with.split(",")]:
+        return 304, headers, b""
+    return 200, headers, body
+```
+
+This saves the transfer, but not the round trip, and here not the work of making the page either. If your data has a version number, use that as the tag, and you can answer 304 without building anything. Django has `ConditionalGetMiddleware` and the `@condition` decorator for these two cases.
+
+And it works for writing: `If-Match: "a81f"` on a PUT means "only change it if nobody else has". That's [optimistic locking](/learn/system-design/transactions) over HTTP.
+
+## What is "the same request"?
+
+A CDN makes a key, usually from the host, the path and the query string. Two mistakes are possible:
+
+**The key is too fine.** `?utm_source=mail` and `?utm_source=ad` show the same page and are stored twice. Every tracking parameter destroys your hit rate. Tell the CDN to ignore them.
+
+**The key is too coarse.** The page differs by language, but language isn't in the key, so the first visitor decides what all others see. `Vary: Accept-Language` adds that header to the key. Be careful with `Vary: Cookie` or `Vary: User-Agent`: nearly every visitor is unique, so nothing is ever shared.
+
+```python
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+IGNORE = {"fbclid", "gclid"}
+
+def cache_key(url, vary=()):
+    """Same page, same key. Sorts the parameters and drops the tracking ones."""
+    u = urlsplit(url)
+    q = sorted((k, v) for k, v in parse_qsl(u.query) if k not in IGNORE and not k.startswith("utm_"))
+    return "|".join([u.netloc.lower() + u.path, urlencode(q), *vary])
+```
+
+## Taking something back
+
+- **At the CDN**: purge by address or, better, by **tag**. Mark every page that shows product 7 with `Cache-Tag: product-7`, and one call removes them all, usually within seconds.
+- **In browsers**: impossible. So never give a long `max-age` to an address whose content can change. `index.html` always gets `no-cache`. It points to the files with fingerprints in their names.
+
+## Pages with a personal bit
+
+"Hello Asha" in the corner makes the whole page private. Ways out: load the corner separately with a small script, so that the page itself is the same for all. Or let code at the CDN put it in. The more of the page is common, the more you save.
+
+<Note kind="trap" title="Common mistake: a login cookie cached for everybody">
+A page is cached together with its `Set-Cookie` header. The next visitor gets it from the CDN, and **is logged in as someone else**. This has happened to real, large sites. Mark everything behind a login as `private, no-store`, and test it: log in as two people through the CDN and compare.
+</Note>
+
+<Trade gain={["Pages that appear at once", "Most traffic never reaches you", "Protection in sudden rushes"]} cost={["Old content, as long as you allowed", "Rules that must be understood by everyone who writes a page", "Mistakes are public, and stay for a while"]} />
+
+<Fit yes={["Files with fingerprints: always, for ever", "Public pages, even for only 10 seconds", "Images, videos, downloads"]} no={["Personal pages in shared caches", "Answers to POST", "Prices at checkout"]} />
+
+## Interview questions
+
+<Check q="What's the difference between no-cache and no-store?">
+`no-cache`: keep it, but ask me before each use. `no-store`: don't write it down anywhere. For personal pages that should be quick, the first. For secrets, the second.
+</Check>
+<Check q="How do you give a CSS file a cache time of one year and still release changes daily?">
+Put a fingerprint of the content into the file name. New content, new name, and the page refers to the new one. The old one can stay cached for ever, since nobody asks for it any more.
+</Check>
+<Check q="Your CDN hit rate is 30% for a mostly public site. What would you check?">
+Tracking parameters in the key, a cookie that makes each request unique, a `Vary` that's too fine, times that are too short, or answers that carry `private` or `Set-Cookie` without need.
+</Check>
+
+## Try it yourself
+
+1. Open your site with the network tab open, twice. Which files are fetched again? Read their `Cache-Control`.
+2. Call `respond` twice, the second time with the tag from the first. Then change one letter of the body.

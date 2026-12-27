@@ -1,0 +1,129 @@
+---
+title: Making a system faster
+summary: Measure, find the one slow thing, fix it, and measure again. In this order.
+goals: ["Find the bottleneck instead of guessing", "Know the usual suspects at each layer", "Run a load test that tells the truth"]
+needs: [latency-and-throughput, query-optimization, cache-patterns]
+cover: { viz: operate/trace, step: 3 }
+checked: 2026-12-28
+takeaways: ["Speeding up anything but the bottleneck changes nothing.", "Doing less beats doing it faster.", "A load test at your desk and a real Monday are different things. Test with real data and a fixed rate of arrivals."]
+related: [observability, connection-pools, estimation, cost]
+sources: [["Brendan Gregg: The USE method", "https://www.brendangregg.com/usemethod.html"], ["Google SRE Book: Handling Overload", "https://sre.google/sre-book/handling-overload/"], ["web.dev: Core Web Vitals", "https://web.dev/articles/vitals"], ["Python: The profilers", "https://docs.python.org/3/library/profile.html"]]
+---
+"The site is slow." One colleague rewrites a loop in Rust. Another adds Redis. A third orders bigger servers. After two weeks the page takes 3.9 seconds instead of 4.0.
+
+The page made 340 small database queries. Nobody had looked.
+
+<Note title="Think of it like this">
+A chain of people passes buckets to a fire. One of them is slow. You can train all the others, buy them better shoes and give them coffee, and not one bucket more will arrive. First find out **who** has a pile of buckets in front of him.
+</Note>
+
+## The method
+
+```mermaid The loop. Most time is lost by starting at "change".
+flowchart TD
+  A[What's the goal, as a number?] --> B[Measure where the time goes]
+  B --> C[Take the biggest part]
+  C --> D[Change one thing]
+  D --> E[Measure again]
+  E --> F{Goal reached?}
+  F -->|no| B
+  F -->|yes| G[Stop]
+  class B look
+  class G done
+```
+
+Why the biggest part? Because of simple arithmetic:
+
+```python
+def new_total(parts, name, times_faster):
+    """parts: name -> milliseconds. What happens if one part gets faster?"""
+    return sum(ms / times_faster if n == name else ms for n, ms in parts.items())
+
+page = {"network": 80, "waiting for a worker": 30, "queries": 700, "python": 90, "browser": 300}
+```
+
+The page takes 1,200 ms. Make the Python code **ten times** faster, a week of work: 1,119 ms. Make the queries only **twice** as fast, one index: 850 ms.
+
+And notice "browser": 300 ms that no server work will ever change.
+
+## Where to look
+
+**On the user's side.** Big pictures, 2 MB of scripts, fonts that block the text. Often the largest part of all. The browser's own tools show it. Google's three numbers are a good start: how fast the main thing appears (LCP), how fast it reacts (INP), and how much it jumps around (CLS).
+
+**On the way.** Distance, no [HTTP/2](/learn/system-design/http-versions), no compression, no [CDN](/learn/system-design/http-and-cdn-caching), a chain of five calls that could run side by side.
+
+**In the app.** For each machine, ask three questions about processor, memory, disk and network: how **busy** is it, is anyone **waiting** for it, are there **errors**? (Brendan Gregg calls this the USE method.) Processor bored but requests slow? Then your workers are waiting for something: a query, another service, a lock, a free [connection](/learn/system-design/connection-pools).
+
+**In the database.** Usually here. Number of queries for each page, missing [indexes](/learn/system-design/indexes), far too many rows.
+
+A [trace](/learn/system-design/observability) shows all of it for one request in a single picture:
+
+<Viz name="operate/trace" />
+
+## Six levers, best first
+
+1. **Don't do it.** Is this number on the page needed? The query that isn't run is the fastest.
+2. **Do it once.** Cache, or calculate in advance.
+3. **Do it later.** After the answer, [in the background](/learn/system-design/sync-and-async).
+4. **Do it together.** One query for 100 rows instead of 100 queries. One write for 1,000 events.
+5. **Do it at the same time.** Three independent calls of 100 ms take 100, not 300.
+6. **Do it better.** A better algorithm, then faster code.
+
+Lever 5, in Python:
+
+```python
+import asyncio
+
+async def in_a_row(calls):
+    return [await c() for c in calls]
+
+async def side_by_side(calls, at_most=10):
+    """All at once, but politely: no more than `at_most` at any moment."""
+    gate = asyncio.Semaphore(at_most)
+    async def one(c):
+        async with gate:
+            return await c()
+    return await asyncio.gather(*(one(c) for c in calls))
+```
+
+For code that really computes, don't guess either. `python -m cProfile -s cumtime app.py`, or `py-spy top --pid 1234` on a live process without stopping it, shows the function in which the time goes.
+
+## Load tests that don't lie
+
+- **Realistic data.** With 100 rows everything is fast.
+- **A realistic mix.** Not one page 10,000 times, or you're testing the cache.
+- **Fixed arrivals.** Real people don't wait for each other. A tool that sends the next request only after the last answer slows down exactly when your system does, and hides the problem.
+- **Look at p95 and p99**, not the average. See [latency](/learn/system-design/latency-and-throughput).
+- **Go until it breaks.** You want to know **what** breaks first, and whether it recovers when the load goes back.
+- **Long enough.** Memory leaks and full disks need hours.
+
+Tools: k6, Locust (in Python), Gatling, wrk2.
+
+<Note kind="trap" title="Common mistake: performance without a number">
+"Faster" has no end, so people go on for ever, or stop too early. Agree first: "95% of product pages within 500 ms on a mid-range phone, at 2,000 visitors a minute". Then you know when to stop, and that's worth as much as knowing where to start.
+</Note>
+
+**Keep it fast.** Speed is lost in small steps, 20 ms with each release. Put the number on a wall, and let the build fail if a page makes more queries or loads more scripts than agreed.
+
+**Security and speed** meet in odd places. A login that answers quicker for unknown names tells an attacker which names exist. Password hashing is slow **on purpose**. Don't optimize it.
+
+<Trade gains="Faster systems give you" costs="And cost" gain={["Happier people, and more sales", "Fewer servers", "Reserves for a busy day"]} cost={["Time that new features don't get", "Often code that's harder to read", "Copies and caches that need care"]} />
+
+<Fit yes={["A number isn't met, and users or costs suffer", "Before a known rush"]} no={["\"It could be faster\" is the only reason", "The thing may be thrown away next month"]} />
+
+## Interview questions
+
+<Check q="A page is slow. Walk me through what you'd do.">
+Ask for whom, since when and how slow, as a number. Look at one trace to see where the time goes: browser, network, app, database. Take the largest part, form an idea, change one thing, measure again. And check what changed shortly before it got slow.
+</Check>
+<Check q="Processor at 20%, but requests take 5 seconds. What's going on?">
+Waiting. For the database, another service, a lock or a free connection. More processors won't help. Look at what the workers are standing at.
+</Check>
+<Check q="When is it right to rewrite a part in a faster language?">
+When a profile shows that computing (not waiting) in that part is the bottleneck, a better algorithm isn't available, and the part is small and stable. It happens, for example in image processing, but it's rarely the first answer.
+</Check>
+
+## Try it yourself
+
+1. Use `new_total` with your own page. Which lever gives the most for one day of work?
+2. Compare `in_a_row` and `side_by_side` for ten calls of `asyncio.sleep(0.1)`. Then set `at_most` to 2.

@@ -1,0 +1,152 @@
+---
+title: Distributed caching
+summary: One cache server isn't enough any more. How to split the keys, copy the hot ones, and lose a node without falling over.
+goals: ["Spread keys over several nodes", "Handle one key that's too popular", "Combine a small local cache with a shared one"]
+needs: [redis-inside, consistent-hashing, cache-failures]
+cover: { viz: agree/ring, step: 3 }
+checked: 2026-12-28
+takeaways: ["Split keys to get more memory. Copy keys to get more reads.", "One very hot key defeats any splitting. Cache it closer to the reader.", "Size the database for the loss of one cache node, or you'll lose both."]
+related: [consistent-hashing, hot-partitions, invalidation, feeds]
+sources: [["Redis cluster specification", "https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/"], ["Nishtala and others: Scaling Memcache at Facebook", "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"], ["Redis: Client-side caching", "https://redis.io/docs/latest/develop/reference/client-side-caching/"]]
+---
+Your cache holds 200 GB, and your biggest affordable machine has 128. Or it all fits, but 600,000 requests a second don't fit through one network card.
+
+These are two different limits, and they need two different answers. **Too much data: split. Too many reads: copy.**
+
+<Note title="Think of it like this">
+A library with too many books gets a second building, with half of the books in each. But if everybody wants the same new novel, a second building doesn't help. You need more copies of that one book. And if you read it every evening, you buy your own.
+</Note>
+
+## Splitting
+
+The client works out which node has the key, and asks it directly.
+
+```mermaid Redis Cluster: 16,384 slots, shared out among the nodes. Each has a replica.
+flowchart TD
+  C[App] --> H[slot = crc16 of key, mod 16384]
+  H -->|0 to 5460| A[Node A]
+  H -->|5461 to 10922| B[Node B]
+  H -->|10923 to 16383| D[Node C]
+  A -.-> A2[Copy of A]
+  B -.-> B2[Copy of B]
+  D -.-> D2[Copy of C]
+  class H look
+```
+
+The client knows the map. If it asks the wrong node, it gets `MOVED 3999 10.0.0.7:6379` and updates its map. Adding a node means handing over some slots, while everything keeps running.
+
+```python
+def crc16(data):
+    """The one Redis Cluster uses (XMODEM)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
+    return crc
+
+def slot(key):
+    """Only the part in { } counts, if there is one."""
+    start = key.find("{")
+    end = key.find("}", start + 1)
+    if start != -1 and end > start + 1:
+        key = key[start + 1:end]
+    return crc16(key.encode()) % 16384
+```
+
+Commands with several keys only work if all are in **one** slot. For that there are the braces: `cart:{7}` and `user:{7}` have the same slot, since only `7` is counted. Don't overdo it. If you write `{shop}` into every key, everything lands on a single node.
+
+Memcached does it more simply: the nodes know nothing of each other, and the client uses [consistent hashing](/learn/system-design/consistent-hashing).
+
+## The one key that's too hot
+
+A star posts, and 300,000 people a second read `post:991`. With 10 nodes, that key is still on **one**. Nine are bored and one is burning.
+
+1. **A tiny cache in the app itself.** Keep it for one second in the process memory. With 100 app servers, those 300,000 reads become 100 a second. This solves nearly every case.
+2. **Several copies under different names**: `post:991#0` to `post:991#9`. Readers pick one by chance, writers change all ten.
+3. **Read from replicas**, if a moment of delay is fine.
+
+How do you find such keys? `redis-cli --hotkeys` (with an LFU policy), or count a sample in your client.
+
+## Two levels
+
+```python
+import time
+
+class TwoLevel:
+    """A small, very short cache in the process, in front of the shared one."""
+    def __init__(self, shared, keep=1.0, most=1000, clock=time.monotonic):
+        self.shared, self.keep, self.most, self.clock = shared, keep, most, clock
+        self.local, self.shared_reads = {}, 0
+
+    def get(self, key):
+        value, until = self.local.get(key, (None, 0))
+        if self.clock() < until:
+            return value
+        self.shared_reads += 1
+        value = self.shared.get(key)
+        if len(self.local) >= self.most:
+            self.local.clear()                      # crude, and good enough for one second
+        self.local[key] = (value, self.clock() + self.keep)
+        return value
+```
+
+| | Local | Shared |
+|---|---|---|
+| Speed | About 0.0001 ms | About 0.5 ms |
+| Size | A few MB | Many GB |
+| After a change | Each process is wrong until it expires | Delete once, right for all |
+| Restart | Empty | Still full |
+
+The price is one more second in which servers may disagree: reload the page, and the old price appears for a moment, because another server answered. Redis can also **tell** clients when a key they've read has changed. It's called client-side caching, and allows longer local times.
+
+## Losing a node
+
+With 5 nodes, one dies, and 20% of your reads miss. If your hit rate was 98%, the database had 2% of all reads. Now it gets about **22%, eleven times as much**.
+
+```python
+def database_share(hit_rate, nodes, lost=0):
+    """Share of all reads that reach the database."""
+    return round(1 - hit_rate * (nodes - lost) / nodes, 3)
+```
+
+That's the calculation to do **before** you choose the number of nodes. With 5, the loss takes you from 0.02 to 0.216. With 20 nodes, to 0.069. Many small ones hurt less than a few big ones. Or each has a replica ready to take over, which costs double the memory.
+
+And remember that a cache isn't a [safe store](/learn/system-design/redis-inside). When the replica takes over, the last writes may be missing. For a cache that's no problem. For the rate limit or lock you also keep there, think again.
+
+## Split or copy?
+
+| | Split (shards) | Copy (replicas) |
+|---|---|---|
+| More memory | Yes | No |
+| More writes | Yes | No |
+| More reads of many keys | Yes | Yes |
+| More reads of **one** key | No | Yes |
+| Survives a dead node | Loses a part | Yes |
+
+<Note kind="trap" title="Common mistake: fetching 100 keys one by one">
+A page needs 100 products. 100 trips at 0.5 ms are 50 ms. Use `MGET` or a pipeline. In a cluster the keys are on all nodes, so the client sends one group to each. More nodes make this **slower**, not faster: each page waits for the slowest of all of them. Facebook called it the "multiget hole".
+</Note>
+
+**Security:** traffic between app and cache now crosses more machines. Use TLS and passwords, and never put two customers' data under the same key.
+
+<Trade gain={["Memory and throughput beyond one machine", "Failures that touch only a part"]} cost={["Commands over several keys get limited", "Rebalancing and maps to understand", "More nodes, more broken nodes"]} />
+
+<Fit yes={["The data doesn't fit into one node", "One node's network or processor is full", "You need to survive the loss of a node"]} no={["One node at 30%. Keep it simple, with a replica for safety", "To fix a hot key: use a local cache"]} />
+
+## Interview questions
+
+<Check q="Why 16,384 slots and not hash modulo number of nodes?">
+The slot of a key never changes. Only the map from slots to nodes does. So adding a node moves some slots and leaves the rest alone. With modulo, nearly every key would move.
+</Check>
+<Check q="A key gets 40% of all traffic. What do you do?">
+Keep it in the memory of each app server for a second or so. If it changes often and must be exact, split it into several copies, or for counters into several parts that are added up on reading.
+</Check>
+<Check q="Is a cache cluster a good place for user sessions?">
+It's common. Accept that a failover may log out a few people. If that's too much, keep the session in the database and use the cache only to read it faster.
+</Check>
+
+## Try it yourself
+
+1. Check `slot("user:{7}") == slot("cart:{7}")`. Then ask a real Redis with `CLUSTER KEYSLOT` and compare.
+2. Use `TwoLevel` with a fake clock and count `shared_reads` for 1,000 reads a second over 10 seconds.

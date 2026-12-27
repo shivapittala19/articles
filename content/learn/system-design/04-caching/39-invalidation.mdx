@@ -1,0 +1,144 @@
+---
+title: Cache invalidation
+summary: The truth has changed. How do all the copies hear about it?
+goals: ["Compare expiry, deleting, versioned keys and events", "Explain the race that leaves old data in a cache for hours", "Choose a method for each kind of data"]
+needs: [cache-patterns, eviction]
+cover: { viz: stores/aside, step: 5 }
+checked: 2026-12-28
+takeaways: ["Delete after writing, and let a TTL catch what you forget.", "Changing the key is safer than changing the value.", "Nobody can delete what's already in someone's browser. Plan for that."]
+related: [cache-patterns, http-and-cdn-caching, outbox-and-cdc]
+sources: [["Nishtala and others: Scaling Memcache at Facebook", "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"], ["RFC 9111: HTTP Caching", "https://www.rfc-editor.org/rfc/rfc9111"], ["Redis: Client-side caching", "https://redis.io/docs/latest/develop/reference/client-side-caching/"], ["AWS Builders' Library: Caching challenges and strategies", "https://aws.amazon.com/builders-library/caching-challenges-and-strategies/"]]
+---
+You lower the price of a mug from ₹499 to ₹399. The product page shows 399. The search list shows 499. The basket shows 399. The app on one phone still says 499 tomorrow.
+
+One price, five copies, and each has its own idea of when to look again.
+
+<Note title="Think of it like this">
+You move house. You can tell everybody ("invalidate"), and you'll forget someone. You can say "ask me for my address once a month" (expiry), and for some weeks letters go to the old one. Or you never give out your address but a post box number, and only the post office knows where it leads (a level in between).
+</Note>
+
+## Four methods
+
+**1. Wait.** Every copy has a time limit. Simple, needs no one to remember anything, and wrong for up to that time.
+
+**2. Delete.** Whoever changes the data also deletes the copies. Fresh at once, if you know **all** the copies. The mug is in `product:7`, `category:kitchen`, `bestsellers`, `search:mug`…
+
+**3. Change the key.** Don't touch old copies, just stop asking for them:
+
+```python
+class Versions:
+    """The version is part of the key. Raising it makes all old entries unreachable."""
+    def __init__(self):
+        self.cache, self.version = {}, {}
+    def key(self, group, name):
+        return f"{group}:v{self.version.get(group, 1)}:{name}"
+    def get(self, group, name, load):
+        k = self.key(group, name)
+        if k not in self.cache:
+            self.cache[k] = load()
+        return self.cache[k]
+    def forget(self, group):
+        self.version[group] = self.version.get(group, 1) + 1       # one tiny write
+```
+
+`forget("category:kitchen")` makes a thousand list pages disappear with **one** step, without knowing their names. The old ones die by [eviction](/learn/system-design/eviction). The price: one extra lookup for the version number. The same trick makes `app.3f9a1c.js` work: new content, new name, and the old name can be cached **for ever**.
+
+**4. Listen.** The database announces every change, and a small program deletes the matching copies. No developer can forget it. See [change data capture](/learn/system-design/outbox-and-cdc).
+
+| | Old for at most | Work | Forgets something? |
+|---|---|---|---|
+| Wait | The TTL | None | No |
+| Delete | Milliseconds | In every place that writes | Yes, sooner or later |
+| New key | Milliseconds | A version to look up | Seldom |
+| Listen | A second or so | A pipeline to run | No |
+
+Use **two** together: one that's quick, and expiry as a net below.
+
+## The race
+
+"Write the database, then delete the copy" has a small hole:
+
+```mermaid The old price goes into the cache after the delete, and stays there.
+sequenceDiagram
+  participant R as Reader
+  participant C as Cache
+  participant D as Database
+  participant W as Writer
+  R->>C: price? miss
+  R->>D: read: 499
+  W->>D: set to 399
+  W->>C: delete price
+  Note over R: slow for a moment
+  R->>C: save 499
+  Note over C: wrong until it expires
+```
+
+The reader read before the change and saved after the delete. It's rare: it needs a miss, a write, and a reader who is slower than the writer, all at once. With a million requests a minute, rare happens every day.
+
+Ways to close it:
+
+- A **TTL**, so that it heals by itself. Usually enough.
+- Delete a **second time** a second later.
+- **Compare versions**: only save if the row's version is higher than what's there. This closes it completely.
+- **Leases**, as described by Facebook: on a miss the cache hands out a ticket. A delete cancels the ticket, and whoever comes back with a cancelled ticket may not save.
+
+```python
+class LeaseCache:
+    def __init__(self):
+        self.data, self.tickets, self.next = {}, {}, 0
+    def get(self, key):
+        """Returns (value, None) or (None, ticket)."""
+        if key in self.data:
+            return self.data[key], None
+        self.next += 1
+        self.tickets[key] = self.next
+        return None, self.next
+    def fill(self, key, value, ticket):
+        if self.tickets.get(key) != ticket:
+            return False                       # deleted, or someone newer is filling it
+        self.data[key] = value
+        del self.tickets[key]
+        return True
+    def delete(self, key):
+        self.data.pop(key, None)
+        self.tickets.pop(key, None)            # cancels everyone who is still loading
+```
+
+Try the diagram with it. `fill` with 499 returns `False`.
+
+And one more trap: reading from a [replica](/learn/system-design/replication). You delete the copy, a reader misses, asks a replica that hasn't got the new price yet, and saves the old one. After a change, fill from the primary, or delete once more when the replica has caught up.
+
+## Copies you can't reach
+
+A browser keeps what you told it to keep. If you sent `Cache-Control: max-age=31536000` for `/style.css` and it has a bug, some people keep the bug for a year. There's no way to call it back.
+
+So, for everything outside your own servers: long times **only** for names that change with the content, and short times plus a question ("still the same?") for the rest. [HTTP caching](/learn/system-design/http-and-cdn-caching) shows how.
+
+<Note kind="trap" title="Common mistake: clearing everything after each release">
+"To be safe" the deploy script empties the whole cache. Every request misses, and the database gets the full load at the exact moment when your servers are restarting. Put a version into the keys instead, so old and new code each have their own, and both live side by side while the release rolls out.
+</Note>
+
+That's also the cure for a nasty bug: new code can't read an object that the old code has cached.
+
+**Security:** when someone loses a right, cached permissions still say yes. Keep those very short, or check them fresh for important actions.
+
+<Trade gains="Exact invalidation gives you" costs="And costs" gain={["Fresh data with long cache times", "Fewer misses"]} cost={["Knowledge about all copies in every place that writes", "Hard bugs when you forget one", "Extra parts: versions, events"]} />
+
+<Fit yes={["Expiry alone: news lists, counters, exchange rates", "Delete or version: prices, profiles, settings", "Events: many services with copies of the same data"]} no={["Perfect freshness for things nobody checks", "Expiry of hours for prices or rights"]} />
+
+## Interview questions
+
+<Check q="Why delete the cached value instead of updating it?">
+Two writers may finish in one order in the database and in the other order in the cache, and then the cache is wrong for long. Deleting has no order. Also, you'd fill the cache with values that perhaps nobody reads.
+</Check>
+<Check q="How do you invalidate all pages of a paginated list?">
+Don't hunt for keys. Put a version number of the list into every key, and raise it when the list changes.
+</Check>
+<Check q="Users see old data for exactly 5 minutes after a change, sometimes. What's going on?">
+The TTL is 5 minutes and saves you. "Sometimes" points to a race or a forgotten place that writes without deleting. Look for scripts, admin tools and other services that change the same table.
+</Check>
+
+## Try it yourself
+
+1. Play the diagram with a plain dictionary, then with `LeaseCache`.
+2. Pick one table of yours. Find **every** place that writes to it, including scripts and people with a database tool. Which of them delete the cache?

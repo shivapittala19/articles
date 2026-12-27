@@ -1,0 +1,148 @@
+---
+title: "Three ways a cache fails: stampede, penetration, avalanche"
+summary: One key expires, one key never exists, or all keys go at once. Each needs a different cure.
+goals: ["Tell the three apart from a graph", "Let one request refill for everyone", "Use a Bloom filter to stop questions about nothing"]
+needs: [eviction, invalidation]
+cover: { viz: flows/stampede, step: 2 }
+checked: 2026-12-28
+takeaways: ["Stampede: one popular key. Let one refill it and give the others the old value.", "Penetration: keys that don't exist. Remember the \"no\" too.", "Avalanche: many keys together. Spread the expiry, and protect the database."]
+related: [cache-patterns, circuit-breakers, rate-limiting, locks-and-leases]
+sources: [["Vattani and others: Optimal Probabilistic Cache Stampede Prevention", "https://cseweb.ucsd.edu/~avattani/papers/cache_stampede.pdf"], ["Redis: Bloom filter", "https://redis.io/docs/latest/develop/data-types/probabilistic/bloom-filter/"], ["RFC 5861: stale-while-revalidate", "https://www.rfc-editor.org/rfc/rfc5861"], ["Nishtala and others: Scaling Memcache at Facebook", "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"]]
+---
+For months your cache answers 99% of all requests. The database has a quiet life. Then, on a Tuesday, the site is gone within ten seconds, and the database shows 50 times its usual load.
+
+The cache did that. Not by being slow, but by **letting go** for a moment. There are three ways.
+
+<Note title="Think of it like this">
+A doorman keeps a crowd away from a small office. **Stampede**: he bends down to tie his shoe, and everyone runs in with the same question. **Penetration**: people ask for a Mr Smith who doesn't work here, and he sends each of them up to check. **Avalanche**: all the doormen go for lunch at 12:00 sharp.
+</Note>
+
+| | What happens | You see |
+|---|---|---|
+| Stampede | One hot key expires, thousands load it at once | The **same** query hundreds of times in parallel |
+| Penetration | Questions for things that don't exist | Many **different** queries with no result |
+| Avalanche | Very many keys expire together, or the cache dies | Everything, all at once |
+
+## Stampede
+
+<Viz name="flows/stampede" />
+
+**Cure 1: one at a time.** Whoever comes first gets the job, and the others wait for the result. Inside one process this is called *single flight*:
+
+```python
+import threading
+
+class SingleFlight:
+    """If ten threads want the same key, the work runs once and all ten get the result."""
+    def __init__(self):
+        self.lock, self.running = threading.Lock(), {}
+
+    def do(self, key, work):
+        with self.lock:
+            job = self.running.get(key)
+            first = job is None
+            if first:
+                job = self.running[key] = {"done": threading.Event(), "value": None, "error": None}
+        if not first:
+            job["done"].wait()
+        else:
+            try:
+                job["value"] = work()
+            except Exception as e:
+                job["error"] = e
+            finally:
+                with self.lock:
+                    del self.running[key]
+                job["done"].set()
+        if job["error"]:
+            raise job["error"]
+        return job["value"]
+```
+
+With 20 servers, the query runs at most 20 times instead of 20,000. That's usually good enough. For exactly one, use a short lock in Redis (`SET refill:home 1 NX EX 10`).
+
+**Cure 2: hand out the old value.** Store two times: "fresh until" and "usable until". When it's no longer fresh, one request refreshes in the background, and all others get the old value **at once**. Nobody waits. CDNs have the same idea in a header: `Cache-Control: max-age=60, stale-while-revalidate=300`.
+
+**Cure 3: refresh early, by chance.** Near the end of its life, each reader throws a die: "shall I refresh it already?" The closer to the end, the likelier. With many readers, somebody does it shortly before it expires, without any lock.
+
+## Penetration
+
+Somebody asks for `/products/99999999`. Not in the cache, not in the database, so nothing is saved, and the next question goes all the way again. An attacker who counts through ids goes around your cache with **every** request.
+
+- **Cache the "no"**, for a short time: `product:99999999 = none, 30 s`. Delete it when such a product is created.
+- **Check the form first.** An id that can't be valid needs no lookup.
+- **A Bloom filter**: a small block of bits that answers "surely not here" or "probably here".
+
+```python
+import hashlib
+
+class Bloom:
+    def __init__(self, bits=10_000, hashes=7):
+        self.bits, self.hashes, self.field = bits, hashes, bytearray(bits // 8 + 1)
+
+    def _places(self, item):
+        h = int.from_bytes(hashlib.sha256(str(item).encode()).digest(), "big")
+        return [(h >> (i * 32) & 0xFFFFFFFF) % self.bits for i in range(self.hashes)]
+
+    def add(self, item):
+        for p in self._places(item):
+            self.field[p // 8] |= 1 << p % 8
+
+    def maybe(self, item):
+        """False is certain. True is only probable."""
+        return all(self.field[p // 8] & 1 << p % 8 for p in self._places(item))
+```
+
+To add, you set 7 bits chosen by the item. To ask, you look at those 7 bits. If one is 0, the item was **never** added. If all are 1, it probably was, or others happened to set them. About 10 bits for each item give 1% false alarms: for 100 million products that's 120 MB, instead of several GB for the ids themselves.
+
+You can't remove anything, because a bit may belong to several items. Build it again every night, or use a counting version.
+
+## Avalanche
+
+At 9:00 a job loads a million products into the cache, each for exactly one hour. At 10:00 they all go. Or: your Redis restarts and is empty.
+
+- **Spread the expiry**: 60 minutes, plus or minus 10%. One line, and the first problem is gone.
+- **Limit the way to the database.** Allow at most N loads at the same time, whatever happens. The others get old data or an honest "try again". Some see an error, but the database **lives** and fills the cache step by step. Without a limit it dies, the cache never fills, and nothing gets better by itself.
+- **More than one cache node**, so that losing one means 20% misses and not 100%.
+- **A tiny cache in each process** for the hottest 100 keys, for a few seconds. It survives even when Redis is away.
+
+```mermaid What protects what. Each layer catches what the one before let through.
+flowchart TD
+  U[Requests] --> L[Tiny cache in the process]
+  L -->|miss| R[Redis]
+  R -->|miss| B{Bloom: can it exist?}
+  B -->|no| N[404 at once]
+  B -->|perhaps| S[Single flight and a limit]
+  S --> D[(Database)]
+  class S look
+  class N done
+```
+
+Follow the few requests that reach the bottom. They're in none of the caches, could exist, and are the first of their kind. That's a load any database can carry.
+
+<Note kind="trap" title="Common mistake: a lock without an end">
+The process that took the refill lock crashes. The lock stays, nobody may refill, and all wait for ever. Every lock needs an expiry time, longer than the slowest refill. And those who wait need a limit too: after 2 seconds, take the old value or give up.
+</Note>
+
+**Security:** penetration and stampede can both be caused **on purpose**. A few hundred requests a second for random ids can bring down a site that handles a hundred thousand normal ones. [Rate limits](/learn/system-design/rate-limiting) for each address, and for "not found" in particular, help.
+
+<Trade gain={["A database that survives the bad minute", "No more mysterious outages at full hours"]} cost={["Locks, old values and limits to think through and to test", "A Bloom filter has to be fed and rebuilt"]} />
+
+<Fit yes={["Random expiry: always. It costs nothing", "Single flight or old values: heavy queries behind popular keys", "Bloom filter: a huge number of possible keys, and many wrong ones"]} no={["A lock for each cheap key. Two parallel queries of 1 ms hurt nobody", "A Bloom filter for a thousand items. Use a set"]} />
+
+## Interview questions
+
+<Check q="Your Redis restarts empty under full traffic. What happens, and how do you prepare?">
+Every request goes to the database, which is far too small for that. Prepare: a limit on parallel loads, serving old or simplified pages, several nodes, and letting traffic in slowly. Test it by really emptying the cache in a test system.
+</Check>
+<Check q="Can a Bloom filter say 'yes' for something that was never added?">
+Yes, that's a false positive. It can never say "no" for something that was added. So "no" may skip the database, and "yes" still has to check.
+</Check>
+<Check q="What's the difference between a stampede and an avalanche?">
+The number of keys. A stampede is thousands of requests for **one** expired key, cured by letting one refill it. An avalanche is **many** keys at once, cured by spreading the times and limiting the load.
+</Check>
+
+## Try it yourself
+
+1. Start 50 threads that call `SingleFlight.do("k", slow)`. How often does `slow` run?
+2. Put 1,000 items into a `Bloom` with 10,000 bits and ask for 10,000 others. Count the false alarms. Then try 5,000 bits.

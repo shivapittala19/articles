@@ -1,0 +1,166 @@
+---
+title: Caching and its patterns
+summary: Keep a copy of the answer close by. The five ways to do it differ in who writes, when, and what can go wrong.
+goals: ["Decide whether something is worth caching", "Compare cache-aside, read-through, write-through, write-behind and write-around", "Say for each what happens when the cache dies"]
+needs: [latency-and-throughput, consistency-models]
+cover: { viz: stores/aside, step: 3 }
+checked: 2026-12-28
+takeaways: ["A cache is a bet that the same question comes again before the answer changes.", "Cache-aside is the safe default. Write-behind is fast and can lose data.", "The system must survive an empty cache. If it can't, the cache is a hidden database."]
+related: [invalidation, eviction, cache-failures, cloud/caching]
+sources: [["AWS: Caching strategies", "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html"], ["Azure Architecture: Cache-Aside pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside"], ["Nishtala and others: Scaling Memcache at Facebook", "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"], ["AWS Builders' Library: Caching challenges and strategies", "https://aws.amazon.com/builders-library/caching-challenges-and-strategies/"]]
+---
+The home page needs a list of bestsellers. The query takes 400 ms and returns the same 20 products all day. It runs 3,000 times a second.
+
+That's 1,200 seconds of database work **every second**, to find out something you already know. Remember the answer for one minute, and the query runs once a minute.
+
+<Note title="Think of it like this">
+You keep milk in the fridge instead of walking to the shop for each cup of tea. The fridge is small, so you choose what goes in. The milk goes bad, so you look at the date. And if the fridge breaks, you need to be able to walk to the shop. If everyone in the street loses their fridge on the same day, the shop has a problem.
+</Note>
+
+## Is it worth it?
+
+Three questions:
+
+1. **Is it asked often?** Something read once a day needs no cache.
+2. **Does the answer stay true for a while?** A share price for traders doesn't.
+3. **Is it expensive to work out?** Saving 1 ms is seldom worth a new system.
+
+Then the sum. The important number is the **hit rate**: how many of 100 questions are answered from the cache.
+
+```python
+def average_ms(hit_rate, cache_ms, database_ms):
+    """A miss pays for both: the look into the cache, and the database."""
+    return cache_ms + (1 - hit_rate) * database_ms
+
+def database_load(requests, hit_rate):
+    return round(requests * (1 - hit_rate))
+```
+
+With 1 ms for the cache and 50 ms for the database, 90% hits give 6 ms, and 99% give 1.5. But look at the load. From 99% to 98% sounds like nothing, and the database gets **twice** as many queries.
+
+## Cache-aside
+
+Your app does everything. This is what nearly everybody means by "we use Redis".
+
+<Viz name="stores/aside" />
+
+```python
+import time
+
+class Cache:
+    def __init__(self, clock=time.monotonic):
+        self.data, self.clock = {}, clock
+    def get(self, key):
+        value, until = self.data.get(key, (None, 0))
+        return value if self.clock() < until else None
+    def set(self, key, value, seconds):
+        self.data[key] = (value, self.clock() + seconds)
+    def delete(self, key):
+        self.data.pop(key, None)
+
+class Products:
+    def __init__(self, db, cache):
+        self.db, self.cache, self.db_reads = db, cache, 0
+
+    def get(self, id):
+        found = self.cache.get(id)
+        if found is not None:
+            return found
+        self.db_reads += 1
+        found = self.db[id]
+        self.cache.set(id, found, seconds=60)
+        return found
+
+    def update(self, id, value):
+        self.db[id] = value                 # first the truth
+        self.cache.delete(id)               # then forget the copy
+```
+
+Why **delete** and not write the new value? Two updates at the same time could put the older value in last, and it would stay there. After a delete, the next reader fetches what's true. [Invalidation](/learn/system-design/invalidation) looks at the small gap that remains.
+
+With Django: `cache.get_or_set("bestsellers", load_bestsellers, 60)`.
+
+## All five
+
+```mermaid The two ways of writing. The arrow you wait for makes the difference.
+flowchart TD
+  subgraph W1 [Write-through]
+    A1[App] --> K1[Cache] --> D1[(Database)]
+  end
+  subgraph W2 [Write-behind]
+    A2[App] --> K2[Cache]
+    K2 -.->|later, in groups| D2[(Database)]
+  end
+  class K2 look
+```
+
+In write-through you wait until both have it. In write-behind you wait only for memory. The dashed arrow is where data can be lost.
+
+| Pattern | Reading | Writing | Danger |
+|---|---|---|---|
+| **Cache-aside** | App asks the cache, then the database | To the database, delete the copy | First read is slow, small gap for old data |
+| **Read-through** | App asks only the cache, which loads by itself | – | The cache must know how to load |
+| **Write-through** | Always fresh | Cache and database, together | Slower writes, caches things nobody reads |
+| **Write-behind** | Always fresh | Only the cache, the database later | **Cache dies, and data is gone** |
+| **Write-around** | Like cache-aside | Only the database, the copy just expires | Old until it expires |
+
+Write-behind sounds reckless, and is right for some things. View counters: collect 10,000 clicks in memory, write one `+10000` each second. If a second of clicks is lost, who cares? For orders, never.
+
+A write-behind counter is only this:
+
+```python
+class Counter:
+    def __init__(self, db):
+        self.db, self.waiting, self.writes = db, {}, 0
+    def click(self, page):
+        self.waiting[page] = self.waiting.get(page, 0) + 1       # only memory
+    def flush(self):
+        for page, n in self.waiting.items():
+            self.db[page] = self.db.get(page, 0) + n
+            self.writes += 1
+        self.waiting.clear()
+```
+
+## Where to keep it
+
+| Place | Speed | Shared? | Example |
+|---|---|---|---|
+| The browser | 0 | One user | Logos, styles |
+| A CDN | 10–30 ms away | Everyone nearby | Pages, pictures |
+| Memory of the process | 0.0001 ms | One process | Settings, exchange rates |
+| Redis | 0.5 ms | All servers | Sessions, products |
+| The database's own memory | 1 ms | All | You have it already |
+
+The closer to the user, the faster, and the harder to take something back. The last line is a hint: a query of 1 ms with a good [index](/learn/system-design/indexes) rarely needs Redis at all.
+
+## When a cache creates problems
+
+- **It hides a slow query** until the day the cache is empty.
+- **It must be able to die.** Restart your cache in the test system under load. Does the site survive? If not, warm it up slowly, or [protect the database](/learn/system-design/cache-failures).
+- **Old data in the wrong place.** Never decide about money or rights with a cached value.
+- **Mixed-up users.** A page with "Hello Asha" saved under `/home` is shown to everybody. Whatever changes the answer belongs in the key: user, language, currency.
+
+<Note kind="trap" title="Common mistake: caching the error">
+The database had a hiccup, your code turned it into an empty list, and the empty list is cached for an hour. The shop has no products until 3 o'clock. Cache real answers only, or errors for a few seconds.
+</Note>
+
+<Trade gain={["Answers 10 to 1,000 times faster", "Far less load on the database", "Goes on working for a while when the source is down"]} cost={["Copies that can be out of date", "Another system, and memory to pay for", "Bugs that only appear with the right timing"]} />
+
+<Fit yes={["Read often, changed seldom, expensive to get", "It's fine if the answer is a minute old"]} no={["Before you've looked at the slow query itself", "Everything is asked only once, like searches with many filters", "Balances, stock at checkout, permissions"]} />
+
+## Interview questions
+
+<Check q="Cache-aside: what do you do on an update, and in which order?">
+Write the database, then delete the cached copy. The other way round, someone could read between the two steps and put the old value back into the cache, where it stays until it expires.
+</Check>
+<Check q="Your hit rate is 60%. Good or bad?">
+It depends on the cost. If the database can take the other 40% and the page is fast enough, fine. Then look at why: is the time too short, are the keys too specific, is the cache too small?
+</Check>
+<Check q="Why can't you simply use write-behind everywhere, since it's the fastest?">
+Because "saved" then means "it's in the memory of one machine". If that dies, you've lost things that you told people were safe.
+</Check>
+
+## Try it yourself
+
+1. Run `Products` with a fake clock. Count the database reads for 1,000 calls with 0, 1 and 60 seconds.
+2. List everything your app caches. Write next to each: how old may it be, and who notices if it's wrong?
