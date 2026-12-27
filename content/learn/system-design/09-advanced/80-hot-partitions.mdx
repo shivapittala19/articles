@@ -1,0 +1,157 @@
+---
+title: Hot partitions
+summary: A thousand machines, and one of them is on fire. What to do when everybody wants the same thing.
+goals: ["Recognise a hot partition in the numbers", "Spread hot writes, and copy hot reads", "Find the hot keys while it's happening"]
+needs: [sharding, distributed-cache]
+cover: { viz: stores/hotKeys, step: 4 }
+checked: 2026-12-28
+takeaways: ["A system is as fast as its busiest partition, not as its average.", "Hot reads: copy and cache. Hot writes: split and add up.", "Many equal questions at once can be answered with a single one."]
+related: [sharding, distributed-cache, feeds, consistent-hashing]
+sources: [["How Discord stores trillions of messages", "https://discord.com/blog/how-discord-stores-trillions-of-messages"], ["AWS: DynamoDB partition key design", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html"], ["Elhemali and others: Amazon DynamoDB (2022)", "https://www.usenix.org/conference/atc22/presentation/elhemali"], ["Cormode and Muthukrishnan: Count-Min Sketch", "http://dimacs.rutgers.edu/~graham/pubs/papers/cm-full.pdf"]]
+---
+Your cluster has 100 nodes and an average load of 12%. A lot of room, says the chart. At the same time users get timeouts.
+
+Node 57 is at 100%. A cricketer has posted, and everyone's looking at one post, whose key lives on node 57. The other 99 can't help.
+
+<Note title="Think of it like this">
+A supermarket with 20 tills. But today a famous singer sits at till 7, and everyone wants to queue there. Opening five more tills doesn't help. You could have more singers (copies), sell signed photos at every till (cache), or let one person per family stand in line (merging questions).
+</Note>
+
+## Where the heat comes from
+
+| Source | Example | Always the same? |
+|---|---|---|
+| Popularity | A star, a sale, breaking news | No, it moves |
+| Size | One tenant with 40% of the data | Yes |
+| Time as a key | All writes of today in one partition | Yes, the last one |
+| Few values | `status = open` as the key | Yes |
+| Nothing at all | Every event without a user gets the key `null` | Yes, and nobody notices |
+
+The last three are design mistakes that you can repair for good with a better [key](/learn/system-design/sharding). The first will always come back.
+
+<Viz name="stores/hotKeys" />
+
+## Too much reading
+
+**1. Cache.** A copy for **one second** in the memory of each app server turns 300,000 reads into a few hundred. See [distributed caching](/learn/system-design/distributed-cache).
+
+**2. Merge equal questions.** 5,000 people ask for the same message in the same 20 ms. The first question goes to the database, and all others **wait for its answer** and share it. This is called request coalescing. Discord [describes](https://discord.com/blog/how-discord-stores-trillions-of-messages) how it put a service with exactly this job in front of its message database. And so that equal questions meet on the same machine, requests are routed by the channel's hash.
+
+```python
+import asyncio
+
+class Merge:
+    """Equal questions that are open at the same time share one answer."""
+    def __init__(self, load):
+        self.load, self.open, self.loads = load, {}, 0
+    async def get(self, key):
+        if key not in self.open:
+            self.loads += 1
+            self.open[key] = asyncio.ensure_future(self.load(key))
+            self.open[key].add_done_callback(lambda _: self.open.pop(key, None))
+        return await asyncio.shield(self.open[key])
+```
+
+It's the asynchronous brother of `SingleFlight` from the [cache lesson](/learn/system-design/cache-failures). The beauty: the hotter the key, the better it works, and no answer is older than the question.
+
+**3. More copies**, only for the hot ones.
+
+## Too much writing
+
+A cache doesn't help here. Writing has to be **divided**.
+
+**Split the key.** A counter for likes on a star's post becomes 16 counters. Each writer picks one by chance, and the reader adds up all 16.
+
+```python
+import random
+from collections import Counter
+
+class Split:
+    def __init__(self, parts=16, seed=1):
+        self.rows, self.parts, self.rng = Counter(), parts, random.Random(seed)
+    def add(self, key, n=1):
+        self.rows[key, self.rng.randrange(self.parts)] += n        # 16 rows instead of one
+    def total(self, key):
+        return sum(self.rows[key, p] for p in range(self.parts))    # reading costs 16 times as much
+```
+
+Writing gets 16 times easier, and reading 16 times harder. With likes that's fine: you calculate the sum once a second and keep it.
+
+**Collect.** Not every like straight away, but the sum of one second in one write. 10,000 become 1.
+
+**Only split what's hot.** Splitting everything into 16 makes the million quiet keys more expensive for nothing. So keep a small list of the hot ones, and look there first.
+
+**Order** gets lost when you split. For a chat you can't do that. There you limit instead: "slow mode, one message every 5 seconds". That's a decision about the product, and often the best one.
+
+## Finding them
+
+You can't keep a counter for every one of a billion keys. But you don't need exact numbers. A **count-min sketch** estimates in a few KB:
+
+```python
+import hashlib
+import heapq
+
+class HotKeys:
+    """Estimates how often each key comes. Never too low, sometimes a bit too high."""
+    def __init__(self, width=2000, depth=4, keep=10):
+        self.rows, self.width, self.keep, self.top = [[0] * width for _ in range(depth)], width, keep, {}
+    def seen(self, key):
+        h = hashlib.sha256(key.encode()).digest()
+        guess = None
+        for i, row in enumerate(self.rows):
+            p = int.from_bytes(h[i * 4:i * 4 + 4], "big") % self.width
+            row[p] += 1
+            guess = row[p] if guess is None else min(guess, row[p])
+        if key in self.top or len(self.top) < self.keep or guess > min(self.top.values()):
+            self.top[key] = guess
+            if len(self.top) > self.keep:
+                del self.top[min(self.top, key=self.top.get)]
+    def hottest(self, n=3):
+        return heapq.nlargest(n, self.top, key=self.top.get)
+```
+
+Each key raises four counters in different rows. Others may share one of them, but hardly all four, so the smallest is close to the truth.
+
+And in your monitoring, always show the **busiest** partition next to the average. The average hides the fire.
+
+```mermaid A decision path for the moment when it burns.
+flowchart TD
+  A[One partition is hot] --> B{Reading or writing?}
+  B -->|reading| C[Cache, merge questions]
+  B -->|writing| D{Does order matter?}
+  D -->|no| E[Split or collect]
+  D -->|yes| F[Limit writing]
+  class A clash
+  class C,E,F done
+```
+
+## Doesn't the database do that by itself?
+
+Partly. DynamoDB splits hot partitions and gives them more capacity. [Distributed SQL databases](/learn/system-design/distributed-databases) split ranges by load. But a **single key** can't be split by any database. It doesn't know that your counter may be added up from 16 parts. Only you know that.
+
+<Note kind="trap" title="Common mistake: more nodes">
+At 100% on one node, somebody doubles the cluster. The hot key moves to another machine, and is still **one** key on **one** machine. You now pay twice as much for the same fire.
+</Note>
+
+**Security:** a hot partition can be made on purpose, by hammering a single key. Limit by key as well, not only by user.
+
+<Trade gains="Splitting and copying gives you" costs="And costs" gain={["Load that spreads", "Stars and sales without fear"]} cost={["Reading gets more expensive, or answers a bit older", "No strict order any more", "Special treatment for a few keys"]} />
+
+<Fit yes={["Merging questions: in front of every database with popular content", "Splitting: counters, votes, logs"]} no={["Splitting everything beforehand", "When a better key would solve it for good"]} />
+
+## Interview questions
+
+<Check q="A post gets 100,000 likes a second. How do you count?">
+Don't write each one into the same row. Collect in memory for a second and write sums, or spread over many partial counters, and add them up now and then. In a separate table with (post, user), you remember who has already liked it.
+</Check>
+<Check q="Average load 10%, but timeouts. What do you look at?">
+The busiest partition and the hottest keys. If one is at its limit, more nodes don't help. Then find out whether it's reading or writing.
+</Check>
+<Check q="What's the difference between caching and merging requests?">
+A cache keeps the answer for later, so it may be out of date. Merging only shares answers for questions that are open at the same moment. You can use both.
+</Check>
+
+## Try it yourself
+
+1. Ask `Merge` for the same key 1,000 times with `asyncio.gather`, and look at `loads`.
+2. Give `HotKeys` 100,000 random keys and one that makes up 1%. Is it found?

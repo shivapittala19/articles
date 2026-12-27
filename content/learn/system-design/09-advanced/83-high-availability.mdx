@@ -1,0 +1,137 @@
+---
+title: High availability and graceful degradation
+summary: Put it all together, so that a broken part costs a little quality and not the whole evening.
+goals: ["Build a system without a single point of failure", "Plan what falls away first", "Limit how many customers one fault can reach"]
+needs: [reliability, circuit-breakers, backpressure, replication]
+cover: { viz: zones/standby, step: 4 }
+checked: 2026-12-28
+takeaways: ["Copies, in separate places, with an automatic switch, and enough room to spare.", "Not \"works or doesn't\", but levels in between, chosen beforehand.", "Smaller blast radius: many small copies of the system instead of one big one."]
+related: [reliability, multi-region, recovery-and-chaos, slos]
+sources: [["AWS: Static stability using Availability Zones", "https://aws.amazon.com/builders-library/static-stability-using-availability-zones/"], ["AWS: Reducing the scope of impact with cell-based architecture", "https://docs.aws.amazon.com/wellarchitected/latest/reducing-scope-of-impact-with-cell-based-architecture/reducing-scope-of-impact-with-cell-based-architecture.html"], ["Google SRE Book: Addressing Cascading Failures", "https://sre.google/sre-book/addressing-cascading-failures/"], ["Bronson and others: Metastable Failures in Distributed Systems", "https://sigops.org/s/conferences/hotos/2021/papers/hotos21-s11-bronson.pdf"]]
+---
+A big streaming service loses its recommendation system for an hour. What do users see? A home page with popular films instead of personal ones. Hardly anyone notices.
+
+A small shop loses its recommendation system for an hour. What do users see? "Error 500". It wasn't more broken. It just hadn't **decided** what to do.
+
+<Note title="Think of it like this">
+An escalator that stops becomes a staircase. Less comfortable, but you still get up. A lift that stops becomes a small locked room. When you build, ask for each part: will it turn into a staircase or a locked room?
+</Note>
+
+## Six building blocks
+
+1. **Copies of everything**, including the load balancer, DNS and the network.
+2. **In separate places** that don't fail together. Three [zones](/learn/cloud/regions-and-zones).
+3. **Noticing and switching**, [without a person](/learn/system-design/failure-detection), except for the last large decisions.
+4. **Room to spare.** The rest must carry the load of the lost ones.
+5. **Borders**, so that nothing spreads: [timeouts, breakers, bulkheads](/learn/system-design/circuit-breakers).
+6. **Small, reversible changes.** Most outages come from [your own releases](/learn/system-design/zero-downtime).
+
+```mermaid Everything twice or three times. Cover any one box with your thumb.
+flowchart TD
+  D[DNS, two providers] --> L1[Balancer, zone A]
+  D --> L2[Balancer, zone B]
+  L1 --> A1[Apps A]
+  L1 --> A2[Apps B]
+  L2 --> A1
+  L2 --> A2
+  A1 --> P[(Primary, zone A)]
+  A2 --> P
+  P -.->|synchronous| S[(Standby, zone B)]
+  class P look
+  class S done
+```
+
+With the thumb test, each box can go, and there's still a way from top to bottom, if the standby takes over. In a real system you'd have a third zone too, so that there's a [majority](/learn/system-design/quorums) to decide about switching.
+
+## Ready before it happens
+
+Zone A fails. Plan 1: "Autoscaling starts new servers in B." But at this moment thousands of others do the same, and the cloud has none left, or its control system is ill as well. Plan 2: in B there are **already** enough servers.
+
+The second is called **static stability**: when it breaks, nothing has to be **done**. It costs more. With three zones, each runs at two thirds:
+
+```python
+def needed_per_zone(peak, zones, may_lose=1):
+    """How much each zone must be able to carry, so that the rest is enough."""
+    return peak / (zones - may_lose)
+
+def overhead(zones, may_lose=1):
+    return round(zones / (zones - may_lose) - 1, 2)
+```
+
+Two zones: 100% on top. Three: 50%. Four: 33%. More zones make safety **cheaper**.
+
+## Levels in between
+
+Sort all functions by one question: what happens if it's missing for an hour?
+
+| Level | What's switched off | The user sees |
+|---|---|---|
+| 0 | Nothing | Everything |
+| 1 | Recommendations, reviews, "others are looking at this" | A simpler page |
+| 2 | Personal content, search suggestions | The same page for everyone, from the cache |
+| 3 | New orders. Browsing works | "Ordering is back soon. Your basket is safe" |
+| 4 | Everything but a static page | An honest message with a time |
+
+```python
+class Page:
+    """Asks for each part. The needed ones must work, the others may be missing."""
+    def __init__(self, needed, nice, level=0):
+        self.needed, self.nice, self.level = needed, nice, level
+    def build(self):
+        page, missing = {}, []
+        for name, load in self.needed.items():
+            page[name] = load()                              # an error here is a real error
+        for name, (off_from, load, instead) in self.nice.items():
+            if self.level >= off_from:
+                page[name] = instead                         # switched off on purpose, not even asked
+                continue
+            try:
+                page[name] = load()
+            except Exception:
+                page[name] = instead
+                missing.append(name)
+        return page, missing
+```
+
+The switch `level` is as important as the `except`. Under heavy load you go to level 1 **by hand** and save half of the work, before anything breaks. Big shops do that on their busiest day of the year. The switches are [feature flags](/learn/system-design/zero-downtime), and they must work even if the flag service is down.
+
+**Try it out.** A fallback that has never run is code that has never run. Switch it on regularly, on an ordinary Tuesday.
+
+**Tell the difference** between "no reviews" and "reviews can't be loaded". The first is a fact, the second a gap. For allergies, for example, that difference matters a lot.
+
+## Small blast radius
+
+Everything in **one** big cluster: a bad setting hits 100% of the customers. In 20 **cells**, each a complete small copy with its own database: 5%.
+
+New versions go into one cell first. Attacks, runaway customers and corrupted data stay in it. And you know how much a cell can carry, because you've tested that size. The [multi-tenancy lesson](/learn/system-design/multi-tenancy) shows more. The price: 20 of everything, and a layer in front that knows who lives where. That layer must be simple as stone, since it's what everyone shares.
+
+## What keeps itself alive
+
+Some outages go on after the cause has gone. A short overload fills the queues, people reload, clients [retry](/learn/system-design/retries), the caches are empty. The trigger is over, and the system stays down by its own weight. Researchers call this a **metastable failure**. The way out is always to take away load: refuse most requests, let it breathe, open slowly. Plan the switch for that **before** you need it.
+
+<Note kind="trap" title="Common mistake: the hidden thing they all share">
+Three zones, everything three times. And all of them read their settings from **one** service at the start. Or have certificates with the same expiry day. Or the same DNS provider. Copies help against everything except what they have in common. Look for it on purpose.
+</Note>
+
+**Security:** in an emergency, people loosen rules: "just open the firewall for a moment". Decide beforehand what may **never** be switched off. Login checks, for example, shouldn't have a fallback.
+
+<Trade gain={["Faults cost quality, not the whole service", "You can repair during the day", "Calmer nights"]} cost={["Half as many machines again, or twice as many", "A second version of each function, to build and test", "More to understand"]} />
+
+<Fit yes={["Shops, payments, anything that people depend on", "Fallbacks: everywhere the page is more than one thing"]} no={["Internal tools. A good [backup](/learn/system-design/backup-and-recovery) and a day of patience are cheaper", "Copies of a system that breaks because of its own bugs"]} />
+
+## Interview questions
+
+<Check q="What's the difference between high availability and fault tolerance?">
+Highly available means that after a fault it's back quickly, perhaps with a short gap. Fault tolerant means that users don't notice the fault at all. The second is much more expensive.
+</Check>
+<Check q="Why three zones and not two?">
+For two reasons. A majority can still decide after losing one. And the reserve is cheaper: each zone must carry half of the load after a failure, not all of it.
+</Check>
+<Check q="Your fallback for prices is 'show the old price from the cache'. A good idea?">
+On the product page, yes, with a limit on its age. At checkout, no: there the price is a promise. Different places in the same system need different fallbacks.
+</Check>
+
+## Try it yourself
+
+1. Build a `Page` with needed and nice parts. Let one of each fail. Then set the level to 1.
+2. Take your product's main page and fill in the table of levels. Who may move the switch, and does that person know it?

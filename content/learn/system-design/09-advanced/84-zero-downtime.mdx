@@ -1,0 +1,161 @@
+---
+title: Releases and database migrations without downtime
+summary: Change the engine while the car is moving. In small steps, each of which could be the last.
+goals: ["Compare rolling, blue-green and canary releases", "Change a table while old and new code are both running", "Move a large database to another system without a break"]
+needs: [proxies-and-load-balancers, replication, outbox-and-cdc]
+cover: { viz: deploys/rolling, step: 4 }
+checked: 2026-12-28
+takeaways: ["During every release, two versions run at the same time. Both must cope with the same database.", "Expand, move over, contract. Never all in one step.", "Releasing code and switching on a feature are two different things."]
+related: [modular-monolith, slos, cloud/containers, backup-and-recovery]
+sources: [["Martin Fowler: ParallelChange", "https://martinfowler.com/bliki/ParallelChange.html"], ["PostgreSQL: ALTER TABLE", "https://www.postgresql.org/docs/current/sql-altertable.html"], ["GitHub: gh-ost", "https://github.com/github/gh-ost"], ["Kubernetes: Deployments", "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"], ["Google SRE Workbook: Canarying Releases", "https://sre.google/workbook/canarying-releases/"]]
+---
+"We're doing maintenance on Sunday from 2 to 6." It's a sentence from a time when customers slept. Today some of them always live in daylight.
+
+Exchanging programs without a pause is the easy part. The hard part is the database: there's only **one**, and in the middle of the release, old and new code are reading and writing it at the same time.
+
+<Note title="Think of it like this">
+A bridge has to be renewed, and the traffic must go on. You don't blow it up at night and hope to be done by morning. You build a second one beside it, move over one lane after the other, look at it for a while, and only then take away the old one.
+</Note>
+
+## Exchanging programs
+
+<Viz name="deploys/rolling" />
+
+| Way | How | Back again | Cost |
+|---|---|---|---|
+| **Rolling** | One server after the other | Roll back the same way, takes minutes | None |
+| **Blue-green** | A complete second set, then switch the traffic | Switch back, seconds | Everything twice for a while |
+| **Canary** | 1% of the traffic to the new version, watch, then 10%, 50%, 100% | Set it to 0% | Needs good measurement |
+
+A canary is only useful if **a machine** compares. Is the error rate of the new version worse than that of the old one, over the same minutes?
+
+```python
+import math
+
+def canary_is_worse(old_ok, old_bad, new_ok, new_bad, sure=3.0):
+    """Compares two error rates, and asks if the difference could be chance."""
+    n1, n2 = old_ok + old_bad, new_ok + new_bad
+    if min(n1, n2) == 0:
+        return False
+    p1, p2, p = old_bad / n1, new_bad / n2, (old_bad + new_bad) / (n1 + n2)
+    spread = math.sqrt(p * (1 - p) * (1 / n1 + 1 / n2))
+    return spread > 0 and (p2 - p1) / spread > sure
+```
+
+With 100 requests, 1 error against 0.5% says nothing. With 10,000, 1% against 0.5% is a clear result. So small canaries need patience.
+
+**Leaving politely.** A server that's going to stop first says "not ready", waits some seconds until the load balancer has noticed, finishes its open requests, and only then ends. If you skip this, each release costs you a handful of errors.
+
+## Feature flags
+
+Put a new function behind a switch. The code is released on Tuesday, switched off. On Thursday you switch it on, for yourself, for 1%, for everybody. If something goes wrong: **off**, in a second, without a release.
+
+And clean up. A flag that has been at 100% for a year is only an `if` that confuses people.
+
+## Changing the table
+
+You want to rename `name` to `full_name`. One command, 2 ms. And for the 4 minutes of the rolling release, all old servers look for a column that no longer exists.
+
+So never change and remove in the **same** release. Instead:
+
+```mermaid Expand, move over, contract. After every step you can stop, or go one step back.
+flowchart TD
+  A[1. Add the new column, empty] --> B[2. Code writes both, reads the old]
+  B --> C[3. Fill the old rows, in small groups]
+  C --> D[4. Code reads the new]
+  D --> E[5. Code no longer writes the old]
+  E --> F[6. Remove the old column]
+  class F done
+```
+
+Six steps, at least three releases. It feels slow. But each is harmless, and no step needs a weekend.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);")
+db.executemany("INSERT INTO users (name) VALUES (?)", [(f"user {i}",) for i in range(2500)])
+
+def expand():
+    db.execute("ALTER TABLE users ADD COLUMN full_name TEXT")
+
+def save(id, name):
+    """Step 2: this version writes both."""
+    db.execute("UPDATE users SET name = ?, full_name = ? WHERE id = ?", (name, name, id))
+
+def backfill(size=1000):
+    """Step 3: small groups, each a short transaction. Can be stopped and started again."""
+    rounds, last = 0, 0
+    while True:
+        ids = [r[0] for r in db.execute("SELECT id FROM users WHERE id > ? ORDER BY id LIMIT ?", (last, size))]
+        if not ids:
+            return rounds
+        with db:
+            db.execute("UPDATE users SET full_name = name WHERE id BETWEEN ? AND ? AND full_name IS NULL", (ids[0], ids[-1]))
+        last, rounds = ids[-1], rounds + 1
+```
+
+A single `UPDATE` over 50 million rows would hold locks for an hour, inflate the [log](/learn/system-design/inside-a-database), and make the replicas fall behind. And look at `AND full_name IS NULL`: it makes sure that a value that step 2 has just written isn't overwritten.
+
+## Which commands are dangerous?
+
+On PostgreSQL 16 with 2 million rows I measured:
+
+| Command | Time | Why |
+|---|---|---|
+| `ADD COLUMN a int DEFAULT 7` | A few ms | Only noted down, no row is touched |
+| `ADD COLUMN b timestamptz DEFAULT clock_timestamp()` | Over a second, **locked** | Different for each row, so all are rewritten |
+| `ALTER COLUMN a TYPE bigint` | Over a second, **locked** | Rewrites the table |
+| `ADD CONSTRAINT … NOT VALID`, then `VALIDATE` | A few ms, then a scan that **doesn't block writing** | The check is divided in two |
+| `CREATE INDEX CONCURRENTLY` | Longer than normal, doesn't block writing | Two passes over the table |
+
+With 2 billion rows, one second becomes a quarter of an hour in which nobody can read or write.
+
+And even a quick command can stop everything. `ALTER TABLE` needs a short exclusive lock. If a long report is running, the command waits for it, and **everyone else waits behind the command**. So always:
+
+```sql
+SET lock_timeout = '2s';      -- rather fail and try again later
+```
+
+For MySQL there are tools that build a copy of the table and swap it at the end: `gh-ost` from GitHub, and `pt-online-schema-change`.
+
+## Moving a whole database
+
+From MySQL to PostgreSQL, or from one server to 16 shards:
+
+1. **Copy** the existing data, and follow the changes with [CDC](/learn/system-design/outbox-and-cdc).
+2. **Compare**: counts, sums, samples, all the time. Repair until the difference stays at zero.
+3. **Read secretly from both**, answer with the old, write down differences.
+4. **Read from the new**, first for 1%.
+5. **Switch the writing.** Stop for a few seconds, let the rest flow over, change direction. From now on changes flow **back** to the old one, so that you can return.
+6. Weeks later, switch off the old one.
+
+Most teams forget the way back in step 5. Without it, step 5 is a one-way street, and you'll find out on Monday morning.
+
+<Note kind="trap" title="Common mistake: the rollback that no longer fits">
+The new version is bad. "Go back!" But it has already removed a column, or written values that the old one can't read. So test **going back** too, and don't let version N+1 do anything that version N can't live with.
+</Note>
+
+**Security:** temporary copies of the database hold real customer data. Same protection, and delete them on a fixed date.
+
+<Trade gain={["Releases during the day, with everyone there", "Mistakes reach few people, and can be undone", "Small steps are easier to understand"]} cost={["One change takes several releases", "For a while, code for both worlds", "Discipline to finish the last step"]} />
+
+<Fit yes={["Everything that people use around the clock", "Large tables, always"]} no={["An internal tool: tell them at 18:00, and take ten minutes", "Six steps for a table with 200 rows"]} />
+
+## Interview questions
+
+<Check q="How do you add a NOT NULL column to a table with a billion rows?">
+Add it as nullable (instant), let the code always fill it, fill the old rows in small groups, add a check constraint `NOT VALID`, validate it without blocking, and then set `NOT NULL`, which uses that proof instead of another long scan.
+</Check>
+<Check q="Blue-green or canary?">
+Blue-green switches everybody at once and goes back quickly: good if versions can't run side by side for long. Canary finds problems with few people affected, but needs enough traffic and good measurement.
+</Check>
+<Check q="Why did one harmless ALTER TABLE take down the site?">
+It waited for a lock behind a long-running query, and all new queries lined up behind it. With `lock_timeout` it would have given up after two seconds.
+</Check>
+
+## Try it yourself
+
+1. Run the steps from the code: `expand`, then `save(5, "Asha")`, then `backfill`. Is Asha still there? Then remove `AND full_name IS NULL` and swap the order.
+2. Take the last migration of a project of yours. What would have happened to requests of the old version while it was running?

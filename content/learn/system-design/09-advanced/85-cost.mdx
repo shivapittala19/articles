@@ -1,0 +1,115 @@
+---
+title: What a distributed system costs
+summary: Every box and every arrow has a price. How to find the expensive ones, and which savings backfire.
+goals: ["Work out the cost of one customer or one order", "Find the hidden costs: traffic, logs, idle machines, people", "Weigh cost against safety and speed"]
+needs: [estimation, performance]
+icon: chart
+checked: 2026-12-28
+takeaways: ["Look at the cost for each order or customer, not only at the total.", "The hidden costs are traffic between places, storage nobody cleans, machines that idle, and people's time.", "The cheapest part is the one you don't have."]
+related: [cloud/cloud-cost, estimation, multi-tenancy, performance]
+sources: [["FinOps Foundation: Framework", "https://www.finops.org/framework/"], ["AWS: Overview of data transfer costs for common architectures", "https://aws.amazon.com/blogs/architecture/overview-of-data-transfer-costs-for-common-architectures/"], ["McSherry, Isard and Murray: Scalability! But at what COST?", "https://www.usenix.org/conference/hotos15/workshop-program/presentation/mcsherry"], ["InfoQ: Prime Video moves its monitoring service to one program", "https://infoq.com/news/2023/05/prime-ec2-ecs-saves-costs"]]
+---
+The cloud bill went from ₹3 lakh to ₹9 lakh within a year. "We've grown," says the technical team. The number of customers went up by 40%.
+
+So each customer costs twice as much as before, and nobody has noticed, since everyone only ever looked at the total.
+
+<Note title="Think of it like this">
+A taxi company that only knows its total fuel bill can't tell whether it's driving more or driving worse. "Litres for each 100 km" tells it at once. For software that number is: rupees per order, per active customer, per thousand requests.
+</Note>
+
+## One number that means something
+
+```python
+def per_unit(costs, units):
+    """costs: name -> rupees a month. Shows what one order (or customer) costs, biggest first."""
+    return {k: round(v / units, 2) for k, v in sorted(costs.items(), key=lambda x: -x[1])}
+
+def alarm(last, now, tolerance=1.15):
+    """Which part got more expensive for each unit?"""
+    return [k for k in now if now[k] > last.get(k, 0) * tolerance]
+```
+
+Look at it once a month, in the same meeting as the error rate. A rise that you see after four weeks is a small task. After a year it's a project.
+
+For that you must be able to say what belongs to what. Label every machine, every bucket and every database with team, product and environment. Without labels, a third of the bill is "other".
+
+## Where it hides
+
+| Hidden cost | How it comes about | What helps |
+|---|---|---|
+| **Traffic between zones and regions** | Chatty services, copies, [Kafka](/learn/system-design/kafka-replication) with readers in another zone | Keep talkers together, compress, read from the nearest copy |
+| **Traffic to the internet** | Pictures straight from your servers | A [CDN](/learn/system-design/http-and-cdn-caching), smaller formats |
+| **Idle machines** | "To be safe" three times too big. Test systems that run at night | Measure, make smaller, switch off |
+| **Logs and metrics** | Every request at debug level, kept for ever | Levels, samples, 14 days |
+| **Old storage** | Snapshots, unfinished uploads, old versions | Rules that delete by themselves |
+| **Managed services at a large size** | Ten times the price of the machine underneath | Fine when small, calculate again when big |
+| **People** | Five databases, each needs an expert | Fewer kinds of parts |
+
+The last line is usually the biggest and stands on no cloud bill. A second database "because it fits a bit better" costs updates, backups, monitoring and a night on call, for years.
+
+<Estimate grow={false} ask={[["req", "Requests a second", "2000"], ["hops", "Calls between services for each", "8"], ["size", "Size of an answer inside", "20 KB", "bytes"], ["share", "Share that crosses zones", "0.66"], ["price", "Rupees for each GB, both directions", "1.7"]]} work={[["day", "Inside traffic a day", "req * hops * size * 86400", "bytes"], ["cross", "Of that, between zones, a month", "day * share * 30", "bytes"], ["gb", "In GB", "cross / 1000000000"], ["cost", "Rupees a month", "gb * price"]]} />
+
+A lakh or so each month, only for services in different zones talking to each other. Nobody drew that arrow with a price on it.
+
+## Levers, by effect
+
+1. **Switch off** what nobody uses. Often 10 to 20% of everything.
+2. **Do less**: a cache, one query instead of forty, smaller pictures. [Making it faster](/learn/system-design/performance) nearly always makes it cheaper.
+3. **The right size**: a server at 8% load can be a quarter as big.
+4. **The right price**: [reservations](/learn/cloud/cloud-cost) for what always runs, spot machines for work that can be interrupted.
+5. **The right place** for data: hot in the database, warm in cheap storage, cold in the archive. [Compressed columns](/learn/cloud/data-warehouses) instead of JSON lines are often a tenth.
+6. **Another architecture.** The biggest effect, and the most work.
+
+```mermaid Work your way down. Most teams start at the bottom.
+flowchart TD
+  A[Switch off] --> B[Do less]
+  B --> C[Right size]
+  C --> D[Better price]
+  D --> E[Other architecture]
+  class A done
+  class E clash
+```
+
+For the last one there's the story of the [Prime Video tool](https://infoq.com/news/2023/05/prime-ec2-ecs-saves-costs) that got over 90% cheaper when many small functions became one program. The parts had been sending each video frame to each other through storage. And it goes the other way round too: something that runs for ten minutes a day is cheapest as a function.
+
+A paper with the lovely title "[Scalability! But at what COST?](https://www.usenix.org/conference/hotos15/workshop-program/presentation/mcsherry)" compared big distributed systems with a well-written program on **one** laptop. Several needed dozens or hundreds of cores to be as fast as that single thread. Always measure against the simple solution too.
+
+## What safety costs
+
+| | Roughly | You get |
+|---|---|---|
+| One zone, one server | 1 × | Hours of downtime now and then |
+| Three zones, with room to spare | 1.5–2 × | Loss of a building goes unnoticed |
+| Second region, waiting | 2–2.5 × | Loss of a region: an hour |
+| Two active regions | 3 × and more | Loss of a region: minutes or less |
+
+Put next to it what an hour of downtime costs you. That's how the discussion gets short. See [recovery](/learn/system-design/recovery-and-chaos).
+
+<Note kind="trap" title="Common mistake: saving in the wrong place">
+Somebody reduces the logs to nothing, deletes the standby and halves the memory of the database. ₹40,000 a month saved. The next fault takes six hours instead of one, because nobody can see anything. Never save on what helps you in an emergency without the approval of those who'll be woken up.
+</Note>
+
+**Who does it?** Not a savings team once a year. The people who build something should see what it costs, next to its speed. Most of them have simply never been shown.
+
+**Security:** a sudden jump in the bill can be a sign of a break-in. Stolen keys are often used to mine coins. Set an alarm on daily costs.
+
+<Trade gains="Looking at costs gives you" costs="But careful" gain={["Money for things that matter", "A simpler system, often a faster one"]} cost={["Working time costs too. Two weeks of work to save ₹3,000 a month don't pay", "Too tight means no reserve", "Long contracts tie you down"]} />
+
+<Fit yes={["Every month, for ten minutes", "When the cost for each customer rises", "Before you choose an architecture"]} no={["Before you have customers. Then speed matters more than rupees", "On backups and alarms"]} />
+
+## Interview questions
+
+<Check q="The bill doubled, the traffic didn't. How do you proceed?">
+Compare the parts of the bill month by month, by service and label. Usually one line stands out: traffic, logs, a forgotten test system, a database that was made larger. Then ask what changed on that day.
+</Check>
+<Check q="When is a managed service more expensive than doing it yourself?">
+When you look only at the invoice, nearly always. Add working hours, nights on call and mistakes, and it turns round for small and medium sizes. At very large size, with a team that knows how, running it yourself can pay.
+</Check>
+<Check q="How do microservices affect cost?">
+Each has its own reserve, its own proxies, logs and copies, and data travels over the network instead of through memory. In return, you can enlarge only the part that needs it. For small systems the first outweighs the second.
+</Check>
+
+## Try it yourself
+
+1. Work out what one order or one active user costs you. If you can't, find out which label is missing.
+2. In the calculator, bring the share that crosses zones down to 0.1. What would you have to change for that?

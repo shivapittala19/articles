@@ -20,7 +20,7 @@ A fire drill. Everybody grumbles, stands in the rain and looks at the clock. And
 ## Two numbers
 
 ```mermaid RPO looks back, RTO looks forward.
-flowchart LR
+flowchart TD
   A[Last safe copy] -->|RPO: lost data| B[Disaster]
   B -->|RTO: no service| C[Running again]
   class B clash

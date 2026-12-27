@@ -1,0 +1,141 @@
+---
+title: Unique ids and Snowflake
+summary: How a thousand machines hand out numbers without ever asking each other, and without ever giving one twice.
+goals: ["Compare auto-increment, UUIDv4, UUIDv7, Snowflake and ticket servers", "Build a Snowflake generator that survives clock trouble", "Choose an id that's kind to your index and tells nobody too much"]
+needs: [sharding, clocks, indexes]
+cover: { viz: flows/snowflake, step: 5 }
+checked: 2026-12-28
+takeaways: ["One database: let it count. Many machines: put time, machine and counter into the id.", "Ids that rise with time keep indexes small and fast.", "UUIDv7 is the sensible default today, if 128 bits don't bother you."]
+related: [sharding, url-shortener, distributed-databases, chat]
+sources: [["Twitter: Announcing Snowflake", "https://blog.x.com/engineering/en_us/a/2010/announcing-snowflake"], ["Sharding & IDs at Instagram", "https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c"], ["RFC 9562: Universally Unique IDentifiers", "https://www.rfc-editor.org/rfc/rfc9562"], ["PostgreSQL: UUID functions", "https://www.postgresql.org/docs/current/functions-uuid.html"], ["Flickr: Ticket Servers", "https://code.flickr.net/2010/02/08/ticket-servers-distributed-unique-primary-keys-on-the-cheap/"]]
+---
+With one database it's easy: `1, 2, 3, …`. Then you [shard](/learn/system-design/sharding) into 50, and each has an order number 1.
+
+You could ask one central counter. Then everything waits for it, and if it dies, nobody can create anything any more. You need numbers that a thousand machines can invent **on their own**, and that never collide.
+
+<Note title="Think of it like this">
+Car number plates. Every town issues them itself, without calling the capital. It works because the first letters say **which town** it is. Within the town a simple counter is enough. Now put the date in front, and you can even sort the cars by age.
+</Note>
+
+<Viz name="flows/snowflake" />
+
+## The candidates
+
+| | Size | Sorted by time | Needs | Tells others |
+|---|---|---|---|---|
+| Auto-increment | 64 bit | Yes | One database | How many orders you have |
+| UUIDv4 | 128 bit | **No** | Nothing | Nothing |
+| **UUIDv7** | 128 bit | Yes | Nothing but a clock | When it was made |
+| **Snowflake** | 64 bit | Yes | A number for each machine, a clock | When, and on which machine |
+| Ticket server | 64 bit | Roughly | A small central service | – |
+
+**Why does the order matter?** An [index](/learn/system-design/indexes) is sorted. Rising ids always go to the last page, which is in memory. Random ones go anywhere, so with a big table nearly every insert reads and changes a different page. The index gets larger, and writing slower, many times slower once it no longer fits into memory.
+
+**UUIDv4** is 122 random bits. Would two ever be the same? You'd need about a billion a second for 85 years to reach a 50% chance of a single pair. So no.
+
+**UUIDv7** puts 48 bits of time (milliseconds) in front and fills the rest with chance. Since 2024 it's a standard (RFC 9562). PostgreSQL has had `uuidv7()` built in since version 18.
+
+## Building Snowflake
+
+64 bits: 41 for milliseconds since a day you choose, 10 for the machine, 12 for a counter.
+
+```python
+import threading
+import time
+
+EPOCH = 1_767_225_600_000                                  # 1 January 2026, in ms
+
+class ClockWentBack(Exception):
+    pass
+
+class Snowflake:
+    def __init__(self, machine, clock=lambda: time.time_ns() // 1_000_000, patience=5):
+        if not 0 <= machine < 1024:
+            raise ValueError("10 bits: 0 to 1023")
+        self.machine, self.clock, self.patience = machine, clock, patience
+        self.last, self.count, self.lock = -1, 0, threading.Lock()
+
+    def next(self):
+        with self.lock:
+            now = self.clock()
+            if now < self.last:
+                if self.last - now > self.patience:
+                    raise ClockWentBack(f"{self.last - now} ms")     # better no id than the same one twice
+                now = self._wait_for(self.last)
+            if now == self.last:
+                self.count = (self.count + 1) & 4095
+                if self.count == 0:                                   # 4,096 used up in this ms
+                    now = self._wait_for(self.last + 1)
+            else:
+                self.count = 0
+            self.last = now
+            return (now - EPOCH) << 22 | self.machine << 12 | self.count
+
+    def _wait_for(self, moment):
+        while (now := self.clock()) < moment:
+            time.sleep(0.0002)
+        return now
+
+def explain(id):
+    return {"ms": (id >> 22) + EPOCH, "machine": id >> 12 & 1023, "count": id & 4095}
+```
+
+The two dangerous spots:
+
+**The clock jumps back.** Then the same millisecond comes again, and with it the same numbers. For a few ms you wait. For more you refuse and raise an alarm. Setting NTP so that it slows the clock down gently, instead of jumping, helps.
+
+**Two machines with the same number.** The worst case, since it goes unnoticed. In Kubernetes, containers come and go. Where does the number come from? From a [lease](/learn/system-design/locks-and-leases) in etcd or Redis, or from the number of a *StatefulSet*. Not by chance: with 1,024 numbers and 40 machines, there's already an even chance that two share one.
+
+41 bits last 69 years, from the day **you** choose. Take 1970, and 56 of those have gone.
+
+## Variations
+
+Instagram had many logical shards in PostgreSQL. It [put the shard number](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c) where the machine would be: 41 bits of time, 13 of shard, 10 of counter, all made by a function inside the database. The id alone then says where the row lives. Discord and others also use forms of Snowflake.
+
+A **ticket server** hands out whole **blocks**: "you get 5,000 to 5,999". Each app server uses up its block from memory. If the ticket server is away for ten minutes, nobody notices. Gaps appear when a server restarts, and that hurts nobody.
+
+```mermaid Which one? Most people end up at the second or third answer.
+flowchart TD
+  A{Only one database?} -->|yes| B[Let it count]
+  A -->|no| C{Are 128 bits all right?}
+  C -->|yes| D[UUIDv7]
+  C -->|no| E{Can each machine get its own number?}
+  E -->|yes| F[Snowflake]
+  E -->|no| G[Blocks from a ticket server]
+  class B,D,F,G done
+```
+
+## JavaScript and big numbers
+
+`9007199254740993` turns into `9007199254740992` in JavaScript. Its numbers are only exact up to 2⁵³, and a Snowflake is larger. So send ids in JSON as **text**. Twitter had to learn that too, and has an `id_str` beside every `id`.
+
+## Which one do you show?
+
+An order number `/orders/1041` today and `1103` tomorrow tells a competitor your daily sales. And it invites people to [try the neighbours](/learn/system-design/api-security). So keep two: inside a small rising number, outside a random one. That also lets you change the inner one later.
+
+And ids are **no protection**. "Nobody can guess that UUID" doesn't replace checking rights. Ids turn up in logs, in screenshots and in forwarded links.
+
+<Note kind="trap" title="Common mistake: relying on gaps not existing">
+"Invoice 1007 is missing. Has somebody deleted it?" Auto-increment has gaps too: each cancelled transaction uses up a number. If the tax office wants invoices without gaps, assign that number separately, at the very end, in a transaction with a lock on one row. Slow, but there are few invoices.
+</Note>
+
+<Trade gains="Ids from many machines" costs="Ids from one place" gain={["No waiting, no central point of failure", "The app knows the id **before** saving. Handy for repeating requests", "But clocks and machine numbers must be right"]} cost={["Simple, short, easy to read", "No worry about clocks", "But one more trip, and one place that must be there"]} />
+
+<Fit yes={["Auto-increment: one database, ids stay inside", "UUIDv7: several sources, no special wishes", "Snowflake: very many rows, or 64 bits are required"]} no={["UUIDv4 as the primary key of a huge table", "The time in the id where that's confidential"]} />
+
+## Interview questions
+
+<Check q="How many ids can a Snowflake machine make in a second?">
+4,096 for each millisecond, so about 4 million. If it needs more, it waits for the next millisecond.
+</Check>
+<Check q="Is a smaller Snowflake always older?">
+On one machine, yes. Between machines only roughly, since clocks differ by some milliseconds. Fine for sorting a feed, but not as proof of what came first.
+</Check>
+<Check q="Why does UUIDv4 slow down inserts?">
+Random values belong at random places in the sorted index. Each insert touches another page. When the index is larger than memory, that means reading from disk, for each row. Values that rise with time always go to the end.
+</Check>
+
+## Try it yourself
+
+1. Make 10,000 ids in a loop: all different, all rising? Then use a clock that jumps back by 3 ms, and by a second.
+2. In PostgreSQL, insert a million rows with random and with rising UUIDs. Compare the time and `pg_relation_size` of the index.

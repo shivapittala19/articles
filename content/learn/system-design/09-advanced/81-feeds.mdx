@@ -1,0 +1,120 @@
+---
+title: Building a feed
+summary: "Everybody sees a different page, made of what others do. Push it, pull it, or both."
+goals: ["Compare fan-out on write and on read with numbers", "Combine both for people with many followers", "Handle deletes, blocks and ranking"]
+needs: [cache-patterns, hot-partitions, estimation]
+cover: { viz: flows/fanout, step: 3 }
+checked: 2026-12-28
+takeaways: ["Push: work when posting, reading is easy. Pull: the other way round.", "People read far more often than they post, so push wins, except for stars.", "Store only ids in the feed. Whether something may still be shown is checked when reading."]
+related: [news-feed, instagram, hot-partitions, notifications]
+sources: [["High Scalability: The architecture Twitter uses to deal with 150M active users (2013)", "https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/"], ["Silberstein and others: Feeding Frenzy", "https://dl.acm.org/doi/10.1145/1807167.1807257"], ["Redis: Sorted sets", "https://redis.io/docs/latest/develop/data-types/sorted-sets/"]]
+---
+You follow 400 people. You open the app, and the newest posts of all of them are there, sorted, in a tenth of a second.
+
+As a query it's three lines: find the 400, fetch their posts, sort, take 20. For one user, fine. For 100,000 people opening the app **each second**, that's 40 million lookups a second. So it has to be done differently.
+
+<Note title="Think of it like this">
+**Pull**: every morning you visit 400 friends and ask for news. **Push**: everyone puts a card into your letter box, and you only look inside. The second is much more pleasant for you. But a film star would have to write 50 million cards for each sentence. So for the star you look at the notice board in the square, and for friends into the letter box.
+</Note>
+
+<Viz name="flows/fanout" />
+
+## In numbers
+
+<Estimate ask={[["readers", "People who open the app each day", "100M"], ["opens", "How often each one", "10"], ["posts", "Posts a day, in all", "20M"], ["fans", "Followers, on average", "200"], ["follows", "Accounts each one follows", "200"]]} work={[["feeds", "Feeds read a day", "readers * opens"], ["fps", "Feeds a second", "feeds / 100000", "a second"], ["pull", "Pull: lookups a second", "fps * follows", "a second"], ["push", "Push: writes a second", "posts * fans / 100000", "a second"], ["times", "Pull is this many times more work", "pull / push"]]} />
+
+Fifty times. And the push work happens unseen in the background, while the pull work happens **while somebody's waiting**. That's the second reason.
+
+## Both together
+
+```python
+from heapq import merge
+from itertools import islice
+
+class Feeds:
+    def __init__(self, star_from=10_000, keep=800):
+        self.star_from, self.keep = star_from, keep
+        self.followers, self.follows = {}, {}
+        self.posts, self.inbox, self.writes = {}, {}, 0       # lists of (time, id), newest first
+
+    def follow(self, who, whom):
+        self.follows.setdefault(who, set()).add(whom)
+        self.followers.setdefault(whom, set()).add(who)
+
+    def is_star(self, user):
+        return len(self.followers.get(user, ())) >= self.star_from
+
+    def post(self, user, time, id):
+        self.posts.setdefault(user, []).insert(0, (time, id))
+        if self.is_star(user):
+            return                                            # nothing to hand out
+        for f in self.followers.get(user, ()):
+            box = self.inbox.setdefault(f, [])
+            box.insert(0, (time, id))
+            del box[self.keep:]                               # nobody scrolls back further
+            self.writes += 1
+
+    def read(self, user, count=20, hidden=frozenset()):
+        stars = [self.posts.get(s, []) for s in self.follows.get(user, ()) if self.is_star(s)]
+        rows = merge(self.inbox.get(user, []), *stars, reverse=True)
+        return [id for _, id in islice((r for r in rows if r[1] not in hidden), count)]
+```
+
+`merge` joins lists that are already sorted, and takes only as much as it needs. With five stars, that's six short reads.
+
+In real life the inbox is a sorted set in Redis: `ZADD feed:7 <time> <id>`, then `ZREMRANGEBYRANK` to keep it short. Twitter [described it in 2013](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/) this way, with ready-made timelines in memory for active users, and large accounts mixed in when reading.
+
+**How much memory?** 100 million users × 800 entries × 16 bytes ≈ 1.3 TB, times the number of copies, plus overhead. That's a lot, but it's affordable. If you stored the **posts** instead of the ids, it would be a hundred times more.
+
+## Details that decide
+
+**Inactive people.** Half of all accounts haven't logged in for months. Don't push to them. If one comes back, build their feed once by pulling.
+
+**Deleting.** The post has gone out to 200 inboxes. Do you take it out everywhere? No. Mark the post as deleted, and leave it out when reading. The same with blocked people and private accounts: rights are checked **when reading**, or somebody sees something that's been forbidden to them since yesterday.
+
+**Following someone new.** Mix their last posts into the inbox once. **Unfollowing**: filter when reading, or build it again.
+
+**The border.** 10,000 followers? There's no magic number. What counts is `followers × posts a day` compared with how often these followers read. A quiet account with 50,000 followers may be pushed.
+
+**Scrolling** with a [cursor](/learn/system-design/rest-api-design), never with page numbers. New posts come in all the time.
+
+## Sorted by time or by interest?
+
+By time is easy: it's what's described above. "What will interest you" needs two steps more:
+
+```mermaid Every step has fewer candidates and may take more time for each.
+flowchart TD
+  A[Candidates: inbox, stars, suggestions] -->|1,000| B[Rough model]
+  B -->|200| C[Exact model]
+  C -->|50| D[Rules: not three in a row by one person, nothing seen before]
+  D -->|20| E[Page]
+  class C look
+  class E done
+```
+
+The feed from before is now the **supplier of candidates**. The models need fresh facts about you and the post ("likes in the last hour"), which come from [stream processing](/learn/system-design/stream-processing). And if the models are too slow, show it by time. Nobody notices for an hour, and everybody would notice an empty page.
+
+<Note kind="trap" title="Common mistake: pushing inside the request">
+Someone with 9,000 followers presses "post" and waits until 9,000 inboxes are written. Save the post, answer, and hand the rest to a [queue](/learn/system-design/queues-or-streams). Cut large jobs into groups of 1,000, so that many workers can help, and show the author his own post at once.
+</Note>
+
+<Trade gains="Push" costs="Pull" gain={["Reading is a single lookup", "Work is done when nobody waits", "But stars cost millions of writes", "And memory for many who never look"]} cost={["Posting costs nothing", "Always up to date", "But reading asks hundreds of places", "And it does so while someone's waiting"]} />
+
+<Fit yes={["Push: friends, teams, activity in a project", "Pull: few users, or few sources", "Both: public networks with very unequal numbers of followers"]} no={["Either, when `SELECT … ORDER BY time LIMIT 20` with an index is quick enough. For an internal tool it always is"]} />
+
+## Interview questions
+
+<Check q="Why not only pull, with a cache in front?">
+Every feed is different, so caches are shared by nobody. And when someone posts, you'd have to throw away the feeds of all followers. That's as much work as pushing.
+</Check>
+<Check q="An account goes from 9,999 to 10,000 followers. What happens to its posts?">
+Older ones are in the inboxes, newer ones are pulled. When reading, an id can come from both sides, so remove duplicates. And let the border be a bit wider in one direction, so that an account doesn't switch back and forth.
+</Check>
+<Check q="Redis with the feeds is lost. How bad is that?">
+Annoying, not a disaster. Feeds are calculated from posts and follows, which are in the database. Active users get theirs rebuilt when they open the app, slowly, with a limit, so that the database survives it.
+</Check>
+
+## Try it yourself
+
+1. Set `star_from=3`, let someone with 2 and someone with 5 followers post, and look at `writes` and at what `read` returns.
+2. Change the numbers in the calculator: what if people only opened the app once a day, but followed 5,000 accounts?

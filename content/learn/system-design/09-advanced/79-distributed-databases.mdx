@@ -1,0 +1,121 @@
+---
+title: Distributed databases
+summary: SQL and transactions over many machines. What happens inside, and what each write pays for it.
+goals: ["Explain ranges, replicas and leaders in a distributed SQL database", "Follow a transaction across two ranges", "Choose between one PostgreSQL, sharding, distributed SQL and Dynamo-style"]
+needs: [sharding, raft, mvcc, distributed-transactions]
+icon: db
+checked: 2026-12-28
+takeaways: ["Cut the table into ranges, give each range its own small Raft group.", "Every write waits for a majority. That's the price for not losing anything.", "Try one big PostgreSQL first. It's faster, cheaper and simpler until it's really full."]
+related: [multi-region, quorums, clocks, hot-partitions]
+sources: [["Corbett and others: Spanner", "https://research.google/pubs/spanner-googles-globally-distributed-database-2/"], ["CockroachDB: Architecture overview", "https://www.cockroachlabs.com/docs/stable/architecture/overview"], ["Elhemali and others: Amazon DynamoDB (2022)", "https://www.usenix.org/conference/atc22/presentation/elhemali"], ["Verbitski and others: Amazon Aurora", "https://www.amazon.science/publications/amazon-aurora-design-considerations-for-high-throughput-cloud-native-relational-databases"]]
+---
+For ten years people had to choose. Either SQL with transactions, on **one** machine. Or growth without an end, without joins and without "all or nothing".
+
+Then Google described Spanner: tables, SQL, real transactions, over thousands of machines on several continents. Today you can get the idea from several makers. It isn't magic. It's the last forty lessons put together.
+
+<Note title="Think of it like this">
+An encyclopedia, cut into volumes. Each volume exists three times, in different libraries, and each has a responsible librarian who enters changes. If a volume gets too thick, it's divided in two. A correction that concerns volume 3 **and** volume 17 needs both librarians, and a moment longer.
+</Note>
+
+## Ranges
+
+The table is sorted by its key and cut into pieces of some hundred MB, called **ranges** (or regions, or tablets). Each is copied to three or five machines, and those copies form a [Raft group](/learn/system-design/raft) with a leader.
+
+<Figure scene={[{ type: "grid", top: ["A–F", "G–P", "Q–Z"], side: ["machine 1", "machine 2", "machine 3", "machine 4"], rows: [["leader", "copy", ""], ["copy", "", "leader"], ["", "leader", "copy"], ["copy", "copy", "copy"]], tones: { "0,0": "done", "1,2": "done", "2,1": "done", "0,1": "range", "1,0": "range", "2,2": "range", "3,0": "range", "3,1": "range", "3,2": "range", "0,2": "out", "1,1": "out", "2,0": "out" } }]} caption="Three ranges on four machines. Each has three copies, and one of them leads." />
+
+- One machine dies: its leaders are elected again elsewhere within seconds, and missing copies are rebuilt.
+- A range gets too big or too busy: it splits.
+- You add a machine: ranges move over by themselves.
+
+That's [sharding](/learn/system-design/sharding), but nobody has to do it by hand. The directory is a tree as well:
+
+```python
+from bisect import bisect_right
+
+class Ranges:
+    """Which range holds a key? Splits by itself when one gets too big."""
+    def __init__(self, most=4):
+        self.starts, self.data, self.most = [""], [{}], most
+    def where(self, key):
+        return bisect_right(self.starts, key) - 1
+    def put(self, key, value):
+        i = self.where(key)
+        self.data[i][key] = value
+        if len(self.data[i]) > self.most:
+            keys = sorted(self.data[i])
+            middle = keys[len(keys) // 2]
+            self.starts.insert(i + 1, middle)
+            self.data.insert(i + 1, {k: self.data[i].pop(k) for k in keys if k >= middle})
+    def scan(self, low, high):
+        """A range query reads neighbours. That's why the order is kept."""
+        first, last = self.where(low), self.where(high)
+        rows = [(k, d[k]) for d in self.data[first:last + 1] for k in sorted(d) if low <= k < high]
+        return rows, last - first + 1
+```
+
+## The life of a write
+
+`UPDATE accounts SET … WHERE id = 7`: the machine you're talking to finds the range, sends it to the leader, the leader waits for a [majority](/learn/system-design/quorums). One round trip to the second-fastest copy. In one region 2 to 5 ms, instead of 0.5 on a single PostgreSQL.
+
+**Two ranges in one transaction** (Asha pays Ravi) need a [two-phase commit](/learn/system-design/distributed-transactions). Here it's safe, because each participant and the coordinator are Raft groups that survive the death of a machine. Another round trip or two.
+
+And how does everyone know in which **order** transactions happened? With [clocks](/learn/system-design/clocks): Spanner waits out the uncertainty of its atomic clocks. CockroachDB and YugabyteDB use hybrid clocks and sometimes have to restart a transaction.
+
+## The bill in latency
+
+| | One PostgreSQL | Distributed, one region | Distributed, across continents |
+|---|---|---|---|
+| Read one row | 0.5 ms | 1–2 ms | 1–2 ms near the leader, 100 far away |
+| Write one row | 0.5–1 ms | 2–5 ms | 100 ms or more |
+| Join over many rows | Fast | Slower: data travels between machines | Slow |
+| Machine dies | Failover, some seconds | A few seconds, for a part of the data | The same |
+| 10 times the writes | A bigger machine, then the end | Add machines | Add machines |
+
+So it isn't faster. Each single query is **slower**. What you get is that a hundred thousand of them at once still work, and that no machine is special.
+
+## Different families
+
+| Family | Idea | Examples |
+|---|---|---|
+| Shared storage | One machine writes, storage is spread over many disks in 3 zones | Aurora, AlloyDB |
+| Distributed SQL | Ranges with Raft, SQL on top | Spanner, CockroachDB, YugabyteDB, TiDB |
+| Sharding layer | Ordinary databases behind a router | Vitess, Citus |
+| Dynamo style | Key-value, [no leader](/learn/system-design/quorums) or one per partition | Cassandra, ScyllaDB, DynamoDB |
+
+The first is often the best step after "one PostgreSQL": the program stays the same, storage grows by itself, replicas start in minutes. But writes still go through **one** machine.
+
+DynamoDB, by the way, has long had little in common with the famous Dynamo paper of 2007. According to its [2022 paper](https://www.usenix.org/conference/atc22/presentation/elhemali), each partition has a leader, chosen with Paxos.
+
+## Designing for it
+
+- **Keys that spread.** With `1, 2, 3, …` all new rows land in the last range, on one machine. The opposite of what's good for a [single B-tree](/learn/system-design/indexes). Use a hash in front, or random ids.
+- **Keep together what's used together.** `(customer_id, order_id)` as the key puts a customer's orders side by side, in one range, and a transaction over them needs no two-phase commit.
+- **Expect retries.** "Restart transaction" is normal here. Your code must be able to.
+- **In several regions** say where each table lives: by customer's [home](/learn/system-design/multi-region), or read-only copies everywhere for the product list.
+
+<Note kind="trap" title="Common mistake: moving because of 200 GB">
+A single good server takes several TB and tens of thousands of queries a second. If your PostgreSQL is slow with 200 GB, it's an index, a query or too little memory. In a distributed database the same bad query runs over ten machines and is still bad, only more expensive.
+</Note>
+
+**Security:** data now travels between machines all the time. Encrypt this traffic. And know in which countries copies lie.
+
+<Trade gain={["Grows by adding machines, with SQL and transactions", "A dead machine is hardly noticed", "Data can be tied to places"]} cost={["Every write waits for others", "At least three machines, usually more", "Many PostgreSQL extensions and habits don't carry over"]} />
+
+<Fit yes={["More writes than the largest machine can take", "Being down for even a minute is expensive", "Customers in several parts of the world, with strict consistency"]} no={["It fits on one machine, with a standby", "Lots of analysis over everything. Take a [warehouse](/learn/cloud/data-warehouses)", "Answers under a millisecond"]} />
+
+## Interview questions
+
+<Check q="How does CockroachDB find the row with key 'mango'?">
+A sorted directory says which range covers that key and on which machines its copies are. The answer is kept in memory by every machine, so usually it's one step straight to the leader of that range.
+</Check>
+<Check q="Why are auto-increment ids a bad idea there?">
+All new rows have neighbouring keys and go to the same range, so one machine does all the writing. Random or hashed keys spread it.
+</Check>
+<Check q="Is distributed SQL CP or AP?">
+CP. If a range has no majority, it can't be written. The others go on. So a disturbance costs a part of the data its availability, never its correctness.
+</Check>
+
+## Try it yourself
+
+1. Put the letters a to z into `Ranges` and look at how it splits. Then insert only rising keys. Which range does all the work?
+2. Work out what your busiest page would take if each query needed 3 ms more. How many queries does it make?
