@@ -105,12 +105,12 @@ On PostgreSQL 16 with 2 million rows I measured:
 | Command | Time | Why |
 |---|---|---|
 | `ADD COLUMN a int DEFAULT 7` | A few ms | Only noted down, no row is touched |
-| `ADD COLUMN b timestamptz DEFAULT clock_timestamp()` | Over a second, **locked** | Different for each row, so all are rewritten |
-| `ALTER COLUMN a TYPE bigint` | Over a second, **locked** | Rewrites the table |
+| `ADD COLUMN b timestamptz DEFAULT clock_timestamp()` | 0.8 s, **locked** | Different for each row, so all are rewritten |
+| `ALTER COLUMN a TYPE bigint` | 0.8 s, **locked** | Rewrites the table |
 | `ADD CONSTRAINT … NOT VALID`, then `VALIDATE` | A few ms, then a scan that **doesn't block writing** | The check is divided in two |
 | `CREATE INDEX CONCURRENTLY` | Longer than normal, doesn't block writing | Two passes over the table |
 
-With 2 billion rows, one second becomes a quarter of an hour in which nobody can read or write.
+With 2 billion rows, 0.8 seconds become about a quarter of an hour in which nobody can read or write.
 
 And even a quick command can stop everything. `ALTER TABLE` needs a short exclusive lock. If a long report is running, the command waits for it, and **everyone else waits behind the command**. So always:
 

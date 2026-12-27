@@ -1,0 +1,260 @@
+---
+title: Design YouTube
+summary: Anyone uploads anything, and it plays on every device and every connection, a few seconds later.
+goals: ["Convert a video in parallel, in pieces", "Explain how the picture adapts to the connection", "Keep the cost of rarely watched videos low"]
+needs: [object-storage-inside, http-and-cdn-caching, queues-or-streams, estimation]
+cover: { viz: systems/media, step: 2 }
+checked: 2026-12-28
+takeaways: ["Cut the video into pieces: convert them in parallel, load them one by one, repeat only what failed.", "The player chooses the quality, not the server.", "A few videos get nearly all views. Treat them differently from the other 90%."]
+related: [netflix, object-storage-inside, analytics, cloud/media-pipeline]
+sources: [["RFC 8216: HTTP Live Streaming", "https://www.rfc-editor.org/rfc/rfc8216"], ["MDN: Adaptive streaming media sources", "https://developer.mozilla.org/en-US/docs/Web/API/Media_Source_Extensions_API/DASH_Adaptive_Streaming"], ["Ranganathan and others: Warehouse-Scale Video Acceleration (YouTube)", "https://research.google/pubs/warehouse-scale-video-acceleration-co-design-and-deployment-in-the-wild/"], ["Vitess: History", "https://vitess.io/docs/overview/history/"]]
+---
+Our own design at this size. Published facts have a link.
+
+## What are we building?
+
+A platform to which everyone can upload videos, and from which billions are watched. **Key uses:** upload, watch, seek, search, comment, count views. The film library of a single provider, prepared long in advance, is a different problem: see [Netflix](/learn/system-design/netflix).
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Take files of up to 100 GB | Goes on after an interruption |
+| Be ready to watch | A 10-minute video within a few minutes |
+| Start playing | Within 1 second |
+| Hardly ever stall | Less than 0.5% of the time |
+| Count views | A minute behind, but in the end **exactly**, because money hangs on it |
+| Remove forbidden content | Before many have seen it |
+
+## The numbers
+
+<Estimate ask={[["up", "Hours of video uploaded each minute", "500"], ["watch", "Hours watched each day", "1B"], ["src", "An hour of the original", "4 GB", "bytes"], ["all", "An hour in all versions together", "6 GB", "bytes"], ["rate", "Average stream, bytes a second", "400 KB", "bytes"]]} work={[["day", "Hours uploaded a day", "up * 60 * 24"], ["store", "New storage a day", "day * (src + all)", "bytes"], ["year", "In a year, with 1.5 times for safety", "store * 365 * 1.5", "bytes"], ["at", "Watching at the same time", "watch / 24"], ["out", "Going out", "at * rate", "bytes a second"], ["cpu", "Processor hours a day, if converting takes 20 times the length", "day * 20"]]} />
+
+**What it tells us:** 17 TB **every second** go out. No data centre does that. It must come from many places near the viewers. 14 million processor hours a day for converting: at this size it pays to build special chips, and YouTube [has done so](https://research.google/pubs/warehouse-scale-video-acceleration-co-design-and-deployment-in-the-wild/). And 4 EB a year means: think carefully about what you keep in which quality.
+
+## The API
+
+```http
+POST /v1/uploads                    { "bytes": 8123456789, "name": "hampi.mp4" }
+201  { "id": "u7", "part_size": 16777216 }
+PUT  /v1/uploads/u7/parts/12        bytes, with a checksum. May be repeated
+GET  /v1/uploads/u7                 which parts have you got?
+POST /v1/uploads/u7/complete        202 { "video": "v91" }
+
+GET  /v1/videos/v91                 title, state, address of the playlist
+GET  cdn…/v91/master.m3u8           the list of qualities
+POST /v1/videos/v91/beats           { "session": "s3", "at": 130 }      every 10 s: still watching
+```
+
+Uploads only when logged in, 15 a day for new accounts.
+
+## The data
+
+```mermaid
+erDiagram
+  CHANNEL ||--o{ VIDEO : owns
+  VIDEO ||--o{ RENDITION : "exists as"
+  VIDEO ||--o{ STATS : counts
+  CHANNEL {
+    bigint id PK
+    text name
+  }
+  VIDEO {
+    bigint id PK
+    bigint channel_id FK
+    text title
+    text state
+    int seconds
+  }
+  RENDITION {
+    bigint video_id FK
+    int height
+    text codec
+    text prefix
+  }
+  STATS {
+    bigint video_id FK
+    date day
+    bigint views
+  }
+```
+
+Facts fit in a relational database sharded by video, with an index `(channel_id, id DESC)` as its own table for channels. YouTube built [Vitess](https://vitess.io/docs/overview/history/) for sharding its MySQL. The videos are in object storage. Beats go into a [stream](/learn/system-design/kafka), and from there as sums into `STATS`.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  C[Creator] --> S[(Originals)]
+  S --> T[Convert]
+  T --> V[(Versions)]
+  V --> W[Viewer]
+```
+
+```mermaid Upload on the left, watching on the right. They only meet at the storage.
+flowchart TD
+  C[Creator] -->|parts| U[Upload service]
+  U --> S[(Originals)]
+  S --> P[Planner]
+  P -->|pieces| Q[Queue]
+  Q --> T1[Converter]
+  Q --> T2[Converter]
+  T1 --> V[(Versions)]
+  T2 --> V
+  P --> K[Content check]
+  V --> E[CDN]
+  E --> W[Viewer]
+  W -->|beats| B[Kafka] --> N[View counter]
+  A[Video API] --> D[(Facts)]
+  W --> A
+  P --> D
+  class P look
+  class E done
+```
+
+## Inside
+
+```python
+class Plan:
+    """Cuts a video into pieces and tracks which ones are done, for every quality."""
+    def __init__(self, seconds, heights, source_height, piece=6):
+        self.pieces = -(-seconds // piece)
+        self.heights = [h for h in heights if h <= source_height] or [source_height]
+        self.done = set()
+    def jobs(self):
+        """Small qualities first: then people can start watching sooner."""
+        return [(h, i) for h in sorted(self.heights) for i in range(self.pieces) if (h, i) not in self.done]
+    def finished(self, height, i):
+        self.done.add((height, i))                              # may be reported twice
+    def ready(self):
+        """Qualities that are complete and may be shown."""
+        return [h for h in self.heights if all((h, i) in self.done for i in range(self.pieces))]
+
+LADDER = {240: 40_000, 480: 125_000, 720: 312_000, 1080: 625_000}     # bytes a second for each height
+
+def choose_quality(speed, buffered, ladder=LADDER):
+    """What a player does before each piece. Careful when the buffer is nearly empty."""
+    safe = speed * (0.5 if buffered < 10 else 0.8)
+    fitting = [h for h, need in ladder.items() if need <= safe]
+    return max(fitting, default=min(ladder))
+
+class Views:
+    """A view counts after 30 seconds, once for each session and video."""
+    def __init__(self):
+        self.watched, self.counted, self.views = {}, set(), {}
+    def beat(self, session, video, seconds):
+        k = session, video
+        self.watched[k] = self.watched.get(k, 0) + seconds
+        if self.watched[k] >= 30 and k not in self.counted:
+            self.counted.add(k)
+            self.views[video] = self.views.get(video, 0) + 1
+```
+
+## The hard parts
+
+### Converting quickly
+
+An hour of video in five qualities, one after another, takes a whole day. But you can cut a video at certain pictures (key frames) into pieces of 6 seconds, and each piece can be converted **by itself**. 600 pieces × 5 qualities = 3,000 small jobs on 1,000 machines: done in minutes. If a machine dies, you lose 6 seconds of work. That's also why cheap machines that can be taken away at any time are fine here.
+
+The small qualities come first. When 240p is ready, the video can be watched, and the better ones appear one after another.
+
+### Adapting to the connection
+
+```mermaid The player decides before every piece. The server only hands out files.
+sequenceDiagram
+  participant P as Player
+  participant C as CDN
+  P->>C: list of qualities
+  C-->>P: 240, 480, 720, 1080
+  P->>C: piece 1 in 480
+  Note over P: came quickly
+  P->>C: piece 2 in 1080
+  Note over P: train enters a tunnel
+  P->>C: piece 3 in 240
+```
+
+It's called HLS or DASH. The charm: they're **ordinary small files** over HTTP. Every CDN can keep them, no special server is needed. The player starts small to be quick, measures how fast each piece arrives, and keeps 20 to 30 seconds in stock.
+
+### Popular and forgotten
+
+Of ten videos, one gets most of the views, and many are hardly seen by anyone. So:
+
+| | First days, or popular | Rarely watched |
+|---|---|---|
+| Copies | At many places in the CDN | One place in the storage |
+| Qualities | All, also in the newest format (AV1) | Three, the rest only on request |
+| Format | Takes 10 times as long to calculate, saves 30% of traffic | A quick one is enough |
+
+Calculating longer pays when a million people watch it, and never for twelve.
+
+### Counting views
+
+Money depends on it, so people cheat. A page load isn't a view. The player reports every 10 seconds, a view counts after 30, **once for each session**. A second, slower run looks for unnatural patterns and corrects the numbers later. So the public number is quick, and the one on the invoice is checked. See [stream processing](/learn/system-design/stream-processing).
+
+### Forbidden content
+
+While converting, a fingerprint of picture and sound is compared with a list of known works, and models look for violence and the like. Certain cases are blocked before publishing, doubtful ones go to people. This happens in parallel, and delays only what looks suspicious.
+
+## When it grows
+
+- **10 times.** More converters and more CDN places. Nothing in the principle changes.
+- **100 times.** Traffic decides everything. Own caches in the networks of internet providers, as [Netflix does](/learn/system-design/netflix), and better formats.
+- **Several regions.** The original goes to the nearest region and is converted there. Only versions that are asked for elsewhere are copied, by the CDN itself.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database of facts | No new videos, titles missing | Replicas and cache. Videos that are playing go on |
+| Cache | API slower | Limits and replicas |
+| Queue | New videos aren't converted | Originals are safe, work is caught up |
+| A converter | One piece is missing | Goes back into the queue |
+| A CDN place | Pieces don't come | The player has a second address and 20 s in stock |
+| Storage region | Rare videos can't be loaded | Popular ones are in the CDN. Copy in a second region |
+| Beats get lost | Views too low | The player repeats, with a number for each beat |
+| Everyone uploads at New Year | Queue gets long | Short videos first, high qualities later |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Streaming | Pieces over HTTP | A special streaming protocol | Every CDN can do it, seeking is easy | 5 to 20 s behind for live |
+| Converting | Pieces in parallel | Whole file | 100 times faster, a fault costs seconds | Joining and planning |
+| Qualities | Common ones at once, others on demand | All at once | 90% are hardly watched | First rare viewer waits |
+| Quality choice | In the player | On the server | Only it knows the connection | Logic in every app |
+| Views | Beats and a stream | `+1` when opened | Harder to cheat, no hot row | Late |
+
+## The final design
+
+```mermaid Prepared once, handed out millions of times.
+flowchart TD
+  C[Creator] --> S[(Originals)] --> P[Planner and converters] --> V[(Pieces in all qualities)]
+  V --> E[CDN near the viewer]
+  E --> W[Player picks the quality]
+  W -.-> K[Views, by stream]
+  A[API and facts] --> W
+  class E done
+```
+
+It fits because everything that's expensive happens **once**, and what happens a billion times is the simplest thing the web knows: fetching a small file from nearby.
+
+<Note kind="trap" title="Common mistake: sending the MP4 file">
+A single large file plays, too. But the quality is fixed, a tunnel means a standstill, seeking loads needless megabytes, and whoever leaves after ten seconds has downloaded two minutes.
+</Note>
+
+## Interview questions
+
+<Check q="How long should a piece be?">
+2 to 10 seconds. Short ones react faster to the connection and bring live streams closer to now, but mean more files and requests, and compress worse. For stored videos about 6 is common.
+</Check>
+<Check q="How would you support live streams?">
+The same way with shorter pieces: convert while it's coming in, and add each piece to the playlist. The delay is about three pieces. For less (under a second, for conversations), you need WebRTC, and that no longer scales through an ordinary CDN.
+</Check>
+<Check q="Someone jumps to minute 40. What happens?">
+The player calculates the piece (2400 ÷ 6 = 400) and loads it directly. It throws away its stock, starts with a small quality, and builds up again.
+</Check>
+
+## Try it yourself
+
+1. Make a `Plan` for 100 seconds with four heights, report pieces in random order, and look at when `ready` grows.
+2. Cut a video with `ffmpeg -i in.mp4 -c:v libx264 -hls_time 6 out.m3u8`, put the files on any web server, and watch the requests in the browser.

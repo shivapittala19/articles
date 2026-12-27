@@ -1,0 +1,282 @@
+---
+title: Design a URL shortener
+summary: A small service with one table. Small enough to do everything right once.
+goals: ["Work through all twelve steps of a design on a small system", "Create short codes without collisions", "Answer a redirect in a few milliseconds"]
+needs: [estimation, unique-ids, cache-patterns]
+cover: { viz: flows/snowflake, step: 3 }
+checked: 2026-12-28
+takeaways: ["Read hundreds of times for each write: the whole design follows from that.", "A code made from a unique number can't collide. A random one has to be checked.", "301 or 302 isn't a detail. It decides whether you see the clicks."]
+related: [pastebin, unique-ids, http-and-cdn-caching, hot-partitions]
+sources: [["RFC 9110: Redirection 3xx", "https://www.rfc-editor.org/rfc/rfc9110#name-redirection-3xx"], ["Bitly Engineering", "https://word.bitly.com/"], ["Google Safe Browsing", "https://developers.google.com/safe-browsing"]]
+---
+## What are we building?
+
+`https://shop.example/angebote/2026/dezember?utm_source=mail&id=8812` is too long for an SMS or a poster. We turn it into `sho.rt/b7Xk2`. Whoever opens that is sent on to the long address.
+
+**Key uses:** someone shortens a link. Very many people open it. The owner wants to know how often.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Create a short link, optionally with a name of your choice | Answer within 300 ms |
+| Send people on | 95% within 50 ms on the server, 99.99% available |
+| Expire or be deleted | Within a minute |
+| Count clicks | May be a minute behind, a few lost ones are fine |
+| Never lead to the wrong place | Always. That's the one unforgivable error |
+
+If the service is down, millions of links on posters and in mails are dead. So opening is far more important than creating.
+
+## The numbers
+
+<Estimate ask={[["new", "New links a day", "10M"], ["ratio", "Opened, for each new one", "100"], ["size", "Size of an entry", "500", "bytes"], ["years", "Years to keep them", "5"]]} work={[["wps", "New links a second", "new / 100000", "a second"], ["rps", "Opened a second", "new * ratio / 100000", "a second"], ["peak", "At the peak, 3 times that", "rps * 3", "a second"], ["total", "Links after all the years", "new * 365 * years"], ["store", "Storage", "total * size", "bytes"], ["hot", "Memory for a day's most popular fifth", "new * ratio * 0.2 * size", "bytes"]]} />
+
+**What it tells us:** 100 writes a second are nothing. 30,000 reads want a cache. 9 TB in five years is more than a comfortable single table, but simple to split. How long must the code be? With 62 signs, 7 places give 62⁷ = 3.5 **trillion**. That's enough for a very long time.
+
+## The API
+
+```http
+POST /v1/links                       Authorization: Bearer …
+Idempotency-Key: 9c1e…
+{ "url": "https://shop.example/…", "alias": "diwali", "expires_at": "2027-01-31T00:00:00Z" }
+
+201 Created
+{ "code": "diwali", "short_url": "https://sho.rt/diwali" }      409 if the name is taken
+
+GET /b7Xk2            → 302 Found, Location: https://shop.example/…      (no login)
+GET /v1/links?limit=50&after=…        my links, with a cursor
+GET /v1/links/b7Xk2/clicks?by=day     clicks
+DELETE /v1/links/b7Xk2
+```
+
+Creating is limited to 100 an hour for each user. Without that, spammers would love us. The [idempotency key](/learn/system-design/idempotency) stops a double click from making two links.
+
+## The data
+
+```mermaid
+erDiagram
+  ACCOUNT ||--o{ LINK : owns
+  LINK ||--o{ CLICKS : counted
+  ACCOUNT {
+    bigint id PK
+    text email UK
+  }
+  LINK {
+    text code PK
+    text url
+    bigint account_id FK
+    timestamptz expires_at
+  }
+  CLICKS {
+    text code FK
+    date day
+    bigint count
+  }
+```
+
+```sql
+CREATE TABLE link (
+  code       text PRIMARY KEY,
+  url        text NOT NULL CHECK (length(url) <= 2048),
+  account_id bigint NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz
+);
+CREATE INDEX link_by_account ON link (account_id, created_at DESC);
+```
+
+One question matters: "code to address". That's a pure key lookup. **PostgreSQL** will do for years, with a standby. Later, a key-value store or [sharding](/learn/system-design/sharding) by `hash(code)` fits perfectly, because no question ever needs two codes together. Each shard has two replicas.
+
+## The big picture
+
+First, the simplest thing that works:
+
+```mermaid
+flowchart TD
+  B[Browser] --> A[App]
+  A --> D[(Links)]
+```
+
+It would carry the first million links without any trouble. For our numbers, it becomes this:
+
+```mermaid Opening is the thick path on the left. Creating and counting stay out of its way.
+flowchart TD
+  B[Browser] --> E[CDN edge]
+  E --> L[Load balancer]
+  L --> R[Redirect service]
+  L --> W[Link service]
+  R --> C[(Redis)]
+  C -->|miss| D[(Links, sharded)]
+  W --> D
+  W --> N[Code maker]
+  R -.->|click| Q[Kafka]
+  Q --> S[Counter]
+  S --> K[(Clicks)]
+  class R look
+```
+
+- **Redirect service**: small, stateless, does nothing but look up and send on.
+- **Redis**: the popular codes. Most requests end here.
+- **Link service**: checks, creates, deletes. If it's down, all existing links go on working.
+- **Code maker**: gives out unique numbers.
+- **Kafka and counter**: clicks are only thrown in and counted later. Opening never waits for it.
+
+## Inside
+
+```python
+import random
+import string
+
+LETTERS = string.digits + string.ascii_letters
+
+def encode(n):
+    out = ""
+    while n:
+        n, r = divmod(n, 62)
+        out = LETTERS[r] + out
+    return out or "0"
+
+class Taken(Exception):
+    pass
+
+class Links:
+    """The table. insert() fails if the code exists, like a primary key does."""
+    def __init__(self):
+        self.rows = {}
+    def insert(self, code, url, expires=None):
+        if code in self.rows:
+            raise Taken(code)
+        self.rows[code] = (url, expires)
+    def get(self, code):
+        return self.rows.get(code)
+
+class CodeMaker:
+    """Takes blocks of 1,000 numbers from one counter, and mixes them so that codes can't be guessed."""
+    SPACE, STEP = 62**7, 2_654_435_761              # STEP shares no factor with SPACE, so nothing repeats
+    def __init__(self, take_block):
+        self.take_block, self.left = take_block, iter(())
+    def next(self):
+        n = next(self.left, None)
+        if n is None:
+            start = self.take_block()
+            self.left = iter(range(start, start + 1000))
+            n = next(self.left)
+        return encode(n * self.STEP % self.SPACE).rjust(7, "0")
+
+class Shortener:
+    BAD = {"api", "v1", "admin", "login"}
+    def __init__(self, links, codes):
+        self.links, self.codes = links, codes
+    def create(self, url, alias=None):
+        if not url.startswith(("https://", "http://")) or len(url) > 2048:
+            raise ValueError("not a web address")
+        if alias:
+            if alias in self.BAD or not alias.isascii() or not alias.replace("-", "").isalnum():
+                raise ValueError("this name can't be used")
+            self.links.insert(alias, url)
+            return alias
+        code = self.codes.next()
+        self.links.insert(code, url)
+        return code
+    def open(self, code, now):
+        row = self.links.get(code)
+        if row is None or (row[1] is not None and row[1] <= now):
+            return 404, None
+        return 302, row[0]
+```
+
+## The hard parts
+
+### Where does the code come from?
+
+| Way | Good | Bad |
+|---|---|---|
+| Hash of the address, first 7 signs | No counter | Collisions, must be checked and repeated |
+| Random | Simple, can't be guessed | The fuller it gets, the more collisions. Each needs a check |
+| Counter, written with 62 signs | Never collides | `b7Xk2`, `b7Xk3`, `b7Xk4`: everyone can read along |
+| **Counter, then mixed** | Never collides, looks random | One place gives out blocks |
+
+We take the last. Multiplying by a number that has no factor in common with 62⁷ visits every value exactly once, in a jumbled order. It only hides the order from a casual look. It's no secret, so private things don't belong behind a short link.
+
+The counter gives out **blocks** of 1,000. With 100 new links a second, that's one request in ten seconds. If it's away for a few minutes, nobody notices.
+
+### 301 or 302?
+
+**301** means "moved for ever". Browsers remember it and next time go straight there. Less work for us, but we don't see the click, and we can never change the target again. **302** means "for now". Every click comes past us. We take 302 with `Cache-Control: private, max-age=60`: accurate enough, and a double click doesn't hit us twice.
+
+### The post that goes viral
+
+One code gets half of all requests. [A single Redis node](/learn/system-design/hot-partitions) would be overrun. So each redirect server keeps the 1,000 hottest codes in its own memory for a few seconds. That solves it.
+
+### Codes that don't exist
+
+Somebody tries all codes one after another. Every miss would go to the database. Remember "doesn't exist" for a minute, limit by address, and use a [Bloom filter](/learn/system-design/cache-failures) if it gets bad.
+
+### Abuse
+
+Short links hide where they lead, and fraudsters like that. Check each target against lists of dangerous sites when it's created **and** again later, because a site can turn bad afterwards. Never allow our own domain as a target, or there will be loops.
+
+## When it grows
+
+- **10 times (300,000 opened a second).** More redirect servers and Redis nodes. Let the CDN answer the popular ones directly. The database hardly notices.
+- **100 times.** 10,000 writes a second and 900 TB. Now the table has to be split by code. Clicks become the largest stream: count them in groups, and keep only sums.
+- **Several regions.** Links never change after they've been made (almost), so copies everywhere are easy. Each region's code maker gets **its own blocks**, so they never collide. A new link needs a second to reach the others: on a miss, ask the home region before you say 404.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database primary | No new links. Known ones work from the cache and replicas | Standby takes over |
+| Redis | Everything goes to the database, 30 times its usual load | Small cache in each server, a limit on parallel queries |
+| Kafka | Clicks can't be counted | Buffer briefly, then drop. **Never** hold up the redirect |
+| Code maker | Nothing for a while: every server has a block | Two of them, block in a small database |
+| Network between regions | New links from elsewhere are missing | Each region goes on by itself |
+| Redirect server crashes | One failed request | Others go on, the balancer notices |
+| Slow database | Requests pile up | 50 ms timeout, then an error page |
+| Sudden rush | More hits, same few codes | The more alike the requests are, the better caches work |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Code | Counter in blocks, mixed | Random with a check | No collision, no extra lookup | A small central part |
+| Store | PostgreSQL first | A key-value store right away | Simple, transactions, 100 writes are nothing | Moving later |
+| Redirect | 302 | 301 | Clicks visible, target can change | More requests |
+| Counting | Kafka, later | `UPDATE … + 1` when opening | Opening stays fast, no hot row | A minute behind |
+| Services | Reading and writing apart | One app | Opening survives when creating is broken | Two deploys |
+
+## The final design
+
+```mermaid What it comes down to: a very short way for reading.
+flowchart TD
+  B[Browser] --> E[CDN]
+  E --> R[Redirect service, own hot cache]
+  R --> C[(Redis)]
+  C -->|miss| D[(Links: shards with replicas)]
+  W[Link service] --> D
+  R -.-> Q[Kafka] -.-> K[(Clicks a day)]
+  class R done
+```
+
+It fits because the goals were lopsided: opening must always work and be fast, creating may take longer, counting may be late. Every part that isn't needed for opening has been moved out of its way.
+
+<Note kind="trap" title="Common mistake: too much for the first day">
+For 100 links a second and a million links, one app, one PostgreSQL and a CDN are the **right** answer. In an interview, say so first, and then show what changes when the numbers grow.
+</Note>
+
+## Interview questions
+
+<Check q="Two people shorten the same address. Same code or different ones?">
+Different. Each has their own statistics, expiry and right to delete. Reusing one code would need a search by address for every new link, and saves almost nothing.
+</Check>
+<Check q="How many places does the code need for 18 billion links?">
+62⁶ is 57 billion, so 6 would be enough, about a third full. With random codes, every third try would then collide. 7 places give room, and guessing gets harder.
+</Check>
+<Check q="How would you delete a link everywhere within a minute?">
+Mark it in the database, delete it from Redis, and keep all copies with a lifetime of at most a minute: hot cache, CDN, browser. With a tag purge at the CDN it's faster.
+</Check>
+
+## Try it yourself
+
+1. Make 100,000 codes with `CodeMaker` and check that all differ. Then set `STEP` to 62 and look what happens.
+2. Build it with FastAPI and SQLite in an evening. Measure the redirects with a load tool, then add a cache and measure again.

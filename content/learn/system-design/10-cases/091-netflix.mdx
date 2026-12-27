@@ -1,0 +1,252 @@
+---
+title: Design Netflix
+summary: A few thousand films, hundreds of millions of viewers, and a CDN that knows tonight what will be watched tomorrow.
+goals: ["Use knowledge of the catalogue to fill caches beforehand", "Send each viewer to the best server", "Keep the play button working when everything around it fails"]
+needs: [video-streaming, high-availability, multi-region, circuit-breakers]
+cover: { viz: network/edge, step: 3 }
+checked: 2026-12-28
+takeaways: ["If you know what will be watched, bring it close at night, when the lines are empty.", "Separate choosing (many services) from playing (few, very solid ones).", "Playing goes on even if the whole rest is down."]
+related: [video-streaming, high-availability, recovery-and-chaos, multi-region]
+sources: [["Netflix Open Connect Overview (PDF)", "https://openconnect.netflix.com/Open-Connect-Overview.pdf"], ["APNIC: Netflix content distribution through Open Connect", "https://blog.apnic.net/2018/06/20/netflix-content-distribution-through-open-connect/"], ["Netflix: How Netflix works with ISPs", "https://about.netflix.com/en/news/how-netflix-works-with-isps-around-the-globe-to-deliver-a-great-viewing-experience"], ["Netflix Technology Blog: Active-Active for Multi-Regional Resiliency", "https://netflixtechblog.com/active-active-for-multi-regional-resiliency-c47719f6685b"], ["Netflix Technology Blog: Per-Title Encode Optimization", "https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2"]]
+---
+Netflix has published a lot about its delivery. Where we use that, there's a link. Everything else is our own design.
+
+## What are we building?
+
+A film library with a subscription. **Key uses:** sign in, get suggestions, play, go on at the same place on another device, download for the plane.
+
+How is it different from [YouTube](/learn/system-design/video-streaming)? The catalogue is **small and known**. Nobody uploads at random. That changes the whole design: you can prepare everything.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Play | Start within 2 s, 99.99% of attempts |
+| Best picture the line allows | Up to 4K |
+| Go on where you stopped | On every device, a few seconds exact |
+| Suggest | Personal. If necessary, not |
+| Limit parallel streams | By plan. In doubt, let them watch |
+| Protect films | Encrypted, keys only for a valid account |
+
+The order is clear: **playing** comes before everything else.
+
+## The numbers
+
+<Estimate ask={[["users", "Subscribers' households", "300M"], ["hours", "Hours a day for each", "2"], ["share", "Share of a day's viewing in the evening's top hour", "0.12"], ["rate", "Average stream, bytes a second", "625 KB", "bytes"], ["titles", "Hours of film in the catalogue", "50K"], ["ver", "An hour in all versions", "20 GB", "bytes"], ["box", "What a cache box can send, a second", "12 GB", "bytes"]]} work={[["at", "Watching at the same time, in the top hour", "users * hours * share"], ["out", "Going out then", "at * rate", "bytes a second"], ["boxes", "Boxes needed for that", "out / box"], ["cat", "The whole catalogue", "titles * ver", "bytes"]]} />
+
+**What it tells us:** 45 TB a second in the evening, impossible from a few data centres. But the whole catalogue is only **1 PB**. A few cupboards hold it, and the most popular tenth fits on one machine. So: put machines **everywhere**, close to the viewers.
+
+## The API
+
+```http
+POST /v1/play        { "title": 70143836, "device": "tv-8812", "formats": ["av1", "h264"] }
+200  { "session": "s77",
+       "license": "https://…",
+       "servers": ["https://a.isp1.example/…", "https://b.isp1.example/…", "https://c.ix.example/…"],
+       "resume_at": 1312 }
+
+POST /v1/sessions/s77/progress   { "at": 1330, "n": 18 }     every 30 s, n rises
+GET  /v1/home                    rows with suggestions
+```
+
+`servers` is a **list**. If the first fails, the player takes the second without asking us.
+
+## The data
+
+```mermaid
+erDiagram
+  ACCOUNT ||--o{ PROFILE : has
+  PROFILE ||--o{ PROGRESS : watches
+  TITLE ||--o{ PROGRESS : "is at"
+  TITLE ||--o{ FILES : "exists as"
+  ACCOUNT {
+    bigint id PK
+    text plan
+    text home_region
+  }
+  PROFILE {
+    bigint id PK
+    bigint account_id FK
+  }
+  PROGRESS {
+    bigint profile_id PK
+    bigint title_id PK
+    int at_second
+    bigint n
+  }
+  TITLE {
+    bigint id PK
+    text name
+  }
+  FILES {
+    bigint title_id FK
+    text format
+    int kbit
+    text key
+  }
+```
+
+| Data | Kind | Why |
+|---|---|---|
+| Account, plan, payment | Relational | Money, rules |
+| Progress | [Wide-column](/learn/system-design/sql-or-nosql), key `profile_id` | 2.4 million writes a second (72 million viewers, every 30 s), one simple question, copies in all regions |
+| Catalogue | Small. Completely in the memory of each server | Changes once an hour |
+| Suggestions | Calculated beforehand, by profile | Reading is one lookup |
+
+Several devices write progress. The higher `n` wins, so a late report doesn't throw you back.
+
+## The big picture
+
+```mermaid Two halves. The right one carries 99.9 percent of the bytes and hardly any logic.
+flowchart TD
+  T[Player] -->|what to watch, play| C[Control: services in the cloud]
+  T -->|the film| B[Cache boxes at the internet provider]
+  C -->|list of boxes| T
+  class B done
+```
+
+```mermaid The full version. Playing needs only the coloured parts.
+flowchart TD
+  T[Player] --> G[Gateway]
+  G --> H[Home page]
+  G --> P[Play service]
+  P --> A[(Accounts)]
+  P --> L[License service]
+  P --> S[Steering]
+  S --> M[(State of boxes)]
+  T --> B1[Box at the provider]
+  B1 -.->|not there| B2[Box at the exchange]
+  B2 -.-> O[(Storage)]
+  N[Night planner] -.-> B1
+  class P,L,S,B1 look
+```
+
+That's how Netflix describes it too: the apps and the decision run in the cloud, the films come from its own boxes, which it [gives to internet providers for free](https://openconnect.netflix.com/Open-Connect-Overview.pdf) or places at exchange points. The playback services hand the device the addresses of suitable boxes.
+
+## Inside
+
+```python
+def steer(boxes, title, network, limit=0.9, count=3):
+    """Which boxes should this viewer try, best first? boxes: list of dicts."""
+    good = [b for b in boxes if b["up"] and title in b["titles"] and b["load"] < limit]
+    def rank(b):
+        near = 0 if network in b["networks"] else 1         # inside the viewer's own provider is best
+        return near, b["load"]
+    return [b["name"] for b in sorted(good, key=rank)[:count]]
+
+def plan_fill(demand, sizes, space):
+    """At night: which titles go onto this box? The most hours of viewing for each GB first."""
+    chosen, left = [], space
+    for title in sorted(demand, key=lambda t: demand[t] / sizes[t], reverse=True):
+        if sizes[title] <= left:
+            chosen.append(title)
+            left -= sizes[title]
+    return chosen
+
+class Progress:
+    """The newest report wins, even if an older one arrives later or twice."""
+    def __init__(self):
+        self.rows = {}
+    def report(self, profile, title, n, second):
+        if n > self.rows.get((profile, title), (0, 0))[0]:
+            self.rows[profile, title] = (n, second)
+    def resume(self, profile, title):
+        return self.rows.get((profile, title), (0, 0))[1]
+```
+
+`plan_fill` is a [greedy](/learn/dsa/greedy) solution of the knapsack problem. Not perfect, but with a thousand titles of similar size it's close enough.
+
+## The hard parts
+
+### Filling at night
+
+An ordinary CDN waits until somebody asks, and then fetches. We know that a new series starts on Friday, and what's popular in Pune. So a planner decides each day which files go onto which box, and they travel in the hours when the providers' lines are nearly empty. Netflix [does it this way](https://blog.apnic.net/2018/06/20/netflix-content-distribution-through-open-connect/). In the evening, almost nothing has to come from afar.
+
+Boxes also fill each other: one box in the building fetches the file, and the others copy it from there.
+
+### Choosing the box
+
+First: which are possible? In the viewer's own network, then at the exchange point, then further away. Then: which are healthy, have the title, and aren't full? The player gets three and measures for itself. If the first gets slow, it changes over in the middle of the film, and you see nothing of it.
+
+### The right number of versions
+
+An animated film with flat colours looks perfect at a third of the data that an action film in the rain needs. So don't use the same quality ladder for all, but calculate the best one [for each title](https://netflixtechblog.com/per-title-encode-optimization-7e99442b62a2). It's expensive, and pays off, since each title is watched millions of times.
+
+### Playing must always work
+
+What's really needed for playing? Is the account valid? Where's the box? The key for the film. All else may be missing:
+
+| What's down | What we do |
+|---|---|
+| Suggestions | Popular titles in the country, from the cache |
+| Progress | Start at the beginning, and save it later |
+| Limit on parallel streams | Let them watch |
+| Account service | Trust the signed pass on the device, valid for a day |
+
+Every one of these fallbacks is [tried out regularly](/learn/system-design/recovery-and-chaos), by switching things off on purpose. Netflix became famous for that.
+
+## When it grows
+
+- **10 times.** More boxes. The control part grows with the number of **clicks**, not of bytes, and is easy.
+- **100 times.** More than people have evenings. More realistic: live sport. 60 million want the same second of the same game, nothing can be filled beforehand, and all press "play" at once. That's a different design: the boxes fetch each piece once and hand it out, and log-ins have to be spread over minutes.
+- **Several regions.** Netflix has described running in [several regions at the same time](https://netflixtechblog.com/active-active-for-multi-regional-resiliency-c47719f6685b), each able to take over from another. Progress is copied everywhere, and the higher number wins. No conflict does any harm here.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Account database | No new subscriptions | Signed passes on the devices |
+| Cache for the home page | It gets slower | Limit, then the general page |
+| Kafka | Progress arrives late | Players collect and send it again |
+| A box | Some streams stall for a moment | The player takes the second address |
+| All boxes at a provider | Everything comes from the exchange point | Lower quality for all there |
+| Cloud region | No clicks there | Send users to the next region |
+| Slow license service | Play hangs | Keys fetched in advance for likely titles |
+| Friday, new season | Many starts at once | Filled for days, starts spread by region and midnight |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Delivery | Own boxes at the providers | A rented CDN | 45 TB a second, known catalogue | Building hardware, talks with providers |
+| Filling | Planned, at night | When asked for | Lines are free, no first-viewer delay | A forecast that can be wrong |
+| Choice of box | Our service, with a list | DNS only | Knows load and content, reacts at once | A service that must always be there |
+| Progress | Copied everywhere, higher number wins | One home | Always fast, conflicts do no harm | Perhaps some seconds off |
+| Versions | For each title | The same for all | A fifth less traffic | Ten times the calculating |
+
+At the size of a start-up, all this would be wrong. Rent a CDN, and only calculate again above some Tbit a second.
+
+## The final design
+
+```mermaid The film never passes through the cloud. Only decisions do.
+flowchart TD
+  T[Player] -->|1. play| P[Play service]
+  P -->|2. three addresses, a key| T
+  T -->|3. pieces| B[Box in the viewer's own network]
+  N[Night planner] -.-> B
+  P --> D[(Account, progress)]
+  class B done
+```
+
+It fits because we know the catalogue. That turns the hardest problem (enormous traffic in the evening) into an easy one (copying files at night).
+
+<Note kind="trap" title="Common mistake: treating it like YouTube">
+In interviews, many begin with uploading and converting for millions of creators. Here a few films come in each day. Ask first: "Who brings the content, and how much?" The answer decides which half of the system is interesting.
+</Note>
+
+## Interview questions
+
+<Check q="Why build your own CDN?">
+Because the traffic is enormous, predictable and made up of few files. With your own boxes you decide what's where, you fill them at quiet times, and you save the providers traffic, so they let you in. For small services it never pays.
+</Check>
+<Check q="How do you stop five households from sharing an account?">
+Count active sessions by account, with a heartbeat that expires. In doubt (counter down), allow it. Recognising households is a question of devices and networks over weeks, and belongs in a separate, slow evaluation, not in the play button.
+</Check>
+<Check q="Two devices report progress at the same time. Which counts?">
+The one with the higher number, and the number rises with every report. If two devices really watch at the same time, either is as good as the other. Nobody is harmed by 30 seconds.
+</Check>
+
+## Try it yourself
+
+1. Give `steer` two boxes in the viewer's network and one outside. Fill the first up to 95%, and switch off the second.
+2. Use `plan_fill` with ten titles and space for four. Is there a better choice than the greedy one?

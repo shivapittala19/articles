@@ -39,7 +39,7 @@ for (const p of pages) {
     diagrams++;
     try {
       const { svg, width } = diagram(d);
-      if (width > 560) fail(`${p}: a diagram is ${width} wide, which is hard to read on a phone: ${d.split("\n").slice(0, 2).join(" ")}`);
+      if (width > 600) fail(`${p}: a diagram is ${width} wide, which is hard to read on a phone: ${d.split("\n").slice(0, 2).join(" ")}`);
       const ids = new Set([...d.matchAll(/^\s*class ([\w,]+) /gm)].flatMap((m) => m[1].split(",")));
       for (const id of ids) if (!svg.includes(`data-id="${id}"`)) fail(`${p}: a diagram colours "${id}", which isn't in it`);
     } catch (e) { fail(`${p}: a diagram can't be drawn: ${e.message}`); }

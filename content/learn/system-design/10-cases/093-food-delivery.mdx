@@ -1,0 +1,254 @@
+---
+title: Design a food delivery platform
+summary: Three parties who can't see each other, food that gets cold, and a dinner time that everyone shares.
+goals: ["Coordinate customer, restaurant and rider through one order", "Predict times and decide when to call the rider", "Survive an evening in which everything happens between 8 and 9"]
+needs: [ride-hailing, distributed-transactions, event-driven, search-indexes]
+cover: { viz: flows/nearby, step: 2 }
+checked: 2026-12-28
+takeaways: ["The order is a state machine, and the only thing all three believe.", "Call the rider so that he arrives when the food is ready. That's a question of prediction.", "If a restaurant is too busy, tell customers before they order, not after."]
+related: [ride-hailing, e-commerce, notifications, search-engine]
+sources: [["Uber: H3", "https://www.uber.com/blog/h3/"], ["Chris Richardson: Pattern: Saga", "https://microservices.io/patterns/data/saga.html"], ["Google OR-Tools: Vehicle routing", "https://developers.google.com/optimization/routing"]]
+---
+## What are we building?
+
+Ravi is hungry. He sees restaurants that deliver to him, orders, pays, and follows his meal. **Key uses:** find restaurants, menu, order, accept in the kitchen, bring, follow, refund.
+
+The special thing: **three parties**. The customer wants it quickly. The kitchen wants even work. The rider wants to earn and not to wait. Every decision changes something for all three.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Find restaurants that can deliver now | Within 300 ms |
+| Lose no paid order | Always |
+| Tell the kitchen | 5 s, with an alarm if nobody reacts |
+| Predict the time | 80% within ±5 minutes |
+| Carry the dinner peak | 10 times the average |
+| Show sold-out dishes | A minute behind is fine, and it's checked when ordering |
+
+## The numbers
+
+<Estimate ask={[["orders", "Orders a day", "3M"], ["peakshare", "Share in the top hour", "0.2"], ["looks", "Pages viewed for each order", "30"], ["riders", "Riders on the road at the peak", "300K"], ["every", "Seconds between two positions", "5"], ["size", "An order with everything around it", "5 KB", "bytes"]]} work={[["hour", "Orders in the top hour", "orders * peakshare"], ["ops", "Orders a second then", "hour / 3600", "a second"], ["rps", "Pages a second then", "ops * looks", "a second"], ["pos", "Positions a second", "riders / every", "a second"], ["store", "New data a year", "orders * size * 365", "bytes"]]} />
+
+**What it tells us:** the numbers are **small**. 170 orders a second fit in one database. The difficulty isn't size, but coordination, and that 20% of the day fall into one hour.
+
+## The API
+
+```http
+GET  /v1/restaurants?lat=12.97&lng=77.59&q=dosa&after=…     only those that are open and deliver there
+GET  /v1/restaurants/88/menu                                ETag, a minute in the cache
+POST /v1/orders            Idempotency-Key: …
+     { "restaurant": 88, "items": [{"dish": 5, "count": 2}], "address": 3, "seen_total": 45000 }
+201  { "id": "o71", "state": "paid", "ready_by": "20:31", "at_door": "20:48" }
+409  { "type": "price-changed", "total": 47000 }
+
+POST /v1/kitchen/orders/o71/accept    { "minutes": 18 }
+POST /v1/riders/offers/f9/accept
+```
+
+`seen_total` is what the customer **saw**. If it no longer fits, we ask, rather than charging something else.
+
+## The data
+
+```mermaid
+erDiagram
+  RESTAURANT ||--o{ DISH : offers
+  CUSTOMER ||--o{ ORDERS : places
+  RESTAURANT ||--o{ ORDERS : cooks
+  ORDERS ||--|{ LINE : has
+  ORDERS ||--o| DELIVERY : "is brought by"
+  RESTAURANT {
+    bigint id PK
+    text cell
+    bool open
+    int busy
+  }
+  DISH {
+    bigint id PK
+    int paise
+    bool available
+  }
+  CUSTOMER {
+    bigint id PK
+  }
+  ORDERS {
+    bigint id PK
+    text state
+    int version
+    int total
+  }
+  LINE {
+    bigint order_id FK
+    text name
+    int paise_each
+  }
+  DELIVERY {
+    bigint order_id PK
+    bigint rider_id FK
+    text state
+  }
+```
+
+PostgreSQL, sharded by **city**, two replicas. The lines hold name and price [as they were](/learn/system-design/data-modelling). Orders are partitioned by month, and old ones go to the archive. An index `(restaurant_id, state)` for the kitchen's screen. Searching runs on a [search engine](/learn/system-design/search-indexes) that's fed by events.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  C[Customer] --> O[Orders]
+  O --> K[Kitchen tablet]
+  O --> R[Rider]
+  O --> D[(Database)]
+```
+
+```mermaid The order service leads. Everyone else reports to it or listens to it.
+flowchart TD
+  C[Customer] --> G[Gateway]
+  G --> S[Search and menu]
+  S --> I[(Search index)]
+  G --> O[Order service, conductor]
+  O --> P[Payment]
+  O --> K[Kitchen]
+  O --> D[Dispatch]
+  O --> DB[(Orders)]
+  D --> L[(Riders)]
+  D --> E[Times]
+  DB -.->|outbox| Q[Kafka]
+  class O look
+```
+
+From Kafka, notifications, the search index and the analysis get their news. **Dispatch** looks for riders in cells, and **Times** predicts minutes.
+
+It's a [saga with a conductor](/learn/system-design/distributed-transactions). With three parties, money, and time limits at each step, someone has to have the whole in view.
+
+## Inside
+
+```python
+class Order:
+    STEPS = {
+        "paid":      {"accepted": "kitchen", "refused": "kitchen", "timed out": "clock"},
+        "accepted":  {"ready": "kitchen", "cancelled": "support"},
+        "ready":     {"picked up": "rider"},
+        "picked up": {"delivered": "rider", "lost": "support"},
+    }
+    REFUND = {"refused": 1.0, "timed out": 1.0, "cancelled": 1.0, "lost": 1.0}
+
+    def __init__(self, total):
+        self.total, self.state, self.history, self.refund = total, "paid", [], 0
+    def move(self, to, by):
+        """Each step may only be made by the one it belongs to."""
+        if to == self.state:
+            return True                                          # reported twice
+        if self.STEPS.get(self.state, {}).get(to) != by:
+            return False
+        self.history.append((self.state, to, by))
+        self.state = to
+        self.refund = round(self.total * self.REFUND.get(to, 0))
+        return True
+
+def call_rider_at(now, food_ready, ride_to_restaurant, spread):
+    """Minutes. Arrive when it's ready. The less certain the kitchen, the later we come."""
+    return max(now, food_ready + 0.3 * spread - ride_to_restaurant)
+
+def kitchen_minutes(dishes, waiting_orders, usual, per_waiting=2.5):
+    """A first guess: the slowest dish, plus the queue in front of it."""
+    return max(usual[d] for d in dishes) + per_waiting * waiting_orders
+
+def may_order(waiting_orders, most, kitchen_silent_minutes):
+    """Take a restaurant off the list before customers are disappointed."""
+    return waiting_orders < most and kitchen_silent_minutes < 5
+```
+
+## The hard parts
+
+### When do we call the rider?
+
+Straight away? He stands in the kitchen for 15 minutes, earns nothing and blocks the counter. When it's ready? The food gets cold while he's coming.
+
+So we need two predictions: **when is it ready** (dishes, how many orders are waiting, this kitchen at this hour) and **how long does he take**. Start with simple averages for each restaurant and hour. They're surprisingly good. Later a model learns from what really happened. And since kitchens rarely press "ready", the best signal is when riders have left.
+
+### Two orders on one trip
+
+Two dishes from the same street to the same area save a ride. But the second customer waits longer. The rule: only if **nobody** gets more than, say, 6 minutes later than promised. Finding the best way to share out all open orders among all riders every 30 seconds is a known, hard problem (vehicle routing). Good approximations in 2 seconds are enough.
+
+### The kitchen says nothing
+
+The tablet is off, the Wi-Fi is down, everyone has their hands in the dough. After 90 seconds without an answer it gets louder, after 3 minutes a computer rings the restaurant, after 6 the order is cancelled and refunded. After two such orders, the restaurant disappears from the list until somebody reacts.
+
+These limits need a **reliable alarm clock**, not a `sleep` in the program. We store "check order o71 at 20:19" [in a table](/learn/system-design/queues-or-streams), in the same transaction as the order.
+
+### 8 p.m.
+
+Demand can't be moved, but it can be steered:
+
+- Show **honest times**. "55 minutes" sends some people somewhere else.
+- **Busy** kitchens go further down, or get a smaller area.
+- Expensive functions off: no personal suggestions, [cached lists](/learn/system-design/high-availability) for each cell.
+- Capacity prepared at 7 p.m., because the peak is known. Don't wait for autoscaling.
+
+### Payment
+
+At the order, the amount is only **authorised**. It's captured when the kitchen accepts. If it refuses, nothing was charged, and nobody waits five days for a refund. See [payments](/learn/system-design/payment-gateway).
+
+## When it grows
+
+- **10 times.** Shards by city. The largest cities get their own.
+- **100 times.** Dispatch gets hard: solve by area and let the edges overlap.
+- **Several regions.** Like [rides](/learn/system-design/ride-hailing): each city has one home. Dinner in Delhi doesn't depend on a data centre in Singapore.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Order database | No new orders in this city | Standby. Tablets and riders keep the last state |
+| Cache or search | No list | A simple list for each cell, made every 5 minutes |
+| Kafka | Notifications come late | Outbox. The conductor doesn't need it |
+| Dispatch | Nobody comes | Simple rule: the nearest free rider |
+| Prediction | | Averages by restaurant and hour |
+| Payment is slow | People press twice | Idempotency key, "we're checking" |
+| Kitchen offline | Order hangs | Limits and a call |
+| Rain at 8 p.m. | Twice the orders, half the riders | Longer times, higher pay, smaller areas |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Process | Conductor | Only events | Time limits and money in one place | One service that everything needs |
+| Database | PostgreSQL by city | NoSQL | Few, valuable orders with strict rules | Moving when a city gets too big |
+| Riders | In memory, in cells | In the database | Like rides: worthless after seconds | Nothing |
+| Calling the rider | By prediction | At once | He doesn't wait, food stays warm | Sometimes wrong |
+| Search | Own index | SQL | Distance, text, open, rating, all together | Up to a minute old |
+
+## The final design
+
+```mermaid One order, one truth, three views of it.
+flowchart TD
+  O[Order: state and version] --> C[Customer: 20:48 at the door]
+  O --> K[Kitchen: start now]
+  O --> R[Rider: be there at 20:31]
+  P[Predictions] --> O
+  class O done
+```
+
+It fits because the amounts are small and mistakes are expensive. So one solid database with a clear state for each order, and all the cleverness (predictions, routes, suggestions) sits around it. If it's missing, food still arrives.
+
+<Note kind="trap" title="Common mistake: letting everybody set the state">
+Tablet, rider app and support all write `status`. At 20:40 the order goes from "delivered" back to "cooking", because the tablet had a queue of old messages. One place decides, checks who may make which step, and ignores what no longer fits.
+</Note>
+
+## Interview questions
+
+<Check q="A dish has sold out, but the menu still shows it. What happens?">
+The menu may be a minute old. When ordering, we check in the database. If it's gone: a 409 with a clear message, before anything is charged. If only the kitchen notices, it refuses or offers something else, and the authorisation is released.
+</Check>
+<Check q="The rider presses 'delivered' without a connection. What does the customer see?">
+"On its way" for a while. The app stores the step with its time and sends it later. The server takes the time from the phone, checks if it's plausible, and moves the state. Until then the arrival time shown simply isn't updated.
+</Check>
+<Check q="How do you show the rider on the map without killing the battery?">
+Every 5 seconds, only while an order is running. Between two points the app moves the symbol by itself along the road. That looks smooth and costs nothing.
+</Check>
+
+## Try it yourself
+
+1. Let the kitchen try `picked up`, then the rider `accepted`. Then go through a complete order.
+2. Work out when to call the rider: food ready in 18 minutes, ride 7 minutes, kitchen uncertain by 5. And if he's 25 minutes away?

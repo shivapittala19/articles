@@ -1,0 +1,262 @@
+---
+title: Design Instagram
+summary: Uploading, processing and showing photos to hundreds of millions of people.
+goals: ["Build an upload path that never touches your app servers", "Choose sizes and formats that save most of the traffic", "Count likes on a post that the whole world is looking at"]
+needs: [feeds, object-storage-inside, http-and-cdn-caching, estimation]
+cover: { viz: stores/upload, step: 4 }
+checked: 2026-12-28
+takeaways: ["Pictures and facts about pictures are two different systems.", "Process once after uploading, then serve millions of times from a CDN.", "The number of likes may be a moment old. Whether YOU have liked it may not."]
+related: [news-feed, feeds, hot-partitions, unique-ids]
+sources: [["Sharding & IDs at Instagram", "https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c"], ["Facebook: Finding a needle in Haystack", "https://www.usenix.org/conference/osdi10/finding-needle-haystack-facebooks-photo-storage"], ["TAO: Facebook's Distributed Data Store for the Social Graph", "https://www.usenix.org/conference/atc13/technical-sessions/presentation/bronson"], ["web.dev: Serve images in modern formats", "https://web.dev/articles/choose-the-right-image-format"]]
+---
+Our own design at this size. Published facts have a link.
+
+## What are we building?
+
+Take a picture, add a sentence, post. Followers see it, like it, comment. **Key uses:** upload, view a profile, scroll the feed, like and comment. How the feed itself is made is in [feeds](/learn/system-design/feeds) and [the news feed case](/learn/system-design/news-feed). Here we look at the pictures, the graph and the likes.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Upload photos up to 20 MB | Works on bad networks, visible to followers within 10 s |
+| Show pictures | First one within 1 s on a mid-range phone |
+| Like, comment, follow | Own action visible at once |
+| Keep pictures | Never lost: at least 11 nines |
+| Respect private accounts | Immediately, everywhere |
+
+Consistency: the number of likes may be ten seconds old. A block must work **now**.
+
+## The numbers
+
+<Estimate ask={[["users", "People a day", "500M"], ["views", "Pictures each one sees", "100"], ["posts", "Posts for each person", "0.2"], ["orig", "Original, after shrinking on the phone", "2 MB", "bytes"], ["sizes", "All smaller versions together", "500 KB", "bytes"], ["shown", "Size of a shown picture", "100 KB", "bytes"]]} work={[["up", "Uploads a second", "users * posts / 100000", "a second"], ["store", "New storage a day", "users * posts * (orig + sizes)", "bytes"], ["year", "In a year, with 1.5 times for safety", "store * 365 * 1.5", "bytes"], ["seen", "Pictures shown a second", "users * views / 100000", "a second"], ["out", "Traffic going out", "seen * shown", "bytes a second"], ["origin", "Of that, 5% from our own storage", "out * 0.05", "bytes a second"]]} />
+
+**What it tells us:** 50 GB **a second** go out. That's a CDN matter, not a server matter. 137 PB a year means object storage with [erasure coding](/learn/system-design/object-storage-inside), and old originals in cold storage. Only 1,000 uploads a second: the writing of **facts** is harmless.
+
+## The API
+
+```http
+POST /v1/uploads            { "type": "image/jpeg", "bytes": 2100344 }
+201  { "upload_id": "u91", "put_to": "https://storage…signed", "expires": 600 }
+
+POST /v1/posts              Idempotency-Key: …
+     { "upload_id": "u91", "text": "Hampi" }        → 202 { "id": "7211…", "state": "processing" }
+
+GET  /v1/users/9/posts?after=…&limit=30
+PUT  /v1/posts/7211/like    204       PUT, so a double tap does no harm
+DELETE /v1/posts/7211/like  204
+```
+
+Picture addresses in answers point to the CDN and contain the size: `cdn…/7211/1080.avif`. Limits: 60 likes a minute, 25 posts a day.
+
+## The data
+
+```mermaid
+erDiagram
+  USERS ||--o{ POST : makes
+  USERS ||--o{ FOLLOW : follows
+  POST ||--o{ LIKES : gets
+  POST ||--o{ REMARK : gets
+  USERS {
+    bigint id PK
+    bool private
+  }
+  POST {
+    bigint id PK
+    bigint user_id FK
+    text media_key
+    text state
+  }
+  FOLLOW {
+    bigint who PK
+    bigint whom PK
+  }
+  LIKES {
+    bigint post_id PK
+    bigint user_id PK
+  }
+  REMARK {
+    bigint id PK
+    bigint post_id FK
+    text body
+  }
+```
+
+```sql
+CREATE TABLE likes (
+  post_id bigint, user_id bigint, at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (post_id, user_id)               -- nobody likes twice
+);
+CREATE INDEX posts_of_user ON post (user_id, id DESC);
+```
+
+Relational and **sharded by user**: a profile is then one shard. Instagram itself [described](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c) running PostgreSQL with thousands of logical shards, and ids that contain time and shard. We do the same: the id sorts by time and says where the row lives. Each shard has two replicas.
+
+`FOLLOW` is stored **twice**: "whom do I follow" by `who`, and "who follows me" by `whom`. One question each, one shard each. The second copy follows through an [outbox](/learn/system-design/outbox-and-cdc).
+
+## The big picture
+
+```mermaid
+flowchart TD
+  P[Phone] --> A[App]
+  A --> D[(Posts)]
+  P -->|picture| S[(Object storage)]
+```
+
+```mermaid The path of a picture on the left, the path of facts on the right.
+flowchart TD
+  P[Phone] -->|signed address| S[(Originals)]
+  S --> Q[Queue]
+  Q --> W[Picture workers]
+  W --> V[(Versions)]
+  V --> C[CDN]
+  C --> P
+  P --> G[API gateway]
+  G --> A[Post, like, follow services]
+  A --> D[(PostgreSQL shards)]
+  A --> K[(Redis)]
+  W -->|ready| A
+  A --> E[Kafka] --> F[Feed, search, notifications]
+  class C look
+```
+
+- **Originals** are written once and hardly ever read again.
+- **Workers** make the versions, look for forbidden content, and report "ready".
+- **CDN** serves 95% of all pictures.
+- **Redis** holds counters, hot posts and "have I liked this?".
+
+## Inside
+
+```python
+import random
+
+class Likes:
+    """The row is the truth. The count is split into parts, so that a star's post has no hot row."""
+    def __init__(self, parts=8, seed=1):
+        self.rows, self.count, self.parts, self.rng = set(), {}, parts, random.Random(seed)
+    def _add(self, post, n):
+        k = (post, self.rng.randrange(self.parts))
+        self.count[k] = self.count.get(k, 0) + n
+    def like(self, post, user):
+        if (post, user) in self.rows:
+            return False
+        self.rows.add((post, user))
+        self._add(post, 1)
+        return True
+    def unlike(self, post, user):
+        if (post, user) not in self.rows:
+            return False
+        self.rows.remove((post, user))
+        self._add(post, -1)
+        return True
+    def total(self, post):
+        return sum(self.count.get((post, p), 0) for p in range(self.parts))
+
+def versions(width, height, wanted=(150, 320, 640, 1080)):
+    """Never make a picture larger than the original. Heights keep the proportions."""
+    return [(w, round(height * w / width)) for w in wanted if w <= width] or [(width, height)]
+
+def may_see(viewer, owner, private, follows, blocked):
+    """Asked on every way to a picture: profile, feed, link, search."""
+    if (owner, viewer) in blocked:
+        return False
+    return viewer == owner or owner not in private or (viewer, owner) in follows
+```
+
+## The hard parts
+
+### Uploading on a train
+
+The phone makes the picture smaller first (12 megapixels become 2), and starts uploading while Asha is still typing her sentence. In parts, so that only the broken one is repeated. The app servers only give out [signed addresses](/learn/cloud/object-storage) and never see a byte. When she presses "post", the picture is usually there already.
+
+### Which versions?
+
+| | Width | For |
+|---|---|---|
+| Tiny blurred one, 30 bytes, inside the JSON | 20 | Shown at once, so nothing jumps |
+| Thumbnail | 150 | Profile grid |
+| Medium | 640 | Feed on small phones |
+| Large | 1080 | Feed on good phones |
+
+Each in a modern format (AVIF, WebP) and as JPEG for old devices. AVIF needs far less data than JPEG for the same impression, but takes longer to calculate. With 50 GB a second, every saved percent is a lot of money.
+
+Do we make all versions at once? The common ones, yes. The rare ones only when someone first asks for them, and then the CDN keeps them.
+
+### Likes on a famous post
+
+100,000 likes a second on one post. Three questions, three answers:
+
+- **Have I liked it?** One row for each pair. The own heart must be red **at once**, so the app shows it without waiting.
+- **How many?** [Split counters](/learn/system-design/hot-partitions), added up once a second and kept in the cache. "1.2 million" is exact enough.
+- **Who?** "Ravi and 1.2 million others". Look at whether one of my friends is among them, only among the newest few hundred.
+
+### Private accounts
+
+The picture is at the CDN, and whoever has the address could see it. So addresses of private pictures are **signed** and valid for an hour. The permission is checked when the address is given out. If Asha blocks someone, he gets no new addresses, and old ones expire. A CDN copy of an hour is the compromise, and we say so.
+
+### Suggestions
+
+"Pictures that might please you" is a [system of its own](/learn/system-design/feeds): it takes candidates from what similar people liked, and models sort them.
+
+## When it grows
+
+- **10 times.** More shards (they exist already as logical ones, so only move them). More workers. The CDN carries the rest.
+- **100 times.** Storage cost becomes the main topic: originals older than a year go to the archive, rare versions are deleted and made again when needed.
+- **Several regions.** Pictures never change, so copies are simple. Facts have a [home region](/learn/system-design/multi-region) for each user. Followers elsewhere read copies, a second behind.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| A PostgreSQL shard | A few percent of users can't post | Standby takes over. Others don't notice |
+| Redis | Counts and hearts get slow | Read from the database with a limit, show counts without exact numbers |
+| Queue or workers | New posts stay "processing" | The original is safe. Work is done later |
+| CDN | Everything goes to storage, 20 times the load | A second CDN provider, smaller versions for everybody |
+| Region cut off | Followers there see older posts | Posting goes on at home |
+| Content check is slow | Posts appear later | Show only to the author until it's done |
+| A post goes viral | Hot post in the cache | Copy in each app server for a second |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Upload | Straight to storage | Through the API | No server busy with bytes | Two steps, forgotten uploads to clean |
+| Processing | Later, by queue | During the request | Fast answer, safe to repeat | "Processing" for some seconds |
+| Facts | PostgreSQL, sharded | Cassandra | Unique likes, comments, rights, all in SQL | We run the shards |
+| Follow | Stored twice | One table | Both directions quick | Two copies to keep the same |
+| Count | Split, a second old | Count the rows | A million rows for each view? | Not exact |
+| Versions | Common ones at once | All on demand | First viewer doesn't wait | Some are never used |
+
+## The final design
+
+```mermaid Two worlds that touch only through a key: heavy bytes and light facts.
+flowchart TD
+  P[Phone] --> S[(Originals)] --> W[Workers] --> V[(Versions)] --> C[CDN] --> P
+  P --> A[Services] --> D[(Shards by user)]
+  A --> K[(Redis)]
+  A --> E[Kafka] --> F[Feed and others]
+  class C,D done
+```
+
+It fits because bytes and facts grow differently. 99.9% of the volume runs through storage and CDN, without a line of our own code on the way. And the facts stay small enough for a solid relational database.
+
+<Note kind="trap" title="Common mistake: pictures in the database">
+It works with a thousand. With a billion, backups take weeks, the memory of the database is full of pixels, and each picture shown costs a query. Store a **key**, and leave the bytes where bytes are cheap.
+</Note>
+
+## Interview questions
+
+<Check q="The upload worked, but the POST for the post never came. What remains?">
+A picture without a post. A cleaning job deletes uploads that haven't been used after a day. That's harmless. The other way round, a post without a picture, can't happen, since the post needs the finished upload.
+</Check>
+<Check q="How do you load a profile with 3,000 pictures quickly?">
+Load 30, with tiny previews inside the answer. The index `(user_id, id DESC)` gives them in order, a cursor fetches the next. Pictures only load when they come near the screen.
+</Check>
+<Check q="Asha deletes a photo. What has to happen?">
+Mark it as deleted at once, so that all checks refuse it. Purge the CDN by tag. Then, in the background, delete the versions, the original, likes, comments, search entries. Feeds hold only ids and skip it. Backups follow when they expire.
+</Check>
+
+## Try it yourself
+
+1. Let 1,000 users like a post, and 10 of them twice. Look at `total` and at the parts.
+2. Compare one of your photos as JPEG, WebP and AVIF at the same visible quality. Then put the sizes into the calculator.

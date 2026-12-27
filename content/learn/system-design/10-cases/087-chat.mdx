@@ -1,0 +1,279 @@
+---
+title: Design a chat app like WhatsApp
+summary: Billions of short messages that arrive in a moment, in the right order, even if the phone is off.
+goals: ["Deliver messages in real time and store them for those who are offline", "Keep order and avoid doubles", "Explain what the three ticks really mean"]
+needs: [realtime, idempotency, quorums, estimation]
+icon: bell
+checked: 2026-12-28
+takeaways: ["First store, then deliver. A connection is only a shortcut.", "Order is needed inside a chat, never between chats.", "The client gives each message an id, so repeating is harmless."]
+related: [realtime, notifications, hot-partitions, ordering-and-retries]
+sources: [["WhatsApp: 1 million is so 2011", "https://blog.whatsapp.com/1-million-is-so-2011"], ["WhatsApp Encryption Overview (white paper)", "https://www.whatsapp.com/security/WhatsApp-Security-Whitepaper.pdf"], ["How Discord stores trillions of messages", "https://discord.com/blog/how-discord-stores-trillions-of-messages"], ["The Signal protocol: Double Ratchet", "https://signal.org/docs/specifications/doubleratchet/"]]
+---
+This is our own design for a chat of this size. Where something is known about WhatsApp or Discord, there's a link.
+
+## What are we building?
+
+Asha writes "I'm outside". Ravi's phone buzzes within half a second. If his phone is off, the message waits and arrives when he's back, exactly once, and after the ones from before.
+
+**Key uses:** chats between two, groups of up to 1,000, ticks (sent, delivered, read), "online" and "typing", pictures.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Deliver messages | 95% within 500 ms if both are online |
+| Lose nothing | A message with one tick is safe |
+| Keep the order inside a chat | The same for all members |
+| Work with bad networks | Repeating never makes doubles |
+| Show who's online | May be 30 seconds behind |
+| Be private | Nobody in the middle can read along |
+
+Between "always there" and "perfectly in agreement" we choose: messages are never lost, and a tick may come late.
+
+## The numbers
+
+<Estimate ask={[["users", "People a day", "500M"], ["each", "Messages each one sends", "40"], ["size", "Size of a message with its details", "300", "bytes"], ["online", "Share that's connected at the peak", "0.2"], ["per", "Connections for each server", "500K"]]} work={[["day", "Messages a day", "users * each"], ["avg", "On average", "day / 100000", "a second"], ["peak", "At the peak, 4 times that", "avg * 4", "a second"], ["store", "New data a day, 3 copies", "day * size * 3", "bytes"], ["conn", "Open connections", "users * online"], ["servers", "Servers just for connections", "conn / per"]]} />
+
+**What it tells us:** 800,000 messages a second must be written. That's no longer one database. And 100 million open connections are a system of their own. That one machine can hold many of them has been known for long: in 2012 WhatsApp reported [over 2 million](https://blog.whatsapp.com/1-million-is-so-2011) on a single server. We plan with 500,000, so that the loss of one doesn't hurt.
+
+## The API
+
+Everything live goes over a [WebSocket](/learn/system-design/realtime). Logged in with a token when it opens.
+
+```json
+→ {"t": "send", "id": "c-7f31", "chat": 88, "body": "I'm outside"}
+← {"t": "ack",  "id": "c-7f31", "seq": 1042}                          one tick
+← {"t": "msg",  "chat": 88, "seq": 1043, "from": 7, "body": "Coming!"}
+→ {"t": "got",  "chat": 88, "seq": 1043}                              two ticks for the sender
+→ {"t": "read", "chat": 88, "seq": 1043}
+```
+
+And ordinary HTTP for what isn't live:
+
+```http
+GET  /chats/88/messages?before=1000&limit=50      older ones, with a cursor
+POST /media                                       a signed address for the upload
+```
+
+`id` comes from the phone: it's the [idempotency key](/learn/system-design/idempotency). `seq` comes from the server and is the order in the chat. Limit: 20 messages a second for each person.
+
+## The data
+
+```mermaid
+erDiagram
+  CHAT ||--o{ MEMBER : has
+  CHAT ||--o{ MESSAGE : contains
+  USERS ||--o{ MEMBER : "takes part"
+  CHAT {
+    bigint chat_id PK
+    text kind
+  }
+  MEMBER {
+    bigint chat_id FK
+    bigint user_id FK
+    bigint delivered
+    bigint read
+  }
+  MESSAGE {
+    bigint chat_id PK
+    bigint seq PK
+    text client_id UK
+    blob body
+  }
+  USERS {
+    bigint user_id PK
+    text phone UK
+  }
+```
+
+Messages have one question: "chat 88, the newest 50". That suits a [wide-column store](/learn/system-design/sql-or-nosql) (Cassandra, ScyllaDB):
+
+```sql
+CREATE TABLE messages (
+  chat_id bigint, bucket int, seq bigint,
+  sender bigint, client_id text, body blob, sent_at timestamp,
+  PRIMARY KEY ((chat_id, bucket), seq)
+) WITH CLUSTERING ORDER BY (seq DESC);
+```
+
+`bucket` is `seq / 10000`: a group that's been running for years mustn't become one endless partition. Three copies, writing with a [quorum](/learn/system-design/quorums). Users and members are in PostgreSQL, sharded by user.
+
+Look at `delivered` and `read`: **one number** for each member, not a mark on each message. "Read up to 1,043" says it all.
+
+## The big picture
+
+```mermaid The core: two phones, a server that holds both lines, and a store.
+flowchart TD
+  A[Asha] <--> S[Chat server]
+  R[Ravi] <--> S
+  S --> D[(Messages)]
+```
+
+```mermaid With millions connected, Asha and Ravi are on different machines.
+flowchart TD
+  A[Asha] <--> G1[Gateway 12]
+  R[Ravi] <--> G2[Gateway 47]
+  G1 --> C[Chat service, by chat id]
+  C --> D[(Messages)]
+  C --> P[(Who is where? Redis)]
+  C -->|Ravi is on 47| G2
+  C -->|offline| Q[Queue]
+  Q --> N[Push service]
+  N --> X[Apple, Google]
+  class C look
+```
+
+- **Gateways** only hold connections. They know nothing about chats, so they can be exchanged.
+- **Chat service**: each chat belongs to exactly **one** instance at a time (by [consistent hashing](/learn/system-design/consistent-hashing)). It hands out the numbers.
+- **Who is where**: `user 9 → gateway 47`, with an expiry of a minute, renewed by the heartbeat.
+- **Push service**: for phones that are off, through [Apple and Google](/learn/system-design/notifications).
+
+## Inside
+
+```python
+class Chat:
+    """One chat, owned by one instance. That's why the order is easy."""
+    def __init__(self, members):
+        self.members, self.log, self.known = set(members), [], {}
+        self.delivered, self.read = dict.fromkeys(members, 0), dict.fromkeys(members, 0)
+
+    def send(self, sender, client_id, body):
+        if sender not in self.members:
+            raise PermissionError(sender)
+        if (sender, client_id) in self.known:
+            return self.known[sender, client_id]              # sent again after a tunnel: same answer
+        seq = len(self.log) + 1
+        self.log.append((seq, sender, body))                  # first safe on disk, then the tick
+        self.known[sender, client_id] = seq
+        self.delivered[sender] = self.read[sender] = seq
+        return seq
+
+    def missed(self, user):
+        return self.log[self.delivered[user]:]
+
+    def got(self, user, seq):
+        self.delivered[user] = max(self.delivered[user], min(seq, len(self.log)))
+
+    def seen(self, user, seq):
+        self.got(user, seq)
+        self.read[user] = max(self.read[user], self.delivered[user])
+
+    def ticks(self, seq):
+        others = [m for m in self.members if m != self.log[seq - 1][1]]
+        if all(self.read[m] >= seq for m in others):
+            return "read"
+        return "delivered" if all(self.delivered[m] >= seq for m in others) else "sent"
+```
+
+## The hard parts
+
+### The life of a message
+
+```mermaid The tick means: it's stored. Delivery is a separate step that may fail without harm.
+sequenceDiagram
+  participant A as Asha
+  participant C as Chat service
+  participant D as Store
+  participant R as Ravi
+  A->>C: send, id c-7f31
+  C->>D: seq 1042
+  D-->>C: safe on 2 of 3
+  C-->>A: one tick
+  C->>R: message 1042
+  R-->>C: got 1042
+  C-->>A: two ticks
+```
+
+If Asha's tick gets lost, her phone sends the same id again and gets the same `seq`. If the message to Ravi gets lost, it's still in the store.
+
+### Offline, and back
+
+Ravi was in a plane. His phone connects and says for each chat how far it got. The server sends everything after that. **The same code** delivers live messages and missed ones. There's no special "offline queue" that could disagree with the store.
+
+If he sees a gap (1,044 after 1,041), he asks for the missing ones. So lost pushes repair themselves.
+
+### Groups
+
+A message to 1,000 members is stored **once**, and announced a thousand times. The service looks up where the members are, groups them by gateway, and sends each gateway one packet. For channels with millions of readers that no longer works. There people [fetch](/learn/system-design/feeds) instead.
+
+Whose tick? In a large group we only show the number who've read it, and only when somebody asks.
+
+### Online and typing
+
+500 million status changes, each to 200 friends, would be more traffic than the messages. So: only for the chats that are open on the screen right now, never stored, and it doesn't matter if one gets lost.
+
+### End to end encryption
+
+The phones agree on keys, and the server only carries sealed letters. WhatsApp [describes its method](https://www.whatsapp.com/security/WhatsApp-Security-Whitepaper.pdf), which is based on the Signal protocol. For the design it means: the server **can't** search, can't filter spam by content, can't make previews. All of that moves to the phone. Backups and new devices become the hard questions.
+
+### Pictures
+
+Never through the chat. The phone encrypts the picture, uploads it with a signed address [straight to storage](/learn/system-design/object-storage-inside), and sends only the address and the key as a message.
+
+## When it grows
+
+- **10 times.** More gateways and more store nodes. Chats spread by themselves. The first thing to get tight is Redis with "who is where": split it by user.
+- **100 times.** Very large groups become [hot partitions](/learn/system-design/hot-partitions). Discord [described](https://discord.com/blog/how-discord-stores-trillions-of-messages) putting a layer in front of its message database that merges equal questions.
+- **Several regions.** Each chat gets a **home**, near the members. Users connect to the nearest gateway, and it passes messages on to the home. Asha in Mumbai and Tom in London talk through one place, so the order stays clear, for 60 ms more on one side.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| A gateway | 500,000 phones reconnect | Random pauses, spread over the others, and `missed()` fills the gap |
+| Chat service instance | Its chats stand still for some seconds | Another takes over, with a [lease](/learn/system-design/locks-and-leases), and reads the last `seq` from the store |
+| One store node | Nothing | Quorum 2 of 3 |
+| Two of three store nodes | No tick for the affected chats. Phones keep the message and repeat | Better than a false tick |
+| Redis | We don't know who's where | Ask all gateways, or let phones reconnect. It rebuilds itself |
+| Queue or push | Phones that are off don't buzz | Messages come when the app is opened |
+| Network between regions | Chats with a home on the other side wait | Phones collect and send later |
+| Slow store | The tick takes longer | Limits for each chat, so that one doesn't hold up others |
+| New Year's Eve | 10 times the normal load at midnight | Prepared capacity, "typing" and "online" off |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Transport | WebSocket | Long polling | Both sides speak at any time, little overhead | Servers with state |
+| Order | One owner per chat gives numbers | Timestamps from phones | [Clocks lie](/learn/system-design/clocks) | A short pause when the owner changes |
+| Store | Wide-column | PostgreSQL | 800,000 writes a second, one kind of question | No joins, no search |
+| Delivered | A number per member | A mark per message | A thousand times fewer writes | Can't say "only number 5 is missing" |
+| Groups | Store once, announce to all | A copy in each inbox | Much less storage | Reading asks once per chat |
+| Privacy | End to end | Encrypted on the server | Even we can't read it | No search on the server, harder backups |
+
+## The final design
+
+```mermaid Stored first, delivered second. The connection is only the fast way.
+flowchart TD
+  P[Phones] <-->|WebSocket| G[Gateways]
+  G <--> C[Chat service, one owner per chat]
+  C --> D[(Messages, 3 copies)]
+  C --> W[(Who is where)]
+  C --> Q[Queue] --> N[Push]
+  P -->|encrypted pictures| O[(Object storage)]
+  class C look
+  class D done
+```
+
+It fits, because the strictest promise (nothing gets lost) rests on **one** place, the store, and everything that's quick and forgetful (connections, status, push) may fail without breaking it.
+
+<Note kind="trap" title="Common mistake: delivering before storing">
+"First quickly to Ravi, saving can wait." The server crashes in between: Ravi has a message that nobody else knows about. On his second device it's missing, and the next message gets the same number.
+</Note>
+
+## Interview questions
+
+<Check q="How do you guarantee the order of messages?">
+Only within a chat. One instance is responsible for each chat and hands out rising numbers. Phones sort by number and ask for gaps. Between different chats there's no order, and nobody needs one.
+</Check>
+<Check q="Ravi has a phone and a laptop. What changes?">
+Progress is counted for each **device**, not for each person. "Delivered" means on at least one. "Read" on one is passed on to the others. With end-to-end encryption, each device has its own keys, so the sender encrypts for each.
+</Check>
+<Check q="Why not Kafka with one topic per chat?">
+Billions of topics or partitions aren't possible. One topic, partitioned by chat, can work as a transport inside. But "the last 50 of chat 88" can't be asked of Kafka, so you need the store anyway.
+</Check>
+
+## Try it yourself
+
+1. Play a tunnel with `Chat`: send the same `client_id` twice, let Ravi be offline, then call `missed`.
+2. Work out how much traffic "online" would cause if each change went to 200 friends. Put it into the calculator.

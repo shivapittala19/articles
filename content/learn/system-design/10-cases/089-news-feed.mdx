@@ -1,0 +1,249 @@
+---
+title: Design the Twitter / X news feed
+summary: One sentence, 50 million readers, a few seconds. The classic among the interview questions.
+goals: ["Turn the push and pull idea into a complete system", "Handle trends, search and very unequal users", "Say what breaks first when a star posts during a World Cup final"]
+needs: [feeds, hot-partitions, kafka, estimation]
+cover: { viz: flows/fanout, step: 2 }
+checked: 2026-12-28
+takeaways: ["Push to normal followers, mix in stars when reading.", "The post itself is stored once. Everything else is a list of ids that can be rebuilt.", "Fan-out is a background job with a priority: active readers first."]
+related: [feeds, instagram, search-engine, notifications]
+sources: [["High Scalability: The architecture Twitter uses to deal with 150M active users (2013)", "https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/"], ["Twitter: Announcing Snowflake", "https://blog.x.com/engineering/en_us/a/2010/announcing-snowflake"], ["Twitter's recommendation algorithm (source code, 2023)", "https://github.com/twitter/the-algorithm"]]
+---
+Our own design. What Twitter has published about itself is marked with a link.
+
+## What are we building?
+
+Short public posts. You follow people, and your home page shows what they write. **Key uses:** post, home feed, a person's page, reply and repost, search, trends.
+
+What makes it special: it's **public**, and extremely unequal. Most have 100 followers, some have 100 million. And it's fast: during a goal, everyone writes at the same second.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Post a text of up to 280 signs | Saved within 200 ms |
+| Show the home feed | 95% within 200 ms |
+| Reach followers | 95% within 5 s, for stars too |
+| Never lose a post | Once confirmed, it stays |
+| Search | New posts findable within 10 s |
+
+If in doubt: better a feed that's 10 seconds old than no feed.
+
+## The numbers
+
+<Estimate ask={[["users", "People a day", "250M"], ["opens", "Feed loaded, each person", "20"], ["posts", "Posts a day", "500M"], ["fans", "Followers that are reached, on average", "150"], ["size", "Size of a post with its details", "1 KB", "bytes"], ["keep", "Ids kept in each feed", "800"]]} work={[["rps", "Feeds a second", "users * opens / 100000", "a second"], ["rpeak", "At a goal, 5 times that", "rps * 5", "a second"], ["wps", "Posts a second", "posts / 100000", "a second"], ["push", "Entries into feeds a second", "wps * fans", "a second"], ["store", "New posts a year, 3 copies", "posts * size * 365 * 3", "bytes"], ["mem", "Memory for all feeds, 16 bytes for each id, 2 copies", "users * keep * 16 * 2", "bytes"]]} />
+
+**What it tells us:** 750,000 feed entries a second is a lot, but they're tiny writes into memory, and they may take a moment. 250,000 feeds a second at the peak must be a **single** lookup each. And 6.4 TB of memory is 60 machines with 128 GB. Affordable.
+
+To compare: in 2013 Twitter spoke of [about 300,000 timeline reads a second](https://highscalability.com/the-architecture-twitter-uses-to-deal-with-150m-active-users/), with ready-made timelines in Redis.
+
+## The API
+
+```http
+POST /2/posts            Idempotency-Key: …   { "text": "Goal!!", "reply_to": null }
+201  { "id": "1873…", "created_at": "…" }           ids as text, because of JavaScript
+
+GET  /2/home?limit=20&before=1873…                  { "posts": […], "next": "…" }
+GET  /2/users/9/posts?before=…
+PUT  /2/users/9/following/12                        follow, may be repeated
+GET  /2/search?q=worldcup&before=…
+```
+
+Login by token. 300 posts a day for each user, 900 feeds in 15 minutes. Paging by id: [Snowflake ids](/learn/system-design/unique-ids), which come from Twitter, sort by time.
+
+## The data
+
+```mermaid
+erDiagram
+  USERS ||--o{ POST : writes
+  USERS ||--o{ FOLLOW : follows
+  POST ||--o{ POST : "is answered by"
+  USERS {
+    bigint id PK
+    text handle UK
+    int followers
+  }
+  POST {
+    bigint id PK
+    bigint user_id FK
+    text body
+    bigint reply_to FK
+    bool deleted
+  }
+  FOLLOW {
+    bigint who PK
+    bigint whom PK
+  }
+```
+
+| Data | Where | Key |
+|---|---|---|
+| Posts | Sharded MySQL or PostgreSQL, 3 copies | `user_id`, plus a way from the id to the shard |
+| Follow, both directions | The same, as two tables | `who`, and `whom` |
+| Home feeds | Redis, 2 copies | Reader. A list of ids |
+| Hot posts | Memcached | Post id |
+| Search | [Search engine](/learn/system-design/search-indexes), by time | Word |
+
+Only posts and follows are the **truth**. Everything else can be rebuilt.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  U[User] --> A[App]
+  A --> D[(Posts and follows)]
+  A --> F[(Feeds)]
+```
+
+```mermaid Writing goes down on the left. Reading comes down on the right and meets it at the feeds.
+flowchart TD
+  U[User] --> G[Gateway]
+  G -->|post| P[Post service]
+  G -->|home| H[Feed service]
+  P --> D[(Posts)]
+  P -.->|outbox| K[Kafka]
+  K --> W[Fan-out workers]
+  W --> FG[(Follows)]
+  W --> F[(Feeds, Redis)]
+  K --> S[Search]
+  K --> T[Trends]
+  H --> F
+  H --> C[(Hot posts and stars)]
+  C -->|miss| D
+  class F look
+```
+
+The **feed service** reads the ids, mixes in stars, fetches the posts for them in one go (`MGET`), takes out deleted and blocked ones, and sends 20.
+
+## Inside
+
+```python
+from collections import Counter, deque
+from itertools import islice
+import heapq
+
+class FanOut:
+    """Cuts the work for each post into groups, and serves active readers first."""
+    def __init__(self, followers, active, group=1000):
+        self.followers, self.active, self.group = followers, active, group
+        self.fast, self.slow, self.feeds = deque(), deque(), {}
+    def plan(self, author, post):
+        for queue, wanted in ((self.fast, True), (self.slow, False)):
+            who = [f for f in self.followers[author] if (f in self.active) == wanted]
+            for i in range(0, len(who), self.group):
+                queue.append((post, who[i:i + self.group]))
+    def work(self):
+        """One group. A worker that dies gives the group back, and doing it twice changes nothing."""
+        queue = self.fast or self.slow
+        if not queue:
+            return False
+        post, readers = queue.popleft()
+        for r in readers:
+            box = self.feeds.setdefault(r, [])
+            if post not in box[:50]:
+                box.insert(0, post)
+                del box[800:]
+        return True
+
+class Trends:
+    """A word is a trend if it comes much more often now than usual, not if it's simply frequent."""
+    def __init__(self, least=20):
+        self.usual, self.now, self.least = Counter(), Counter(), least
+    def seen(self, word):
+        self.now[word] += 1
+    def top(self, n=3):
+        score = {w: c / (self.usual[w] + 10) for w, c in self.now.items() if c >= self.least}
+        return heapq.nlargest(n, score, key=score.get)
+    def next_window(self):
+        for w in self.usual.keys() | self.now.keys():
+            self.usual[w] = self.usual[w] * 0.9 + self.now[w] * 0.1
+        self.now.clear()
+```
+
+## The hard parts
+
+### A star posts
+
+[Push for most, pull for stars.](/learn/system-design/feeds) From about 100,000 followers on, we no longer push. Everyone follows perhaps 20 stars. Their newest posts lie in the hot cache, and the feed service holds them in its own memory for some seconds. So the World Cup post of a player with 100 million followers is **one** write and a very hot, but tiny, read.
+
+### Reply before the post
+
+Asha replies to Ravi. The reply gets into Tom's feed before Ravi's post, because another worker was quicker. Tom sees an answer to nothing. The feed service therefore loads the **parent** along with it. If it isn't there yet, it leaves the reply out until the next load.
+
+### Deleting
+
+Mark the post as deleted, in the truth and in the cache. The ids stay in millions of feeds and are skipped when reading. That's why a page sometimes has 19 posts and not 20: fetch 25 ids to have 20 left.
+
+### Trends
+
+"the" is always frequent, and never a trend. What counts is the **deviation** from what's normal for that word, in that region, over the last minutes. For millions of words, a [count-min sketch](/learn/system-design/hot-partitions) is enough. And 10,000 posts by the same 50 accounts are not a trend but a campaign, so count people, not posts.
+
+### Sorted by interest
+
+The list of ids delivers candidates. Then a model sorts. In 2023 Twitter [published parts](https://github.com/twitter/the-algorithm) of how it does this: candidates from people you follow and others you don't, a rough model, a large model, then rules. If it's too slow, we show it by time.
+
+## When it grows
+
+- **10 times.** More Redis nodes and workers. The follow lists of large accounts are now read all the time, so cache them.
+- **100 times.** Pushing gets expensive. Push only to those who were here in the last three days, and build the others' feeds when they come back.
+- **Several regions.** Posts are written at home and copied through Kafka to all. Each region does the fan-out for **its own** readers. So feeds are never sent across the ocean, only posts.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database shard | Some can't post | Standby. Reading goes on from caches |
+| A Redis node | Some feeds are gone | The copy. Without it: rebuild when opened, with a limit |
+| Kafka | Nothing gets handed out | The [outbox](/learn/system-design/outbox-and-cdc) keeps it. Posts appear late |
+| Fan-out workers | Feeds get old | Lag alarm. Catch up with the **newest** first |
+| Region cut off | Posts from elsewhere are missing | Each region has everything it needs |
+| Ranking model is slow | | After 100 ms, sorted by time |
+| A goal in the final | 10 times as many posts | Buffer in Kafka. Slow queue waits. Search a bit later |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Feed | Push, and pull for stars | Only one | Neither can do both ends | Two ways, one border |
+| In the feed | Ids | Whole posts | 60 times less memory, deleting works | A second lookup |
+| Fan-out | Kafka and workers | In the request | The author doesn't wait | Seconds of delay |
+| Truth | Relational, sharded | Wide-column | Rules, unique handles, known tools | Shards to look after |
+| Feeds in | Memory | Disk | 250,000 a second | Expensive, must be rebuilt after a loss |
+
+## The final design
+
+```mermaid One truth, many lists made from it.
+flowchart TD
+  P[Post service] --> D[(Posts: the truth)]
+  D -.-> K[Kafka]
+  K --> W[Fan-out] --> F[(Feeds, only ids)]
+  K --> S[Search and trends]
+  F --> H[Feed service]
+  X[(Stars and hot posts)] --> H
+  H --> U[Reader]
+  class D done
+  class F look
+```
+
+It fits because reading is ten times as frequent as writing, and has to be instant, while handing out may take seconds. The work is done where nobody is waiting for it.
+
+<Note kind="trap" title="Common mistake: thinking of averages">
+"150 followers on average" is true and useless. The system is decided at both ends: the account with 100 million followers, and the reader who follows 5,000. In an interview, bring these two up yourself.
+</Note>
+
+## Interview questions
+
+<Check q="How do you show new posts while someone is looking at the page?">
+Don't push the posts themselves. Ask every 30 seconds "how many are new?", or send a small note through [SSE](/learn/system-design/realtime). Show "12 new posts", and load them when tapped. Nothing jumps, and it costs little.
+</Check>
+<Check q="Ravi follows Asha now. When does he see her posts?">
+At once: her last posts are mixed into his feed by a small job. New ones come through the fan-out, since the follow list is up to date.
+</Check>
+<Check q="What's the first thing to break in a World Cup final?">
+Usually the fan-out: posts come in at ten times the speed, and each means 150 entries. That only makes feeds late. More dangerous are hot posts in the cache, so keep those in each server's own memory.
+</Check>
+
+## Try it yourself
+
+1. Give `FanOut` an author with 5,000 followers, of whom 1,000 are active. Who gets the post first?
+2. Feed `Trends` with "the" 500 times per window, and suddenly "goal" 100 times. What's on top?

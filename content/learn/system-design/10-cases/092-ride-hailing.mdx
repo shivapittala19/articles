@@ -1,0 +1,272 @@
+---
+title: Design Uber
+summary: Hundreds of thousands of moving cars, and in two seconds the right one is on its way to you.
+goals: ["Search for places that change all the time", "Give each car to only one rider", "Model a trip as a state machine that survives every tunnel"]
+needs: [estimation, realtime, locks-and-leases, distributed-transactions]
+cover: { viz: flows/nearby, step: 3 }
+checked: 2026-12-28
+takeaways: ["Positions are short-lived: memory, no history, the next one replaces the last.", "Matching is the opposite: exactly one car, one trip, stored safely.", "Cut the map into cells, and the cities into separate systems."]
+related: [food-delivery, realtime, hot-partitions, payment-gateway]
+sources: [["Uber: H3, Uber's hexagonal hierarchical spatial index", "https://www.uber.com/blog/h3/"], ["H3 documentation", "https://h3geo.org/docs/"], ["Redis: Geospatial", "https://redis.io/docs/latest/develop/data-types/geospatial/"], ["PostGIS documentation", "https://postgis.net/documentation/"]]
+---
+Our own design. What Uber has published has a link.
+
+## What are we building?
+
+You press "ride". Within seconds a driver nearby has accepted, you see the car moving on the map, and at the end it's paid. **Key uses:** report position, find cars, estimate price and time, match, follow the trip, pay, rate.
+
+Inside there are **two** systems with opposite wishes. Positions: endless, imprecise, worthless after ten seconds. Trips: few, exact, and money hangs on them.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Show cars nearby | Not older than 10 s |
+| Find a driver | 95% within 5 s, if there is one |
+| Never give one car to two riders | Always |
+| Follow the trip live | Every 4 s, 1 s behind |
+| Get through tunnels | The trip goes on, even without a connection |
+| Charge the right price | Exactly once |
+
+## The numbers
+
+<Estimate ask={[["drivers", "Drivers online at the peak", "2M"], ["every", "Seconds between two positions", "4"], ["trips", "Trips a day", "30M"], ["size", "Size of a position report", "100", "bytes"], ["opens", "App openings for each trip", "5"]]} work={[["pos", "Positions a second", "drivers / every", "a second"], ["net", "Coming in", "pos * size", "bytes a second"], ["tps", "New trips a second, at the peak 4 times the average", "trips / 100000 * 4", "a second"], ["look", "Searches for cars a second", "tps * opens", "a second"], ["mem", "Memory for all present positions", "drivers * size", "bytes"], ["hist", "If we kept every position, a day", "pos * 86400 * size", "bytes"]]} />
+
+**What it tells us:** 500,000 positions a second sounds bad, but all present positions together are only **200 MB**. That's one machine's memory! Only the writing has to be divided. 1,200 trips a second are easy for databases.
+
+## The API
+
+```http
+WebSocket /v1/driver       → { "lat": 12.9716, "lng": 77.5946, "n": 5512 }       every 4 s
+                           ← { "offer": "o9", "pickup": …, "fare": 23000, "seconds": 12 }
+                           → { "accept": "o9" }
+
+POST /v1/quotes            { "from": …, "to": … }   → { "quote": "q3", "paise": 23000, "valid": 120 }
+POST /v1/trips             Idempotency-Key: …   { "quote": "q3" }   → 201 { "trip": "t81", "state": "searching" }
+GET  /v1/trips/t81         state, driver, position
+POST /v1/trips/t81/cancel
+```
+
+The price is fixed in the **quote** and valid for two minutes. Then nobody can say "it was cheaper before". One open trip for each rider.
+
+## The data
+
+```mermaid
+erDiagram
+  RIDER ||--o{ TRIP : takes
+  DRIVER ||--o{ TRIP : drives
+  TRIP ||--o{ EVENT : has
+  DRIVER {
+    bigint id PK
+    text city
+    text state
+  }
+  TRIP {
+    bigint id PK
+    bigint rider_id FK
+    bigint driver_id FK
+    text state
+    int version
+    int paise
+  }
+  EVENT {
+    bigint trip_id FK
+    int version
+    text what
+    timestamptz at
+  }
+  RIDER {
+    bigint id PK
+    text home_city
+  }
+```
+
+```sql
+-- the database guarantees it, whatever the code does
+CREATE UNIQUE INDEX one_trip_per_driver ON trip (driver_id) WHERE state IN ('accepted', 'arrived', 'driving');
+CREATE UNIQUE INDEX one_trip_per_rider  ON trip (rider_id)  WHERE state NOT IN ('done', 'cancelled');
+```
+
+**Trips** are relational, sharded by **city**. A trip begins and ends in one, and a rider, a driver and a price rule all belong to it. **Positions** are only in memory. The path of a trip goes to [cheap storage](/learn/system-design/object-storage-inside) at the end.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  R[Rider] --> A[App]
+  D[Driver] -->|position| A
+  A --> P[(Positions)]
+  A --> T[(Trips)]
+```
+
+```mermaid Left: quick and forgetful. Right: slow and exact.
+flowchart TD
+  D[Drivers] <--> G[Gateways, WebSocket]
+  R[Riders] <--> G
+  G --> L[Position service]
+  L --> C[(Cells in memory)]
+  G --> T[Trip service]
+  T --> M[Matcher, one per area]
+  M --> C
+  M --> E[Driving times]
+  T --> DB[(Trips by city)]
+  T -.->|outbox| K[Kafka]
+  K --> P[Payment, mail, analysis]
+  class M look
+  class DB done
+```
+
+## Inside
+
+```python
+import math
+
+def cell(lat, lng, size=0.01):
+    """A square of about 1 km. Real systems use H3 or geohash, for the same purpose."""
+    return math.floor(lat / size), math.floor(lng / size)
+
+class Cars:
+    def __init__(self):
+        self.where, self.cells = {}, {}
+    def report(self, car, lat, lng, n, now):
+        old = self.where.get(car)
+        if old and n <= old[2]:
+            return                                              # overtaken by a newer report
+        if old:
+            self.cells[cell(*old[:2])].discard(car)
+        self.where[car] = (lat, lng, n, now)
+        self.cells.setdefault(cell(lat, lng), set()).add(car)
+    def near(self, lat, lng, now, want=5, rings=4, fresh=15):
+        """Ring by ring outwards, until there are enough. Silent cars don't count."""
+        r, c = cell(lat, lng)
+        found = []
+        for ring in range(rings + 1):
+            for i in range(r - ring, r + ring + 1):
+                for j in range(c - ring, c + ring + 1):
+                    if max(abs(i - r), abs(j - c)) == ring:
+                        found += [k for k in self.cells.get((i, j), ()) if now - self.where[k][3] <= fresh]
+            if len(found) >= want:
+                break
+        return sorted(found, key=lambda k: math.dist(self.where[k][:2], (lat, lng)))[:want]
+
+class Trip:
+    NEXT = {"searching": {"accepted", "cancelled"}, "accepted": {"arrived", "searching", "cancelled"},
+            "arrived": {"driving", "cancelled"}, "driving": {"done"}, "done": set(), "cancelled": set()}
+    def __init__(self):
+        self.state, self.version, self.events = "searching", 1, []
+    def go(self, state, seen_version):
+        """Only from the state that the caller has seen. That stops 'cancel' and 'accept' from both winning."""
+        if seen_version != self.version or state not in self.NEXT[self.state]:
+            return False
+        self.state, self.version = state, self.version + 1
+        self.events.append((self.version, state))
+        return True
+```
+
+## The hard parts
+
+### Who's nearby?
+
+<Viz name="flows/nearby" />
+
+Cells turn "within 2 km" into "look at these 9 lists". Uber developed [H3](https://www.uber.com/blog/h3/) for this: hexagons, whose six neighbours are all equally far away, in many sizes. Redis has it built in (`GEOADD`, `GEOSEARCH`). We divide by area: each server has some cells and a copy of its neighbours' edges.
+
+### Who gets the trip?
+
+"The nearest" is a bad rule. 300 m as the crow flies may be 9 minutes, across a river or the wrong way up a one-way street. So: fetch the 10 nearest, ask the map service for the real **driving time**, sort.
+
+Better still: don't serve each rider at once, but collect all requests in an area for two seconds, and share them out **together**. The nearest car for Asha may be the only one for Ravi, while Asha has a second one a minute further away. All together, everyone waits less.
+
+### Exactly one
+
+The car gets an offer and has 12 seconds. During that time nobody else may have it. So the matcher puts a **lease** of 15 seconds on it. One matcher is responsible for each area, so there's hardly any competition. And at the very bottom, the unique index from above makes sure. If two get through because of some mistake, the second one's `INSERT` fails.
+
+```mermaid The driver says yes. Only the version check decides if it's still valid.
+sequenceDiagram
+  participant R as Rider
+  participant T as Trip service
+  participant M as Matcher
+  participant D as Driver
+  R->>T: ride, quote q3
+  T->>M: find a car
+  M->>D: offer, 12 s
+  D-->>M: accept
+  M->>T: accepted, version 1
+  Note over T: still version 1? yes
+  T-->>R: Kiran is coming, 4 min
+```
+
+If the rider cancels in the same second, one of the two finds version 2 and loses. There's no third possibility.
+
+### The tunnel
+
+The connection is gone, the trip isn't. The driver's phone goes on recording by itself and sends everything later. State changes ("arrived") are kept with a number and repeated until they're confirmed. The server doesn't end a trip just because it's quiet. After 30 minutes, a person looks.
+
+### Prices when it's full
+
+For each cell: how many are searching, how many are free? From that ratio comes a factor. Uber [describes](https://www.uber.com/blog/h3/) measuring supply and demand by hexagon. Smooth it over neighbouring cells and over time, or the price jumps when you cross the street. And put an upper limit on it, especially for emergencies.
+
+## When it grows
+
+- **10 times.** More position servers, smaller areas. Trips are divided by city anyway.
+- **100 times.** A single event (end of a concert) has 50,000 searches in one cell. Split that cell into smaller ones, and show a queue honestly.
+- **Several regions.** Each city lives in **exactly one** region. Bengaluru and Paris have nothing to do with each other. Only accounts are known everywhere. So a fault never hits the whole world.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Position server | Its area is empty | After 4 seconds all cars have reported again. No restore needed |
+| Trip database of a city | No new trips there | Standby. Running trips go on on the phones |
+| Matcher | Searches wait | Another takes the area over, open searches are in the database |
+| Map service | No driving times | Straight line × 1.4, average speed for that hour |
+| Kafka | Bills and mails come later | Outbox |
+| Payment | | End the trip, charge later |
+| Network cut to a region | Its cities stand still | Move the city to its second region, by hand |
+| New Year, 0:30 | 10 times as many searches | Limits, longer collecting (5 s instead of 2) |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Positions | Only in memory | Database | Worthless after 10 s, complete again after 4 | No history from here |
+| Places | Cells | PostGIS index | 500,000 changes a second | Edges between areas |
+| Matching | Groups of 2 s | At once, the nearest | Everyone waits less on average | 2 s more at the beginning |
+| Unique | Index in the database, lease before it | Only a lock | A [lock alone](/learn/system-design/locks-and-leases) isn't enough | Trips must sit on one shard |
+| Division | By city | By user | Everything about a trip in one place | Trips between cities are special |
+
+## The final design
+
+```mermaid Forgetful above, exact below, and a border around each city.
+flowchart TD
+  D[Drivers] --> L[(Positions, in memory)]
+  R[Riders] --> T[Trip service]
+  T --> M[Matcher] --> L
+  T --> DB[(Trips of this city)]
+  DB -.-> K[Kafka] --> X[Payment and the rest]
+  class L range
+  class DB done
+```
+
+It fits because each kind of data gets what it needs: half a million throwaway messages a second in memory, 1,200 precious ones in a database with strict rules. And the city as a border makes a world-wide system out of many small ones.
+
+<Note kind="trap" title="Common mistake: writing each position to the database">
+500,000 rows a second, of which the next one makes the last one worthless. The database is busy with rubbish, and the really important rows wait behind it.
+</Note>
+
+## Interview questions
+
+<Check q="Why hexagons and not squares?">
+In a grid of squares, the four corner neighbours are further away than the four at the sides. With hexagons all six are equally far, so circles and movements can be described more evenly. Squares work too, and are simpler.
+</Check>
+<Check q="A driver accepts, and the answer gets lost. What now?">
+His phone repeats "accept" with the same offer number. The server recognises it and gives the same answer. If the offer has run out in the meantime, he hears "too late". The state in the database decides, not what the phone believes.
+</Check>
+<Check q="How do you calculate the arrival time?">
+Shortest path in the road network, with speeds for each stretch from recent trips. A network prepared beforehand answers in under a millisecond. On top, a model corrects typical errors, like looking for a parking space.
+</Check>
+
+## Try it yourself
+
+1. Put 1,000 cars at random places and compare `near` with sorting all of them. Is it always the same? When not?
+2. Let a rider cancel and a driver accept, both with version 1. Swap the order. What does each one see?
