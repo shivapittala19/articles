@@ -1,0 +1,154 @@
+---
+title: Indexes
+summary: How to find one row in a million by reading four pages, and what you pay for it.
+goals: ["Explain how a B+ tree finds a row", "Choose the order of columns in an index", "Know when the database rightly ignores your index"]
+needs: [inside-a-database]
+cover: { viz: pages/btree, step: 2 }
+checked: 2026-12-28
+takeaways: ["An index is a sorted copy of some columns, with pointers to the rows.", "Equality columns first, then the one you sort or range over.", "Every index makes every write slower. Keep only those that earn their place."]
+related: [query-optimization, inside-a-database, search-indexes, dsa/binary-search]
+sources: [["PostgreSQL: Indexes", "https://www.postgresql.org/docs/current/indexes.html"], ["PostgreSQL: B-Tree implementation", "https://www.postgresql.org/docs/current/btree.html"], ["PostgreSQL: Index-only scans and covering indexes", "https://www.postgresql.org/docs/current/indexes-index-only-scans.html"], ["Use The Index, Luke", "https://use-the-index-luke.com/"]]
+---
+A table with a million orders. You want the 16 orders of customer 4711. Here's what PostgreSQL 16 did on my machine:
+
+```text
+Seq Scan on orders (actual time=0.170..37.155 rows=16)
+  Rows Removed by Filter: 999984
+  Buffers: shared hit=8334
+```
+
+It read **all 8,334 pages** and threw away 999,984 rows. 37 ms, with everything in memory. Fine for one user, and a disaster for 500.
+
+One line later:
+
+```sql
+CREATE INDEX orders_customer ON orders (customer_id);
+```
+
+The same query: **22 pages, 0.2 ms**. Nothing else changed.
+
+<Note title="Think of it like this">
+A cookbook with 900 pages. To find everything with lentils, you could turn every page. Or you look in the index at the back: "lentils: 41, 87, 310". It's sorted, so you find "lentils" at once. And notice that someone had to make that index, that it takes up pages, and that it must be printed again when a recipe moves.
+</Note>
+
+## How it finds things
+
+<Viz name="pages/btree" />
+
+This is a **B+ tree**. Each page holds hundreds of keys, so the tree is very flat. The primary key of my million rows needs just **three** steps from the top to the row's entry. For a hundred million it's usually four.
+
+Compare it with a [binary search tree](/learn/dsa/binary-search-trees), which has two children for each node: a million rows would need 20 steps. In memory that's fine. On a disk each step is a page, so you want few steps with a lot in each.
+
+And because the leaves are sorted and linked, the same index serves `=`, `<`, `BETWEEN`, `ORDER BY`, and `LIKE 'Ash%'` (with the right text settings). It doesn't serve `LIKE '%sha'`. You can't look up "ends with" in a book's index either.
+
+## The order of columns
+
+An index on two columns is sorted like a phone book: by surname, **then** by first name.
+
+```python
+from bisect import bisect_left
+
+people = sorted([("Rao", "Asha"), ("Rao", "Vik"), ("Iyer", "Meera"), ("Khan", "Asha"), ("Iyer", "Asha")])
+
+def by_surname(name):
+    """Uses the order: jump to the place, then read on."""
+    i, steps, out = bisect_left(people, (name,)), 0, []
+    while i < len(people) and people[i][0] == name:
+        out.append(people[i])
+        i, steps = i + 1, steps + 1
+    return out, steps
+
+def by_first_name(name):
+    """The order doesn't help. Read everything."""
+    return [p for p in people if p[1] == name], len(people)
+```
+
+All the Raos stand together. The Ashas are scattered. So an index on `(customer_id, created_at)`:
+
+| Query | Does it help? |
+|---|---|
+| `WHERE customer_id = 7` | Yes |
+| `WHERE customer_id = 7 AND created_at > …` | Yes, fully |
+| `WHERE customer_id = 7 ORDER BY created_at DESC LIMIT 5` | Yes, and no sorting needed |
+| `WHERE created_at > …` | Hardly. That's searching by first name |
+
+The rule: **columns you compare with `=` first, then the one with a range or the sort order.** After the first range, later columns can only filter, not find.
+
+## Not even visiting the table
+
+The index says where the row is, and then the database must fetch the row. If the index holds everything the query needs, it can skip that:
+
+```sql
+CREATE INDEX orders_customer_time ON orders (customer_id, created_at DESC) INCLUDE (total);
+
+SELECT created_at, total FROM orders
+WHERE customer_id = 4711 ORDER BY created_at DESC LIMIT 5;
+```
+
+```text
+Index Only Scan using orders_customer_time (actual time=0.009..0.010 rows=5)
+  Heap Fetches: 0
+  Buffers: shared hit=4
+```
+
+**4 pages, 0.02 ms.** From 37 ms, that's more than a thousand times faster. It's called a covering index.
+
+## When the index is ignored
+
+In my table, 98% of the orders are `done` and 2% are `open`. With an index on `status`:
+
+- `WHERE status = 'open'` uses it: 9 ms.
+- `WHERE status = 'done'` does **not**: it reads the whole table, 106 ms.
+
+And that's right. Fetching 980,000 rows one by one through an index is slower than reading everything in order. An index helps when it leaves out **most** of the table. How much a condition leaves out is called selectivity.
+
+If you only ever look for the 2%, index only the 2%:
+
+```sql
+CREATE INDEX orders_open ON orders (created_at) WHERE status = 'open';
+```
+
+This **partial index** takes 0.5 MB. The one on the whole column takes 6.8 MB.
+
+Other reasons for being ignored: you wrapped the column in a function (`WHERE date(created_at) = …`), you compare a text column with a number, the table is tiny, or the statistics are old and `ANALYZE` would help. [Query optimization](/learn/system-design/query-optimization) shows how to find out.
+
+## The bill
+
+- **Writes.** Each insert must also go into each index, at the right place. In my test, 200,000 rows took 0.1 s without any index and **0.9 s with five**.
+- **Space.** The table has 65 MB. Its six indexes have 97.
+- **Memory.** Indexes compete with your data for the buffer pool.
+- **Random keys hurt.** Rising ids always go to the last page. Random UUIDs land everywhere, so far more pages change. Prefer [ids that rise with time](/learn/system-design/unique-ids).
+
+<Note kind="trap" title="Common mistake: creating an index at noon">
+A plain `CREATE INDEX` blocks all writes to the table until it's done. On a big table that means minutes of outage. Use `CREATE INDEX CONCURRENTLY` in PostgreSQL. It takes longer and lets everyone go on. If it fails halfway, it leaves an invalid index behind that you must drop.
+</Note>
+
+## Other kinds
+
+| Kind | For |
+|---|---|
+| Hash | Only `=`. Rarely worth it over a B-tree |
+| GIN | Many values in one row: JSON, arrays, [words of a text](/learn/system-design/search-indexes) |
+| GiST | Places and ranges: "within 2 km", "overlapping bookings" |
+| BRIN | Huge tables that are stored in time order. Tiny, and rough |
+
+<Trade gain={["Reads that touch four pages instead of thousands", "Sorting for free", "Uniqueness that holds even when two write at once"]} cost={["Slower inserts, updates and deletes", "Disk and memory", "One more thing to look after when it bloats"]} />
+
+<Fit yes={["Columns in `WHERE`, `JOIN` and `ORDER BY` of queries that run often", "Foreign keys. PostgreSQL doesn't index them by itself, and deleting a customer would search all orders", "Anything that must be unique"]} no={["Small tables", "Columns with few values, unless you look for the rare one", "\"Just in case\". Look in `pg_stat_user_indexes` for indexes that are never used, and drop them"]} />
+
+## Interview questions
+
+<Check q="Why a B+ tree and not a hash table?">
+A hash finds exact matches only. A tree also gives ranges, order, "starts with" and minimum and maximum, for one or two more page reads. Databases need all of that.
+</Check>
+<Check q="You have an index on (a, b). Do you also need one on (a)?">
+Usually not. The first one also serves searches by `a`. One on `(b)` is a different matter.
+</Check>
+<Check q="A query got slow overnight. The index is still there. What happened?">
+Perhaps the data changed, so that the condition now matches half the table. Perhaps the statistics are out of date. Perhaps the index no longer fits into memory. `EXPLAIN (ANALYZE, BUFFERS)` tells you which.
+</Check>
+
+## Try it yourself
+
+1. Which index serves `WHERE city = 'Pune' AND age > 30 ORDER BY age`? Which one serves `WHERE age > 30 ORDER BY city`?
+2. Build the million rows yourself with `generate_series` and repeat the experiment. Then drop the index and count how many milliseconds you got used to in one minute.

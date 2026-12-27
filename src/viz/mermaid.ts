@@ -1,4 +1,5 @@
 import { renderMermaidSVG } from "beautiful-mermaid";
+import { er } from "./er.ts";
 
 // The same colour meanings as the animations. Use them with a line such as: class DB look
 const tones = ["look", "range", "done", "clash", "extra", "out"].map((t) => `classDef ${t} fill:var(--t-${t}),stroke:var(--s-${t})`);
@@ -21,6 +22,7 @@ function bounds(svg: string): [number, number, number, number] {
 
 /** Turns Mermaid text into an SVG that follows the light and dark themes. Runs at build time only. */
 export function diagram(text: string): { svg: string; width: number } {
+  if (/^\s*erDiagram/.test(text)) return er(text.trim());
   const flow = /^\s*(flowchart|graph)\b/.test(text);
   const raw = renderMermaidSVG(flow ? `${text.trimEnd()}\n${tones.join("\n")}` : text, { bg: "var(--surface)", fg: "var(--ink)", transparent: true, padding: 6, nodeSpacing: 20, layerSpacing: 32 });
   const [x, y, right, bottom] = bounds(raw.slice(raw.indexOf("</defs>")));

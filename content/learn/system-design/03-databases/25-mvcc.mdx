@@ -1,0 +1,150 @@
+---
+title: MVCC
+summary: How readers and writers stay out of each other's way, by keeping old versions for a while.
+goals: ["Explain how a report sees yesterday's data while others change it", "Say where dead rows come from and who removes them", "Find the forgotten transaction that makes a table grow"]
+needs: [transactions]
+cover: { viz: pages/mvcc, step: 4 }
+checked: 2026-12-28
+takeaways: ["Don't overwrite. Write a new version, and let each reader see the one that fits its snapshot.", "Readers never block writers, and writers never block readers.", "Old versions are rubbish that someone must take out."]
+related: [transactions, inside-a-database, replication]
+sources: [["PostgreSQL: Concurrency control", "https://www.postgresql.org/docs/current/mvcc.html"], ["PostgreSQL: Routine vacuuming", "https://www.postgresql.org/docs/current/routine-vacuuming.html"], ["PostgreSQL: Heap-only tuples", "https://www.postgresql.org/docs/current/storage-hot.html"], ["MySQL: InnoDB multi-versioning", "https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html"]]
+---
+At 10:00 a report starts to add up all accounts. It takes five minutes. At 10:02 somebody moves ₹10,000 from an account that the report has **already** counted to one it hasn't. The report counts the money twice.
+
+You could lock everything for five minutes. Then nobody can pay. Or you could let the report look at the world **as it was at 10:00**, while everybody else goes on. That's MVCC: multi-version concurrency control.
+
+<Note title="Think of it like this">
+A shared document with a history. You print the version of 10:00 and read it in peace. Others keep editing. Your printout doesn't change under your eyes, and you don't stop anyone. But if everybody prints and nobody throws away paper, the office fills up.
+</Note>
+
+<Viz name="pages/mvcc" />
+
+## How a reader chooses
+
+Each row version carries two transaction numbers. PostgreSQL calls them `xmin` (who made it) and `xmax` (who ended it). They're real columns, and you can look at them:
+
+```sql
+SELECT xmin, xmax, * FROM accounts;
+--  xmin | xmax | id | balance
+--   804 |    0 |  1 |     500
+UPDATE accounts SET balance = 300;
+--   805 |    0 |  1 |     300      a new version, at a new place
+```
+
+A transaction takes a **snapshot**: which transactions had committed at that moment. Then the rule for each version is short:
+
+```python
+class Table:
+    """Rows are never changed. New versions are added at the end."""
+    def __init__(self):
+        self.versions, self.next_tx, self.done = [], 1, set()
+
+    def begin(self):
+        tx, self.next_tx = self.next_tx, self.next_tx + 1
+        return {"id": tx, "sees": set(self.done)}             # the snapshot
+
+    def commit(self, tx):
+        self.done.add(tx["id"])
+
+    def visible(self, v, tx):
+        def known(who):
+            return who == tx["id"] or who in tx["sees"]
+        return known(v["made_by"]) and not (v["ended_by"] and known(v["ended_by"]))
+
+    def read(self, tx, key):
+        return next((v["value"] for v in self.versions if v["key"] == key and self.visible(v, tx)), None)
+
+    def write(self, tx, key, value):
+        for v in self.versions:
+            if v["key"] == key and self.visible(v, tx):
+                v["ended_by"] = tx["id"]
+        self.versions.append({"key": key, "value": value, "made_by": tx["id"], "ended_by": None})
+
+    def vacuum(self, oldest):
+        """Removes what nobody can see any more. oldest is the longest-running reader."""
+        self.versions = [v for v in self.versions if not (v["ended_by"] and v["ended_by"] in oldest["sees"])]
+```
+
+I see a version if the one who made it had finished when I started, and the one who ended it hadn't. No locks are involved, only a comparison of numbers. (The real thing also handles aborted transactions, and marks rows so that it doesn't look them up each time.)
+
+## When is the snapshot taken?
+
+- **Read committed**: a new one for each **statement**. Two queries in one transaction can see different worlds.
+- **Repeatable read**: one for the whole **transaction**. That's what the report wants.
+
+```py
+# A consistent report in Django, needs PostgreSQL
+with transaction.atomic(), connection.cursor() as c:
+    c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    total = Account.objects.aggregate(Sum("balance"))
+    ...
+```
+
+`pg_dump` works the same way. That's why a backup of a busy database is consistent without stopping it.
+
+## The rubbish
+
+Every `UPDATE` leaves the old version behind, and every `DELETE` only marks. My test: 100,000 rows, 3.5 MB. After updating each row five times inside one transaction: **21 MB**. Same data, six times the space, and a full scan reads all of it.
+
+**VACUUM** goes through the table and marks dead versions as free. PostgreSQL starts it by itself (autovacuum) when about 20% of a table has changed. Two things people are surprised by:
+
+- Afterwards the file isn't smaller. The space is **reused**, not given back.
+- It may only remove what **no** transaction can still see.
+
+The second one causes the classic outage:
+
+```mermaid One forgotten transaction, and nothing can be cleaned.
+flowchart TD
+  A[Someone opens BEGIN and goes for lunch] --> B[Vacuum must keep every version since then]
+  B --> C[Tables and indexes grow]
+  C --> D[Queries read more and more dead rows]
+  D --> E[Everything gets slow, for no visible reason]
+  class A look
+  class E clash
+```
+
+Find it, and set a limit so that it can't happen again:
+
+```sql
+SELECT pid, now() - xact_start AS open_for, state, query
+FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY 2 DESC LIMIT 5;
+
+ALTER DATABASE shop SET idle_in_transaction_session_timeout = '60s';
+```
+
+## Not everyone does it alike
+
+| | PostgreSQL | MySQL (InnoDB), Oracle |
+|---|---|---|
+| New version | Written next to the old one | Written over the old one |
+| Old version | Stays in the table | Moves to an undo log |
+| Cost of an update | New entries in the indexes too, unless a shortcut (HOT) applies | Smaller |
+| Long reports | Table grows | The undo log grows, and old rows must be rebuilt |
+| Cancelling | Instant | Must undo step by step |
+
+HOT helps when the page has room left and no **indexed** column changed. For a table with constant updates, `fillfactor = 80` leaves that room. It's also one more reason not to index a column that changes every second.
+
+<Note kind="trap" title="Common mistake: a counter in the user's row">
+`UPDATE users SET last_seen = now()` on every click. With 1,000 clicks a second you write 1,000 new versions of whole user rows each second. Keep such values in Redis, or in a small table of their own, and write them once a minute.
+</Note>
+
+<Trade gain={["Reports and payments at the same time", "Consistent backups while running", "Cancelling a transaction is cheap (in PostgreSQL)"]} cost={["Space for versions nobody wants", "Background work that you must watch", "Reads may see slightly old data. That's the point, but don't base a write on it"]} />
+
+<Fit yes={["You get it without asking in PostgreSQL, MySQL, Oracle and many others", "Mixed work: short changes and long reads"]} no={["It doesn't replace locks. For \"read, decide, write\" see [transactions](/learn/system-design/transactions)", "Hour-long reports on the main database. Run them on a [replica](/learn/system-design/replication) or a warehouse"]} />
+
+## Interview questions
+
+<Check q="Readers don't block writers. Do writers block writers?">
+Yes, on the same row. The second one waits until the first commits or cancels. Then, depending on the level, it goes on with the new value or gets an error.
+</Check>
+<Check q="Why did my table not shrink after I deleted half of it?">
+The rows are only marked. Vacuum makes the space usable for new rows, but it stays in the file. `VACUUM FULL` rewrites the table and gives it back, and locks it completely while it does. `pg_repack` does it without the long lock.
+</Check>
+<Check q="Why must a snapshot remember more than just 'the highest number'?">
+Because transaction 90 may still be running while 95 has already committed. "Everything below 95" would show unfinished work of 90. So it also keeps a list of those in progress.
+</Check>
+
+## Try it yourself
+
+1. Use the `Table` class: start a report, change a row in another transaction, commit, and read again from the report. Then run `vacuum` with the report still open, and after it ends.
+2. In PostgreSQL, watch `SELECT ctid, xmin, xmax` while you update a row three times. `ctid` is the place in the file.

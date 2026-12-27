@@ -1,0 +1,125 @@
+---
+title: Time-series databases
+summary: Millions of small measurements a second, written once, read as curves, and thrown away with age.
+goals: ["Say what makes measurements special", "Explain how a value shrinks from 16 bytes to about 1.5", "Avoid the mistake that kills most monitoring systems"]
+needs: [inside-a-database, sharding]
+icon: chart
+checked: 2026-12-28
+takeaways: ["Measurements arrive in time order, are never changed, and are read as ranges.", "Neighbouring values look alike, so storing differences makes them tiny.", "Every new combination of labels is a new series. Never put a user id into a label."]
+related: [observability, stream-processing, analytics]
+sources: [["Pelkonen and others: Gorilla, a fast in-memory time series database", "https://www.vldb.org/pvldb/vol8/p1816-teller.pdf"], ["Prometheus: Storage", "https://prometheus.io/docs/prometheus/latest/storage/"], ["Prometheus: Metric and label naming", "https://prometheus.io/docs/practices/naming/"], ["Timescale documentation", "https://docs.timescale.com/"]]
+---
+10,000 machines report 100 values each, every 10 seconds. That's **100,000 rows a second**, day and night, 8.6 billion a day. And what do people ask? "Show me the processor load of this machine for the last hour."
+
+An ordinary table can hold that for a while. Then the index is bigger than the data, and deleting old rows takes longer than new ones take to arrive.
+
+<Note title="Think of it like this">
+A nurse writes a patient's temperature every hour. She doesn't write "28 December 2026, 14:00, bed 12, temperature 37.2" each time. She has **one sheet for each bed**, with the hours printed along the top, and writes only the little changes. At the end of the month, the sheets are summed up in one line and archived.
+</Note>
+
+## What's special
+
+- Only **new** rows, nearly always with the present time.
+- Hardly any changes to old ones.
+- Read as **ranges**: "from 10 to 11", for one or a few series.
+- **Old data loses value.** Yesterday you want every 10 seconds. For last year, one value an hour is fine.
+
+A **series** is one measured thing: a name plus labels, such as `cpu_usage{host="web-3", core="0"}`. Time-series databases store each series by itself, sorted by time.
+
+## Making it tiny
+
+Time (8 bytes) plus value (8 bytes) is 16 bytes for each point. But look at real ones:
+
+```text
+time    10:00:00  10:00:10  10:00:20  10:00:30
+value       62.0      62.0      62.5      62.5
+```
+
+The steps in time are always the same. So don't store the time, and not even the step, but the **change of the step**: 0, 0, 0. And if a value equals the last one, a single bit says "same again".
+
+```python
+def pack_times(times):
+    """Store the first time, the first step, then only how much the step changed."""
+    steps = [b - a for a, b in zip(times, times[1:])]
+    return [times[0], steps[0]] + [b - a for a, b in zip(steps, steps[1:])]
+
+def unpack_times(packed):
+    times, step = [packed[0], packed[0] + packed[1]], packed[1]
+    for change in packed[2:]:
+        step += change
+        times.append(times[-1] + step)
+    return times
+```
+
+`[1000, 1010, 1020, 1030, 1041]` becomes `[1000, 10, 0, 0, 1]`. Nearly all zeros, and a zero needs just one bit. Facebook's Gorilla paper describes this together with a similar trick for the values, and reports an average of [1.37 bytes a point](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf) instead of 16. Prometheus uses the same idea.
+
+## How it's stored
+
+```mermaid New data in memory, older data in blocks by time, old data only as averages.
+flowchart TD
+  W[100,000 points a second] --> M[Memory, last 2 hours]
+  W --> L[(Log, for crashes)]
+  M -->|every 2 hours| B[(Block of 2 hours, packed)]
+  B -->|merge| C[(Block of a day)]
+  C -->|after 30 days| R[(One value an hour)]
+  R -->|after 2 years| X[Delete the whole block]
+  class M look
+```
+
+Follow a point down. It lands in memory and in a log. After two hours, a whole block goes to disk, packed and never changed again. If you've read about [LSM trees](/learn/system-design/inside-a-database), this looks familiar. Deleting means removing a **file**, which is instant.
+
+Turning many points into few is called **downsampling**. Keep minimum, maximum, sum and count, not only the average. Otherwise a spike of 100% for ten seconds becomes a harmless 3% an hour later.
+
+```python
+def downsample(points, width):
+    """points: (time, value). Returns {start: (min, max, average)}."""
+    groups = {}
+    for t, v in points:
+        groups.setdefault(t - t % width, []).append(v)
+    return {start: (min(v), max(v), sum(v) / len(v)) for start, v in groups.items()}
+```
+
+## The mistake that kills it: cardinality
+
+Every **combination** of label values is a series of its own. `requests{method, status, host}` with 5 methods, 10 codes and 50 hosts makes 2,500 series. Fine.
+
+Now somebody adds `user_id`. With a million users you have up to 2.5 **billion** series, each with its own memory. Prometheus runs out of memory within minutes, exactly during the incident when you need it.
+
+The rule: a label may only have **few and known** values. User ids, order numbers, addresses with ids in them, and e-mail addresses belong into [logs or traces](/learn/system-design/observability).
+
+## Which one?
+
+| | Good at | Think about |
+|---|---|---|
+| Prometheus | Monitoring servers and services. It fetches the values itself | One machine. Long storage needs Thanos, Mimir or similar |
+| TimescaleDB | Time series **and** ordinary SQL with joins. It's an extension of PostgreSQL | You run PostgreSQL, with all that belongs to it |
+| InfluxDB | Sensors, devices that send values | Its query languages changed between versions |
+| ClickHouse | Huge amounts, analysis over many series | Not made for single quick lookups |
+| Plain PostgreSQL with partitions and a BRIN index | Some thousand points a second | Enough for more projects than you'd think |
+
+<Note kind="trap" title="Common mistake: money in a monitoring tool">
+Prometheus is built to stay alive in a crisis. For that it accepts gaps and rounding, and it estimates between two points. "Requests a second" can be 4.98. That's perfect for alarms and wrong for an invoice. Count money in a [real database](/learn/system-design/transactions).
+</Note>
+
+**Security:** curves say a lot. Electricity use shows when a family is on holiday. Treat them as personal data if they belong to a person.
+
+<Trade gain={["Ten times less space, or better", "Fast ranges and averages", "Old data goes away by itself"]} cost={["Changing or deleting single points is slow", "Joins with other data are hard, except in SQL-based ones", "Too many label combinations break it"]} />
+
+<Fit yes={["Server metrics, sensors, prices, energy", "A lot of new data, asked for by time"]} no={["Orders and bookings that change state", "Events you need one by one, with all details. Use [logs or a stream](/learn/system-design/kafka)"]} />
+
+## Interview questions
+
+<Check q="Why not simply use a table with an index on time?">
+It works up to some thousand points a second. Beyond that, each row carries 20 to 30 bytes of overhead plus index entries for 16 bytes of data, and deleting old rows causes endless cleaning. Partitions by day solve the second problem, column storage the first.
+</Check>
+<Check q="Your Prometheus runs out of memory after a release. Where do you look first?">
+For a new label with many values. Ask for the metrics with the most series. A path that contains ids is the usual suspect: `/orders/123` should be recorded as `/orders/:id`.
+</Check>
+<Check q="Why keep the maximum when downsampling?">
+Because averages hide exactly what you look for later. "Was the disk ever full that day?" can't be answered from hourly averages.
+</Check>
+
+## Try it yourself
+
+1. Pack times that come every 10 seconds, and then the same with a little random delay. What do you notice about the size of the numbers?
+2. Count the series of your own monitoring: multiply the possible values of all labels of one metric.

@@ -1,0 +1,132 @@
+---
+title: Inside object storage
+summary: How to keep exabytes of files on disks that die every day, without losing one.
+goals: ["Separate metadata from data, and say why", "Compare copies with erasure coding", "Upload, check and serve large files"]
+needs: [sharding, consistent-hashing]
+cover: { viz: agree/erasure, step: 3 }
+checked: 2026-12-28
+takeaways: ["Names and places live in a database. Bytes live in big, dumb, unchanging files.", "Erasure coding survives as many failures as copies, for half the space.", "With enough disks, something is always broken. Repair is the normal state."]
+related: [cloud/object-storage, file-sync, http-and-cdn-caching]
+sources: [["Dropbox: Inside the Magic Pocket", "https://dropbox.tech/infrastructure/inside-the-magic-pocket"], ["InfoQ: Magic Pocket, Dropbox's exabyte-scale blob storage", "https://www.infoq.com/articles/dropbox-magic-pocket-exabyte-storage"], ["Beaver and others: Finding a needle in Haystack (Facebook)", "https://www.usenix.org/conference/osdi10/finding-needle-haystack-facebooks-photo-storage"], ["Amazon S3: Multipart upload", "https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html"]]
+---
+You know [how to use S3](/learn/cloud/object-storage): put a file in, get it out. But how would you **build** it?
+
+Say you have 10,000 disks. If 1% to 2% of disks die in a year, one breaks **every two or three days**. And you've promised that no file will ever be lost.
+
+<Note title="Think of it like this">
+A huge coat check. At the counter there's a book: "ticket 4711 hangs in hall 3, row 12, hook 5". The halls know nothing about guests. They only hang and hand out. If a hall floods, the book says what was in it, and everything is hung again somewhere else, from the second copy.
+</Note>
+
+## Two very different jobs
+
+| | Metadata | Data |
+|---|---|---|
+| What | Name, size, owner, where the pieces are | The bytes |
+| Size | About 1 KB for each file | Up to terabytes |
+| Needs | Many small, exact changes | Cheap space, long rows of bytes |
+| Fits | A [distributed database](/learn/system-design/distributed-databases), sharded by name | Big files on simple disks |
+
+```mermaid Uploading. The name is written last, so nobody ever sees half a file.
+sequenceDiagram
+  participant C as Client
+  participant G as Gateway
+  participant D as Disk servers
+  participant M as Metadata
+  C->>G: PUT cat.jpg
+  G->>D: pieces, to different racks
+  D-->>G: stored and checked
+  G->>M: cat.jpg = pieces 7, 8, 9
+  M-->>G: ok
+  G-->>C: 200
+```
+
+The order is what makes it safe. If the gateway dies before the last step, some pieces lie around that no name points to. A cleaning job removes them later. Never the other way round: a name that points to nothing is a lost file.
+
+It also explains why object storage has no real folders and no "change byte 500". A name leads to a finished thing. A new version is a **new** thing, and the name is moved over. Data that never changes can be copied, cached and checked without any locks.
+
+## Many small files in few big ones
+
+A billion pictures as a billion files on an ordinary disk is terrible. Each needs several disk movements only to find it. So storage servers pack thousands of objects into one large file of, say, 1 GB, and keep a small table in memory: object 4711 starts at byte 88,120 and is 204 KB long. One movement, one read. Facebook's [Haystack](https://www.usenix.org/conference/osdi10/finding-needle-haystack-facebooks-photo-storage) paper made this famous.
+
+## Copies or arithmetic
+
+<Viz name="agree/erasure" />
+
+The simplest version of the arithmetic uses XOR, and you can try it at once:
+
+```python
+from functools import reduce
+
+def split(data, k):
+    size = -(-len(data) // k)
+    return [data[i * size:(i + 1) * size].ljust(size, b"\0") for i in range(k)]
+
+def xor(pieces):
+    return bytes(reduce(lambda a, b: a ^ b, column) for column in zip(*pieces))
+
+def store(data, k=4):
+    pieces = split(data, k)
+    return pieces + [xor(pieces)]                 # one extra piece
+
+def rebuild(pieces):
+    """Any single missing piece is the XOR of all the others."""
+    lost = pieces.index(None)
+    return pieces[:lost] + [xor([p for p in pieces if p is not None])] + pieces[lost + 1:]
+```
+
+Four pieces plus one: you survive the loss of any **one**, for 25% more space. Reed–Solomon does the same with several extra pieces.
+
+| | Space | Survives | Reading | Repair |
+|---|---|---|---|---|
+| 3 copies | 3.0 × | 2 lost | From any copy, fast | Copy one |
+| 4 + 2 | 1.5 × | 2 lost | From 4 places | Read 4 pieces to make 1 |
+| 10 + 4 | 1.4 × | 4 lost | From 10 places | Read 10 to make 1 |
+
+So keep copies for hot data and pieces for cold data. Dropbox [describes](https://dropbox.tech/infrastructure/inside-the-magic-pocket) such a split: more copies for recent uploads, a more efficient encoding for the rest.
+
+Spreading matters as much as counting. All pieces in one rack die with one power supply. Put them in different racks, better in different [zones](/learn/cloud/regions-and-zones).
+
+## Rot
+
+Disks don't only die loudly. Now and then a bit flips quietly, and nobody notices until you read it in three years. So keep a **checksum** with each piece, test it on every read, and let a slow job read **everything** over and over. A bad piece is rebuilt from the others. Without that job, damage collects until too many pieces are bad at once.
+
+The race is always between *how fast things break* and *how fast you repair*. That's why repair runs from many disks to many disks in parallel, not onto one spare.
+
+## Large files
+
+A 5 GB upload breaks after 4.9 GB on hotel Wi-Fi. So cut it into parts of 8 to 100 MB: upload several at once, repeat only the failed part, and say "complete" at the end. Reading works the same way with the `Range` header. It's also how video players jump to minute 40.
+
+```http
+GET /film.mp4
+Range: bytes=1000000-1999999
+→ 206 Partial Content
+```
+
+And let clients upload [directly with a signed link](/learn/cloud/object-storage), so that your app servers never touch the bytes.
+
+<Note kind="trap" title="Common mistake: forgotten upload parts">
+Uploads that never finished leave their parts behind. You can't see them in a normal listing, and you pay for them every month. Add a rule that deletes unfinished uploads after 7 days.
+</Note>
+
+**Security:** encrypt each object with its own key, and that key with a [master key](/learn/system-design/encryption-and-secrets). Check rights on every request, and make "public" something that takes effort.
+
+<Trade gains="This design gives you" costs="And costs" gain={["Space that grows for ever by adding machines", "Failures that nobody outside notices", "Very low price for each GB"]} cost={["No changes inside a file", "Tens of milliseconds, not one", "A metadata system that must never be wrong"]} />
+
+<Fit yes={["Build your own: only at enormous size, or on your own hardware (then look at Ceph or MinIO first)", "Use someone else's: everybody else"]} no={["For a database's own files. They need changes in place: use a disk", "For millions of files of 200 bytes. Put them in a database, or bundle them"]} />
+
+## Interview questions
+
+<Check q="Why write the metadata last?">
+So that a file exists only when all its bytes are safe. A crash in between leaves rubbish that can be cleaned up, never a name without content.
+</Check>
+<Check q="You have 6 pieces, 4 needed. Two disks die in the same hour. What now?">
+You still have exactly 4, so nothing is lost, but there's no safety left. These objects go to the front of the repair queue, before those that miss only one piece.
+</Check>
+<Check q="How would you find duplicate files?">
+Name content by its hash. If the hash is already there, only add a pointer and count how many point to it. Delete the bytes when the count reaches zero. See [file sync](/learn/system-design/file-sync). Be careful between customers: "it's already here" tells one customer what another one has.
+</Check>
+
+## Try it yourself
+
+1. Store a sentence with `store`, set one piece to `None` and rebuild it. Then set two to `None`. What can you say about the result?
+2. Work out the space for 1 PB with 3 copies and with 10 + 4. At $20 for each TB a month, what's the difference in a year?

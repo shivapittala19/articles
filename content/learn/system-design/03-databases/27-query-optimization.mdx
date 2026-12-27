@@ -1,0 +1,145 @@
+---
+title: Making queries fast
+summary: Read the database's own plan, find the line that lies, and fix that.
+goals: ["Read an EXPLAIN ANALYZE without fear", "Fix the five most common causes of slow queries", "Find the queries that are worth your time"]
+needs: [indexes, data-modelling]
+icon: chart
+checked: 2026-12-28
+takeaways: ["Don't guess. `EXPLAIN (ANALYZE, BUFFERS)` shows what really happened.", "Look for many rows read and few kept, and for guesses that are far off.", "Sort queries by total time, not by the slowest single one."]
+related: [indexes, connection-pools, performance]
+sources: [["PostgreSQL: Using EXPLAIN", "https://www.postgresql.org/docs/current/using-explain.html"], ["PostgreSQL: pg_stat_statements", "https://www.postgresql.org/docs/current/pgstatstatements.html"], ["PostgreSQL: Extended statistics", "https://www.postgresql.org/docs/current/planner-stats.html"], ["MySQL: EXPLAIN output format", "https://dev.mysql.com/doc/refman/8.4/en/explain-output.html"]]
+---
+The order page takes 4 seconds. Someone suggests a bigger server, someone else a cache. A third person asks the database what it's doing, and finds that it reads a million rows to show twenty.
+
+One word changed in the query. 4 ms.
+
+<Note title="Think of it like this">
+You ask a taxi driver to take you to the station. You don't tell him the way. He chooses it from what he knows about the traffic. Usually he's right. If his knowledge is a year old, he drives into the new building site. `EXPLAIN` is asking: "Which way will you take, and why?"
+</Note>
+
+## Reading a plan
+
+A question with a join, on the million orders from the [index lesson](/learn/system-design/indexes): sales of one day for each city.
+
+```sql
+EXPLAIN (ANALYZE, COSTS OFF)
+SELECT c.city, sum(o.total)
+FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at >= '2026-06-01' AND o.created_at < '2026-06-02'
+GROUP BY 1;
+```
+
+```text
+HashAggregate (actual time=18.791..18.795 rows=4)
+  -> Hash Join (actual time=17.247..18.496 rows=2880)
+       Hash Cond: (o.customer_id = c.id)
+       -> Index Scan using orders_time on orders o (actual time=0.023..0.347 rows=2880)
+       -> Hash (actual time=17.113..17.114 rows=100000)
+            -> Seq Scan on customers c (actual time=0.007..7.078 rows=100000)
+Execution Time: 18.846 ms
+```
+
+Read it **from the inside out**. Each arrow feeds the line above it.
+
+1. Orders of that day come from the index: 2,880 rows in 0.3 ms. Good.
+2. **All** 100,000 customers are read and put into a hash table: 17 ms. That's where the time goes.
+3. The two are joined, then added up for four cities.
+
+`actual time=a..b` means: the first row after `a` ms, the last after `b`. The number includes everything below it, so compare a line with its children to see its own part.
+
+## Three ways to join
+
+| | How | Best when |
+|---|---|---|
+| Nested loop | For each row here, look there | Few rows, and an index on the other side |
+| Hash join | Put one side into a hash table, run through the other | Many rows, no useful order |
+| Merge join | Both sorted, walk in step | Both sides already come sorted |
+
+The planner estimates the cost of each and takes the cheapest. Its estimates come from **statistics**: samples of your data that `ANALYZE` collects. So the most important thing in a plan is the difference between **expected** and **actual** rows (without `COSTS OFF` you see both). `rows=1` expected and `rows=50000` actual means that the planner chose a nested loop for one row, and it ran fifty thousand times.
+
+```python
+def cost(outer, inner, inner_has_index):
+    """Rough number of rows touched by each kind of join."""
+    import math
+    lookup = math.log2(max(inner, 2)) if inner_has_index else inner
+    return {"nested loop": outer * lookup, "hash join": outer + inner}
+
+def choose(outer, inner, inner_has_index=True):
+    c = cost(outer, inner, inner_has_index)
+    return min(c, key=c.get)
+```
+
+For 10 orders and 100,000 customers, the nested loop wins. For 50,000 orders, the hash join does. If the planner **believes** it's 10 and it's 50,000, you wait.
+
+## The five usual suspects
+
+**1. A function around the column.** The index is sorted by `created_at`, not by `date(created_at)`.
+
+```sql
+WHERE date(created_at AT TIME ZONE 'UTC') = '2026-03-01'              -- 80 ms
+WHERE created_at >= '2026-03-01' AND created_at < '2026-03-02'        -- 0.4 ms
+```
+
+Both numbers are from my machine. The result is the same 2,880 rows.
+
+**2. A missing index**, or one in the wrong order. "Rows Removed by Filter: 999984" is the sign.
+
+**3. N+1 queries.** The plan of each looks perfect, and there are 200 of them. You find these by counting queries for each page, not with `EXPLAIN`. In Django: `select_related`, `prefetch_related`, and a test with `assertNumQueries`.
+
+**4. A far `OFFSET`.** Skipping 900,000 rows took 85 ms and read 2,463 pages. Starting after a known id took 0.03 ms and read 4. See [pagination](/learn/system-design/rest-api-design).
+
+**5. Too much data.** `SELECT *` fetches the 40 KB description for a list that shows names. It also makes index-only scans impossible.
+
+## Which query is worth it?
+
+A report takes 30 seconds, once a day. A small query takes 20 ms, 500 times a second. Which one do you fix? The second: it uses **10 seconds of work every second**. Switch on `pg_stat_statements` and ask:
+
+```sql
+SELECT round(total_exec_time) AS ms_in_total, calls, round(mean_exec_time, 1) AS ms_each, left(query, 60)
+FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;
+```
+
+The first three lines are usually half of your load.
+
+```mermaid A way of working that doesn't depend on luck.
+flowchart TD
+  A[Find the query with the most total time] --> B[EXPLAIN ANALYZE with real values]
+  B --> C{Reads much more than it returns?}
+  C -->|yes| D[Index, or rewrite the condition]
+  C -->|no| E{Called too often?}
+  E -->|yes| F[Join them, or cache]
+  E -->|no| G[Do less, or do it earlier]
+  D --> H[Measure again]
+  F --> H
+  G --> H
+  class H done
+```
+
+<Note kind="trap" title="Common mistake: testing on your laptop">
+With 200 rows, everything is fast, and the planner rightly ignores your index, so you conclude that it doesn't work. Plans depend on the **amount** and the distribution of data. Test on a copy with realistic size. And run the query twice: the first run may read from disk, the second from memory.
+</Note>
+
+`EXPLAIN ANALYZE` really **runs** the query. For an `UPDATE`, wrap it in `BEGIN … ROLLBACK`.
+
+**Security:** slow queries are also an attack. A search box that allows `%a%` on a big table lets anybody keep your database busy. Set `statement_timeout` for the web user, for example 5 seconds.
+
+<Trade gains="Tuning queries gives you" costs="And costs" gain={["Often 10 to 1,000 times faster, for free", "Less load, so everything else gets faster too"]} cost={["Time, and knowledge of your data", "Indexes slow down writing", "SQL that's harder to read, if you overdo it"]} />
+
+<Fit yes={["Before you add a cache, a replica or a bigger server", "When one page is slow and others aren't", "As a habit: look at the top ten once a month"]} no={["The database is bored, and the time is lost elsewhere. [Measure](/learn/system-design/observability) first", "A query that runs once a year"]} />
+
+## Interview questions
+
+<Check q="A query is fast in psql and slow in the app. How can that be?">
+Different values, for which another plan would be right. A prepared statement with a general plan. A connection that waits for a free place in the pool. Or the app fetches 100,000 rows and spends its time turning them into objects.
+</Check>
+<Check q="What does it mean if the planner expects 1 row and gets 50,000?">
+Its statistics are old or too simple. Run `ANALYZE`. If two columns depend on each other, like city and postcode, create extended statistics so that it knows.
+</Check>
+<Check q="Is a sequential scan always bad?">
+No. For small tables, or when you need most of the rows, it's the fastest way.
+</Check>
+
+## Try it yourself
+
+1. Take the plan at the top. How would you avoid reading 100,000 customers? (Think about what you'd want if the day had only 50 orders.)
+2. Turn on `pg_stat_statements` in a project and improve the first query on the list.

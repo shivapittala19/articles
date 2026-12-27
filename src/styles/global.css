@@ -33,6 +33,9 @@ body { color: var(--ink); font: 400 1.0625rem/1.7 var(--sans); -webkit-font-smoo
 .diagram text { font-family: var(--sans); }
 .diagram text[font-size="11"], .diagram text[font-size="10"] { font-size: 12px; }
 .diagram [stroke-width="1"], .diagram [stroke-width="0.75"] { stroke-width: 1.4px; }
+.er text { font: 500 13px var(--sans); fill: var(--ink); stroke: none; dominant-baseline: central; }
+.er .er-name { font-weight: 650; }
+.er .er-soft, .er > g:last-child text { fill: var(--soft); font-size: 12px; font-weight: 400; }
 .diagram .m-edge-label rect { stroke: none; }
 
 /* Capacity estimates */

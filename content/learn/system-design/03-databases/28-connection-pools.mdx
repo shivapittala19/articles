@@ -1,0 +1,138 @@
+---
+title: Connection pools
+summary: Why 20 connections can serve 2,000 users, and why more connections make it slower.
+goals: ["Explain what opening a connection costs", "Choose a pool size with a reason", "Recognise an exhausted pool"]
+needs: [tcp-and-udp, transactions]
+cover: { viz: load/queueing, step: 3 }
+checked: 2026-12-28
+takeaways: ["Opening is expensive, so keep connections and lend them out.", "A small pool that's always busy beats a big one that fights over the processor.", "Count all pools together: servers × processes × size."]
+related: [latency-and-throughput, circuit-breakers, transactions, cloud/serverless]
+sources: [["PostgreSQL wiki: Number of database connections", "https://wiki.postgresql.org/wiki/Number_Of_Database_Connections"], ["PgBouncer: Features and pooling modes", "https://www.pgbouncer.org/features.html"], ["HikariCP: About pool sizing", "https://github.com/brettwooldridge/HikariCP/wiki/About-Pool-Sizing"], ["Django: Persistent connections and pooling", "https://docs.djangoproject.com/en/stable/ref/databases/"]]
+---
+Your page needs a query of 2 ms. Before it can ask, it opens a connection: a TCP handshake, TLS, a password check, and PostgreSQL starts a **whole new process** for you. Together 10 to 50 ms. Then the connection is thrown away.
+
+You spend ten times longer on saying hello than on talking.
+
+<Note title="Think of it like this">
+A company with 200 employees has 8 cars. Nobody buys a car for a trip and scraps it afterwards. You take a key from the board, drive and hang it back. If all are out, you wait a moment. And if you bought 200 cars, you'd only find out that the road has two lanes.
+</Note>
+
+## Lending instead of opening
+
+```mermaid Many requests, few connections. Each one is borrowed for a moment.
+flowchart TD
+  R1[Request] --> P[Pool of 3]
+  R2[Request] --> P
+  R3[Request] --> P
+  R4[Request] -.->|waits| P
+  P --> C1[Connection] --> D[(Database)]
+  P --> C2[Connection] --> D
+  P --> C3[Connection] --> D
+  class P look
+```
+
+A pool in twenty lines. All real ones have these same decisions: how many, how long to wait, what to do with a broken one.
+
+```python
+import queue
+from contextlib import contextmanager
+
+class PoolEmpty(Exception):
+    pass
+
+class Pool:
+    def __init__(self, connect, size):
+        self.connect, self.free, self.opened = connect, queue.LifoQueue(), 0
+        for _ in range(size):
+            self.free.put(None)                       # a place, not opened yet
+
+    @contextmanager
+    def borrow(self, wait=1.0):
+        try:
+            conn = self.free.get(timeout=wait)
+        except queue.Empty:
+            raise PoolEmpty(f"no connection within {wait} s")
+        try:
+            if conn is None:
+                conn = self.connect()
+                self.opened += 1
+            yield conn
+        except Exception:
+            conn = None                               # perhaps broken: open a new one next time
+            raise
+        finally:
+            self.free.put(conn)                       # always give the place back
+```
+
+The last lines matter most. If one path through your code forgets to give a connection back, the pool loses one place each time. After an hour, everything stops. `with pool.borrow() as conn:` makes forgetting impossible.
+
+## How big?
+
+People feel that more must be better. Look at what happens inside a server with 8 cores. At any moment, 8 queries can really compute. With 200 active ones, the operating system keeps switching between them, they fight over locks and memory, and **all of them get slower**.
+
+A well-known starting point: **cores × 2, plus a few** if queries wait for disks. For 8 cores, about 20. That sounds too small, so do the sum. If a query takes 2 ms, one connection does 500 a second, and 20 do **10,000 a second**.
+
+```python
+import math
+
+def pool_size(queries_per_second, ms_each, spare=1.5):
+    """Little's law: how many are in use at the same moment, plus some room."""
+    return math.ceil(queries_per_second * ms_each / 1000 * spare)
+
+def total_connections(servers, processes, pool, others=10):
+    """What the database really sees."""
+    return servers * processes * pool + others
+```
+
+2,000 queries a second at 2 ms each need `pool_size(2000, 2)` = 6. Now the second function, which most people forget: 10 servers × 8 processes × a pool of 10 = 800, plus the rest. PostgreSQL allows **100** by default. On the day you add two servers "to be safe", the database refuses everyone.
+
+## A pool for the pools
+
+When many processes each keep a few, put one shared pool in between. For PostgreSQL that's **PgBouncer**, or the cloud's version of it.
+
+| PgBouncer mode | You keep the connection | Watch out |
+|---|---|---|
+| Session | Until you disconnect | Saves little |
+| Transaction | For one transaction | `SET`, session locks and `LISTEN` don't work as you expect |
+| Statement | For one statement | No transactions |
+
+**Transaction mode** is the useful one: 2,000 clients can share 30 real connections, because most of them are thinking, not querying. In Django, set `CONN_MAX_AGE = 0` and turn off server-side cursors with it.
+
+[Serverless functions](/learn/cloud/serverless) need this most of all: a thousand copies start within a second, and each opens its own connection.
+
+## What an exhausted pool looks like
+
+Every page is slow, the processor is bored, and the database is bored too. The time goes into **waiting for a connection**. Usual reasons:
+
+- One query got slow. Each connection is held longer, so by Little's law you need more of them at once.
+- Somebody calls an outside service while holding one.
+- A connection is lost now and then on some error path.
+
+So measure "time spent waiting for the pool" as a number of its own. And set a **short** wait, like one second. An honest error after one second is better than 30 seconds of silence while [everything piles up](/learn/system-design/circuit-breakers).
+
+<Note kind="trap" title="Common mistake: raising the limit in the emergency">
+The pool is empty, so you change 20 to 200. For a minute it's better. Then the database, which was the slow part, gets ten times as many queries at once and falls over completely. An empty pool is usually a **symptom**. Look for the slow query.
+</Note>
+
+The same idea works for HTTP between services. `requests.get(…)` opens a new connection every time. Use a `requests.Session()` or one shared `httpx.Client()`, and you save the [handshake](/learn/system-design/tcp-and-udp) on every call.
+
+<Trade gain={["No handshake for each request", "Protects the database: never more than N at once", "Waiting happens in the app, where you can see it"]} cost={["A size to choose and to watch", "Old connections can be dead. Test them or limit their age", "Transaction-mode pools forbid a few features"]} />
+
+<Fit yes={["Every app that talks to a database or calls another service often", "A shared pool: many processes, or serverless"]} no={["A script that runs once", "As a cure for slow queries"]} />
+
+## Interview questions
+
+<Check q="Why can fewer connections give more throughput?">
+Because the processor and disks have a fixed amount to give. Beyond a point, more queries at once only add switching and lock fights. The same work, done in order, finishes sooner.
+</Check>
+<Check q="Where should the timeout for getting a connection be: longer or shorter than the user's patience?">
+Much shorter. If the user gives up after 10 seconds, waiting 30 for a connection only does work that nobody wants any more.
+</Check>
+<Check q="PgBouncer in transaction mode: why might SET not work?">
+The setting stays with the real connection, and your next transaction may get a different one. Worse, someone else gets the one with your setting. Use `SET LOCAL` inside the transaction.
+</Check>
+
+## Try it yourself
+
+1. Make a `Pool` of 2 and borrow three times without giving back. Then raise an error inside `with` and check that the place comes back.
+2. Work out `total_connections` for your own setup. Compare it with `SHOW max_connections`.

@@ -1,0 +1,118 @@
+---
+title: Backup and recovery
+summary: How to get back to one minute before the mistake, and how to know that you really can.
+goals: ["Combine a full backup with the log to reach any moment", "Say what RPO and RTO mean for your data", "Test a restore, regularly and automatically"]
+needs: [inside-a-database, replication]
+icon: bucket
+checked: 2026-12-28
+takeaways: ["Replicas protect you from dead machines. Backups protect you from people.", "Base backup plus log archive means that you can return to any second.", "A backup you've never restored is a hope, not a backup."]
+related: [replication, recovery-and-chaos, cloud/disaster-recovery, object-storage-inside]
+sources: [["PostgreSQL: Continuous archiving and point-in-time recovery", "https://www.postgresql.org/docs/current/continuous-archiving.html"], ["PostgreSQL: pg_dump", "https://www.postgresql.org/docs/current/app-pgdump.html"], ["pgBackRest user guide", "https://pgbackrest.org/user-guide.html"], ["GitLab: Postmortem of database outage of January 31, 2017", "https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/"]]
+---
+Friday, 16:40. A script to clean up test orders has a mistake in its `WHERE`. By 16:41 there are no orders at all. Your three replicas have repeated it carefully.
+
+You have a backup from last night. Restore it, and you lose all of Friday. Isn't there something better?
+
+<Note title="Think of it like this">
+You write a novel. Once a week you print the whole book, and every sentence you change goes into a diary. If the house burns, you take last Sunday's print and follow the diary, sentence by sentence. And you can **stop** just before the evening when you deleted chapter nine.
+</Note>
+
+## Three kinds
+
+| | Logical (`pg_dump`) | Physical copy | Copy plus log archive |
+|---|---|---|---|
+| What | SQL that rebuilds everything | The files themselves | The files, and every change since |
+| Goes back to | When it started | When it was made | **Any second** |
+| 1 TB takes | Many hours, restoring even longer | An hour or so | The same, plus replaying |
+| Other version, or one table | Yes | No | No |
+
+The third is called **point-in-time recovery** (PITR). It needs the [write-ahead log](/learn/system-design/inside-a-database): the database writes every change there anyway. You only have to save each finished piece somewhere safe.
+
+```mermaid Back to Friday, 16:39.
+flowchart TD
+  B[(Copy from Thursday night)] --> R[New server]
+  L[(Archived log, all of Friday)] --> R
+  R -->|replay, stop at 16:39| D[(Database just before the mistake)]
+  D --> X[Fetch the lost orders from here]
+  class D done
+```
+
+Notice the last arrow. You usually **don't** replace the live database, because people have ordered since 16:41. You build a second one next to it and copy the missing rows over.
+
+The idea in code:
+
+```python
+def restore(base, log, until):
+    """base: (time, rows). log: (time, key, value) in order. value None means deleted."""
+    taken, rows = base[0], dict(base[1])
+    for at, key, value in log:
+        if at <= taken:
+            continue                         # already in the copy
+        if at > until:
+            break                            # stop just before the mistake
+        if value is None:
+            rows.pop(key, None)
+        else:
+            rows[key] = value
+    return rows
+```
+
+With PostgreSQL you'd write `recovery_target_time = '2026-12-25 16:39:00+05:30'`. Tools like pgBackRest and WAL-G do the rest, and with a [managed database](/learn/cloud/relational-databases) it's a date picker.
+
+## Two numbers to agree on
+
+- **RPO**, recovery point objective: how much data may be lost? A nightly dump means up to 24 hours. With log archiving, a minute or less.
+- **RTO**, recovery time objective: how long may it take? Copying 5 TB back at 500 MB a second takes almost **3 hours** before the replay even starts.
+
+```python
+def hours_to_restore(size_tb, mb_per_second, log_gb=0, replay_mb_per_second=100):
+    copy = size_tb * 1e6 / mb_per_second
+    replay = log_gb * 1e3 / replay_mb_per_second
+    return round((copy + replay) / 3600, 1)
+```
+
+Write both numbers down and have the business agree. "As fast as possible" is what people say until 3 a.m.
+
+## 3-2-1
+
+Three copies, on two kinds of storage, one of them somewhere else. For the cloud: another region **and another account**. If an attacker, or a tired administrator, can delete the database and its backups with the same login, you have one copy, not three. Object storage can lock files so that **nobody** can delete them for 30 days. Against ransomware, that's the thing that counts.
+
+## The part everyone skips
+
+<Note kind="story">
+In 2017 a GitLab engineer deleted the wrong database directory by mistake during an incident. It turned out that several of the backup methods [hadn't been working](https://about.gitlab.com/blog/2017/02/10/postmortem-of-database-outage-of-january-31/), partly without anyone being told. They got going again from a copy that somebody happened to have made six hours earlier, and lost those six hours of data.
+</Note>
+
+So let a machine do this every week, without being asked:
+
+1. Take the newest backup and restore it on an empty server.
+2. Check that it makes sense: number of orders, newest order less than a day old, a few sums.
+3. Note how long it took. That's your **real** RTO.
+4. Throw it away. Shout if any step failed.
+
+And make "**no** backup for 26 hours" an alarm, rather than only "the backup failed". A job that never starts doesn't send errors.
+
+<Note kind="trap" title="Common mistake: backups with everything in them">
+Your backup holds all customer data, unencrypted, in a bucket that ten people can read. Many leaks came from backups, not from the live system. Encrypt them, keep the key **somewhere else**, and remember that people who asked to be deleted are still in there for as long as you keep it.
+</Note>
+
+<Trade gains="More backups give you" costs="And cost" gain={["Rescue from mistakes, bugs and attackers", "Realistic test data, once cleaned of personal details"]} cost={["Storage, often several times the database", "Load while copying. Take it from a replica", "Work: restoring must be practised"]} />
+
+<Fit yes={["PITR: everything customers would miss", "`pg_dump`: small databases, moving to a new version, single tables"]} no={["No backup at all, because \"the cloud does it\". Look at how long yours keeps them, and whether deleting the server deletes them too", "Data you can rebuild, such as a search index. Then test the rebuilding instead"]} />
+
+## Interview questions
+
+<Check q="We have three replicas in three zones. Why do we need backups?">
+Because a wrong DELETE, a bug or an attacker reaches all replicas within milliseconds. Copies that follow live can't take you back in time.
+</Check>
+<Check q="RPO 5 minutes, RTO 1 hour, 10 TB of data. How?">
+Restoring 10 TB in an hour is hardly possible from storage. So keep a standby that's always running for the RTO, archive the log every minute for the RPO, and keep snapshots for mistakes. A standby that deliberately lags by an hour is another nice safety net.
+</Check>
+<Check q="How do you back up a sharded database?">
+Each shard on its own gives you copies from slightly different moments. If rows on different shards depend on each other, choose one target time and bring all shards to it with their logs.
+</Check>
+
+## Try it yourself
+
+1. Use `restore` to go back to just before the deletion. What happens if one log entry is missing in the middle?
+2. Restore your own project's latest backup on a clean machine **today**. Write down every step that wasn't in the instructions.

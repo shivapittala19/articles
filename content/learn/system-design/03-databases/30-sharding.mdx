@@ -1,0 +1,138 @@
+---
+title: Partitioning and sharding
+summary: Cutting one table into many, first inside one machine and then across several.
+goals: ["Tell partitioning from sharding", "Choose a shard key and say what it makes hard", "Move data to a new shard while the system is running"]
+needs: [replication, indexes]
+cover: { viz: stores/hotKeys, step: 3 }
+checked: 2026-12-28
+takeaways: ["Partitioning: many tables on one server. Sharding: on many servers.", "The shard key decides which questions stay easy. You can hardly change it later.", "Create many small logical shards from the start, and move them around later."]
+related: [consistent-hashing, hot-partitions, distributed-databases, unique-ids]
+sources: [["PostgreSQL: Table partitioning", "https://www.postgresql.org/docs/current/ddl-partitioning.html"], ["Sharding & IDs at Instagram", "https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c"], ["Vitess: Sharding", "https://vitess.io/docs/reference/features/sharding/"], ["Citus documentation", "https://docs.citusdata.com/"]]
+---
+Your orders table has 3 billion rows. The indexes don't fit into memory. Deleting old orders takes all night. And the primary, on the biggest machine there is, is at its limit with writing.
+
+[Replicas](/learn/system-design/replication) don't help, because each repeats every write. You have to **divide** the data, so that each part takes only a part of the writes.
+
+<Note title="Think of it like this">
+A library outgrows its hall. First you put shelves in order: A to F, G to M. Still one building, but you only search one shelf. That's partitioning. Later you open a second building for N to Z. That's sharding. Now a visitor who wants "all red books" has to travel to both.
+</Note>
+
+## First: partitions in one machine
+
+PostgreSQL can cut a table into pieces, and it still looks like one table to you:
+
+```sql
+CREATE TABLE events (id bigint, at timestamptz NOT NULL, data jsonb) PARTITION BY RANGE (at);
+CREATE TABLE events_2026_12 PARTITION OF events FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+CREATE TABLE events_2027_01 PARTITION OF events FOR VALUES FROM ('2027-01-01') TO ('2027-02-01');
+```
+
+A question about December reads only that piece. New data goes into a small, warm index. And getting rid of a month is `DROP TABLE events_2025_12`: instant, instead of a night of deleting and [vacuuming](/learn/system-design/mvcc).
+
+This is the cheapest step by far, and often enough for years. It doesn't make one machine write more, though.
+
+## Then: shards on many machines
+
+```mermaid The app, or a proxy, works out where a customer lives.
+flowchart TD
+  A[App] --> R{customer_id % 4096}
+  R -->|0 to 1365| S1[(Server 1)]
+  R -->|1366 to 2730| S2[(Server 2)]
+  R -->|2731 to 4095| S3[(Server 3)]
+  class R look
+```
+
+Each server has the same tables with **different rows**. Three servers, three times the writes. Losing one means that a third of your customers are affected, so each shard also gets replicas.
+
+## The key is everything
+
+| Key | Easy | Hard |
+|---|---|---|
+| Customer | All orders of one customer | All orders of one product |
+| Date | "Yesterday" | **All** writes hit today's shard |
+| Country | Laws about where data lives | India is 50 times bigger than Malta |
+| Random | Even spread | Everything else |
+
+A good key has many different values, spreads the load evenly, and is **part of almost every question**. For shops and chat that's usually the customer, the tenant or the conversation.
+
+<Viz name="stores/hotKeys" />
+
+## What you lose
+
+- **Questions without the key** go to all shards, and are as slow as the slowest one. That's called scatter and gather.
+- **Joins** between shards don't exist. Keep things that belong together on the same shard: orders **and** their items by customer.
+- **Transactions** over two shards need [special care](/learn/system-design/distributed-transactions).
+- **Unique** values: a shard can't know whether an e-mail address exists on another. And ids need a [plan](/learn/system-design/unique-ids).
+
+That's why sharding comes last. Before it: indexes, query fixes, a bigger machine, caching, replicas, partitions, moving old data to an archive.
+
+## The trick with logical shards
+
+If you use `id % 3` and add a fourth server, almost **every** row has to move. So put a level in between. Make far more logical shards than you need, for example 4,096, and keep a map from logical shard to server.
+
+```python
+class Cluster:
+    def __init__(self, servers, logical=4096):
+        self.logical = logical
+        self.map = [servers[i * len(servers) // logical] for i in range(logical)]
+
+    def server_for(self, customer_id):
+        return self.map[customer_id % self.logical]       # the customer's number never changes
+
+    def add_server(self, name):
+        """Moves only the new server's fair share. Returns how many shards moved."""
+        servers = sorted(set(self.map)) + [name]
+        share = self.logical // len(servers)
+        for _ in range(share):
+            fullest = max(servers[:-1], key=self.map.count)
+            self.map[self.map.index(fullest)] = name
+        return share
+```
+
+Going from 3 to 4 servers moves a quarter of the shards, the least possible. A customer's logical number never changes, only where that shard is. Instagram did this early with [thousands of logical shards](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c), each one a PostgreSQL schema, on far fewer machines. Another way without a map is [consistent hashing](/learn/system-design/consistent-hashing).
+
+## Moving a shard while it's in use
+
+1. Start copying it to the new server, and keep following its changes through logical replication.
+2. Wait until the copy is only milliseconds behind.
+3. Stop writes to this one shard, for a second or less.
+4. Let the copy catch up, change the map, allow writes.
+5. Check that both have the same content. Delete the old one some days later, not today.
+
+With 4,096 small shards, each move is short and boring. With three giant ones it's an adventure.
+
+## Do it yourself?
+
+| | |
+|---|---|
+| In your app | Full control, and every developer must think of it forever |
+| Vitess (MySQL), Citus (PostgreSQL) | A layer that routes and moves shards for you |
+| [Distributed SQL](/learn/system-design/distributed-databases) | Shards by itself, and transactions work across them. Slower writes |
+| DynamoDB, Cassandra | Sharded from birth, if you accept their way of asking |
+
+<Note kind="trap" title="Common mistake: one giant customer">
+You shard by company. One company has 40% of all data. Its shard is on fire and the others are asleep. The key was fine for the average and wrong for the biggest. Plan for it: allow a big tenant its own server, or split it by a second key. See [hot partitions](/learn/system-design/hot-partitions).
+</Note>
+
+**Security** has a nice side here: one shard for each country or each big customer makes it simpler to keep data where the law or the contract wants it.
+
+<Trade gain={["Writes and storage grow with the number of machines", "A failure hits only a part of the users", "Smaller indexes that fit into memory"]} cost={["Joins, unique rules and transactions across shards", "Every tool, backup and migration times N", "A key you can hardly take back"]} />
+
+<Fit yes={["Partition: tables that grow with time, and old data that you throw away", "Shard: writes or data beyond the largest machine, with a clear key"]} no={["You have 50 GB. It fits into memory", "Most questions need data from everywhere", "Because an article said that big companies do it"]} />
+
+## Interview questions
+
+<Check q="How do you choose a shard key for a chat app?">
+The conversation. Nearly every question is "messages of this chat, newest first", so it stays on one shard. The list of a user's chats is a second table with the user as key. The price: searching all messages of a user goes everywhere.
+</Check>
+<Check q="You sharded by user, and now need 'find user by e-mail'. What do you do?">
+Keep a second small table, sharded by the hash of the e-mail address, that gives the user id. Two lookups instead of asking all shards. It must be kept in step with the first.
+</Check>
+<Check q="Partitioning or sharding for a log table of 2 TB on one server?">
+Partitioning by day. Reads look at few partitions, and old days are dropped in an instant. Shard only if one machine can't keep up with writing.
+</Check>
+
+## Try it yourself
+
+1. Make a `Cluster` with three servers, add a fourth, and count how many of 10,000 customers changed servers. Compare with `id % 3` and `id % 4`.
+2. Take your biggest table. Write its five most frequent queries and try three keys. Which key leaves most of them on one shard?

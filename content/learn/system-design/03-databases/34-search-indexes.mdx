@@ -1,0 +1,145 @@
+---
+title: Search engines and inverted indexes
+summary: How to find words in millions of texts, sort them by how well they fit, and spread it over many machines.
+goals: ["Build a small inverted index with ranking", "Explain BM25 in plain words", "Say how a search runs on 20 shards at once"]
+needs: [indexes, sharding]
+cover: { viz: pages/inverted, step: 2 }
+checked: 2026-12-28
+takeaways: ["An inverted index lists, for each word, the documents it's in.", "How text is cut into words decides what can be found.", "A search engine is a second copy, built for finding. The database stays the truth."]
+related: [search-engine, outbox-and-cdc, logging-platform, dsa/tries]
+sources: [["Manning, Raghavan and Schütze: Introduction to Information Retrieval", "https://nlp.stanford.edu/IR-book/"], ["PostgreSQL: Full text search", "https://www.postgresql.org/docs/current/textsearch.html"], ["Elasticsearch: Similarity settings (BM25)", "https://www.elastic.co/guide/en/elasticsearch/reference/current/index-modules-similarity.html"], ["Apache Lucene", "https://lucene.apache.org/core/"]]
+---
+Your shop has 2 million products. Someone types "red shoes". You write `WHERE name LIKE '%red shoes%'`.
+
+It takes 8 seconds. It doesn't find "Shoes, red" or "red running shoes". It does find "tired shoes", and it puts everything in a random order. Four problems, and no [B-tree](/learn/system-design/indexes) solves even one of them.
+
+<Note title="Think of it like this">
+The index at the back of a book. It turns the book around: not "page 41 contains these words", but "this word is on pages 41, 87 and 310". Somebody made it once, with care, so that a thousand readers find things in seconds.
+</Note>
+
+<Viz name="pages/inverted" />
+
+## Before the index: cutting text into words
+
+"The RED Shoes!" and "red shoe" should match. So each text goes through a small factory, the **analyzer**, and so does each search:
+
+1. **Split** at spaces and signs: The, RED, Shoes
+2. **Lowercase**: the, red, shoes
+3. Drop words that say nothing (often): red, shoes
+4. **Cut endings**: red, shoe
+
+What this step throws away can't be found any more, and what it doesn't unite stays apart. "Cafe" and "café", "T-shirt" and "tshirt", Hindi written in Latin letters: most complaints about search are really about the analyzer.
+
+## Finding and ranking
+
+```python
+import math
+import re
+from collections import Counter, defaultdict
+
+def words(text):
+    """A very small analyzer: lowercase, letters only, no plural s."""
+    return [w[:-1] if w.endswith("s") and len(w) > 3 else w for w in re.findall(r"[a-z]+", text.lower())]
+
+class Search:
+    def __init__(self):
+        self.lists, self.length = defaultdict(dict), {}
+
+    def add(self, doc, text):
+        found = words(text)
+        self.length[doc] = len(found)
+        for w, n in Counter(found).items():
+            self.lists[w][doc] = n                       # word -> {document: how often}
+
+    def find(self, query, k=1.2, b=0.75):
+        """BM25: rare words count more, repeats count less and less, long texts are held back."""
+        n, average = len(self.length), sum(self.length.values()) / len(self.length)
+        score = defaultdict(float)
+        for w in words(query):
+            docs = self.lists.get(w, {})
+            rare = math.log(1 + (n - len(docs) + 0.5) / (len(docs) + 0.5))
+            for doc, times in docs.items():
+                fair = k * (1 - b + b * self.length[doc] / average)
+                score[doc] += rare * times * (k + 1) / (times + fair)
+        return sorted(score, key=score.get, reverse=True)
+```
+
+The formula is called **BM25**. It looks wild and says three sensible things:
+
+- **Rare words count more.** In "red sneakers", the word "sneakers" is in 200 products and "red" in 100,000. The first tells you far more.
+- **The tenth time counts less than the second.** A text with "shoe" 50 times isn't 50 times better.
+- **Short texts win.** "Red shoe" in a title of three words means more than in a description of 400.
+
+Real shops add their own signals: what's in stock, what sells, what's new. Getting text relevance right is the start, not the end.
+
+## In the database, or next to it?
+
+PostgreSQL can do a good part of this:
+
+```sql
+ALTER TABLE products ADD COLUMN search tsvector
+  GENERATED ALWAYS AS (to_tsvector('english', name || ' ' || description)) STORED;
+CREATE INDEX ON products USING gin (search);
+SELECT name FROM products WHERE search @@ websearch_to_tsquery('english', 'red shoes');
+```
+
+For some hundred thousand texts, that's often **enough**, and there's no second system that can disagree. Move on when you need tolerance for typos, suggestions while typing, filters with counts ("Size 42 (17)"), many languages, or more than one machine.
+
+## How Elasticsearch and OpenSearch do it
+
+Both are built around a library called **Lucene**. An index is cut into **shards**, and each shard has replicas. Since any word can be in any document, a search must ask **all** shards:
+
+```mermaid Scatter and gather. First only ids and scores, then the ten documents themselves.
+sequenceDiagram
+  participant U as User
+  participant C as Coordinator
+  participant S as All 5 shards
+  U->>C: red shoes, top 10
+  C->>S: your best 10?
+  S-->>C: 10 ids and scores each
+  Note over C: picks the best 10 of 50
+  C->>S: send me these 10
+  S-->>C: documents
+  C-->>U: results
+```
+
+Two things follow. The search is as slow as the **slowest** shard. And page 1,000 is a nightmare: each shard has to send its best 10,000. So search engines limit how deep you can go. Use a [cursor](/learn/system-design/rest-api-design), or do what Google does and let people refine the search.
+
+Inside a shard, new documents go into memory and once a second into a small new file, called a **segment**. Segments never change, and are merged in the background. So a new product can be found after about a second, not at once. That's called **near real time**.
+
+A shard should have between 10 and 50 GB. Many tiny ones waste memory. The number of primary shards is fixed when the index is made, so changing it means building the index again.
+
+## Keeping it in step
+
+The database is the truth, and the search index is a copy. How does it learn of changes?
+
+- Writing to both from your code: one day the second write fails, and they differ **for ever**.
+- Better: [change data capture or an outbox](/learn/system-design/outbox-and-cdc). Every change flows from the database to the index and is repeated until it works.
+- And be able to **rebuild it from zero**, into a new index, and switch over with an alias. You'll need that for each change of the analyzer.
+
+<Note kind="trap" title="Common mistake: the search engine as the only database">
+It's so convenient that people store everything there and drop the database. But it has no transactions, it shows changes late, and a wrong mapping can only be repaired by building everything again, from data you no longer have.
+</Note>
+
+**Security:** results must respect permissions. If a private document matches, even its title in the list is a leak. Store who may see it with the document, and add it as a filter to every search. And never expose an Elasticsearch port to the internet.
+
+<Trade gain={["Search in milliseconds over millions of texts", "Sorted by how well it fits", "Typos, filters, suggestions"]} cost={["A second system to run and to feed", "Changes appear a moment later", "Hungry for memory"]} />
+
+<Fit yes={["Search boxes, log search, \"find similar\"", "Filters with counts over many properties"]} no={["Looking something up by id", "A few thousand rows. PostgreSQL does it", "Data that must be right this second"]} />
+
+## Interview questions
+
+<Check q="Why can't a B-tree help with LIKE '%shoes%'?">
+It's sorted by the beginning of the text. A word in the middle can be anywhere. An inverted index turns every word into a beginning of its own.
+</Check>
+<Check q="How does a search engine handle a typo like 'sheos'?">
+It looks for words within one or two changes (insert, delete, swap a letter), quickly, with a clever automaton over its sorted word list. Or it indexes groups of three letters, so that a wrong word still shares most groups with the right one.
+</Check>
+<Check q="You changed the analyzer and old documents aren't found. Why?">
+They were cut into words by the old rules, and your search by the new ones. Build a new index with the new rules, fill it, then switch.
+</Check>
+
+## Try it yourself
+
+1. Add five products to `Search` and try "red shoes". Then add one with "red" ten times. Does it win? Set `k` to 100 and look again.
+2. Extend `words` so that "t-shirt", "t shirt" and "tshirt" find each other.

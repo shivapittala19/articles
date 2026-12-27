@@ -1,0 +1,146 @@
+---
+title: Replication and read replicas
+summary: Several copies of one database, one of them in charge, and the moment in which they differ.
+goals: ["Explain synchronous and asynchronous replication", "Send reads to replicas without confusing users", "Plan a failover, including what may be lost"]
+needs: [inside-a-database, consistency-models]
+cover: { viz: agree/lag, step: 2 }
+checked: 2026-12-28
+takeaways: ["One primary takes writes. Replicas repeat its log.", "Replicas multiply reads, never writes.", "Asynchronous means that a crash can lose the last moments. Synchronous means that a slow replica slows you down."]
+related: [consistency-models, sharding, backup-and-recovery, multi-region]
+sources: [["PostgreSQL: Log-shipping standby servers", "https://www.postgresql.org/docs/current/warm-standby.html"], ["PostgreSQL: Logical replication", "https://www.postgresql.org/docs/current/logical-replication.html"], ["MySQL: Replication", "https://dev.mysql.com/doc/refman/8.4/en/replication.html"], ["GitHub: October 21 post-incident analysis", "https://github.blog/2018-10-30-oct21-post-incident-analysis/"]]
+---
+One database serves your shop. 95% of the queries only read. It's at its limit, and it's also the one machine whose death ends your business.
+
+Make copies. A copy can answer reads, and a copy can take over. Two problems, one solution. But now there are several versions of the truth, and they're never **quite** the same age.
+
+<Note title="Think of it like this">
+A teacher writes on the board, and pupils copy it. For questions you can ask any pupil, so the teacher has peace. But one is always half a sentence behind. And if the teacher falls ill, the pupil who has copied the most should take over, not the one who sits closest to the door.
+</Note>
+
+## One writes, many read
+
+```mermaid Writes go to the primary. Its log is sent to the replicas, which repeat it.
+flowchart TD
+  A[App] -->|writes| P[(Primary)]
+  A -->|reads| R1[(Replica 1)]
+  A -->|reads| R2[(Replica 2)]
+  P -->|log| R1
+  P -->|log| R2
+  class P look
+```
+
+You've met the log in [inside a database](/learn/system-design/inside-a-database). It lists every change, in order. A replica does nothing but receive it and repeat it.
+
+- **Physical** replication sends the changes to pages. Exact, simple, the whole server, same version on both sides.
+- **Logical** replication sends "row 7 now has these values". You can choose tables, use another version, or feed something that isn't a database at all. That's the basis of [change data capture](/learn/system-design/outbox-and-cdc).
+
+## To wait or not to wait
+
+| | Asynchronous | Synchronous |
+|---|---|---|
+| "Committed" means | The primary has it | The primary **and** a replica have it |
+| Speed of a write | Its own disk | Plus a trip to the replica |
+| Primary dies | The last moments may be lost | Nothing is lost |
+| Replica is slow or dead | Nobody notices | **Writes hang** |
+
+The last line surprises people. Synchronous with a single replica makes you **less** available: now two machines must be healthy to write. So have two or more, and wait for whichever is first:
+
+```sql
+-- PostgreSQL: any one of these two must confirm
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (mumbai_b, mumbai_c)';
+```
+
+Good practice: a synchronous copy in another [zone](/learn/cloud/regions-and-zones) of the same city, about a millisecond away, and an asynchronous one far away for disasters.
+
+## The replica is late
+
+<Viz name="agree/lag" />
+
+Lag is usually milliseconds. It becomes minutes when somebody runs a huge `UPDATE`, or a long report on the replica holds up the replay. So decide for each read:
+
+- **My own data, just after I changed it**: from the primary, or from a replica that has caught up.
+- **Before I change something**: always from the primary, inside the transaction.
+- **Lists, search, other people's pages**: from a replica.
+
+A router can do this for the whole app:
+
+```python
+import time
+
+class Router:
+    """Sends reads to a replica, unless this user has just written something."""
+    def __init__(self, replicas, stick=5.0, clock=time.monotonic):
+        self.replicas, self.stick, self.clock = replicas, stick, clock
+        self.wrote_at, self.turn = {}, 0
+
+    def for_write(self, user):
+        self.wrote_at[user] = self.clock()
+        return "primary"
+
+    def for_read(self, user, lag):
+        """lag: seconds each replica is behind, from monitoring."""
+        if self.clock() - self.wrote_at.get(user, float("-inf")) < self.stick:
+            return "primary"
+        fresh = [r for r in self.replicas if lag.get(r, 0) < self.stick]
+        if not fresh:
+            return "primary"
+        self.turn += 1
+        return fresh[self.turn % len(fresh)]
+```
+
+Because replicas that lag more than `stick` seconds are left out, a user who wrote longer ago than that always sees their own change. In Django this is a database router, with the time of the last write kept in the session.
+
+## When the primary dies
+
+```mermaid Failover, step by step. Each arrow is a chance to get it wrong.
+flowchart TD
+  A[Primary silent] --> B{Really dead?}
+  B -->|ask several watchers| C[Stop the old one for sure]
+  C --> D[Choose the replica that has the most]
+  D --> E[Make it the primary]
+  E --> F[Point the app at it]
+  F --> G[The others follow the new one]
+  class C clash
+  class G done
+```
+
+The red box is the one people skip. If the old primary was only cut off and comes back, you have **two** that accept writes. That's called split brain, and joining them again by hand is misery. So first make sure that it can't write any more: switch off the machine, or cut its network. See [locks and leases](/learn/system-design/locks-and-leases).
+
+<Note kind="story">
+GitHub's tool moved the primary role across the country during a [43-second network cut](https://github.blog/2018-10-30-oct21-post-incident-analysis/) in 2018. Both sides then had writes that the other lacked. The site was degraded for 24 hours while they repaired it, because they chose correct data over a quick return.
+</Note>
+
+Use a tool that has been tested by others: Patroni for PostgreSQL, Orchestrator for MySQL, or a [managed database](/learn/cloud/relational-databases). And **practise**, on a quiet morning.
+
+## More than one primary?
+
+Two primaries in two regions, both writing. Tempting, because everybody writes nearby. Then Asha changes her address in Mumbai and on her other device in Frankfurt within the same second. Who's right? You now need rules for conflicts, and unique numbers can be given out twice. Only do it when each region mostly writes **its own** data. More in [multi-region](/learn/system-design/multi-region).
+
+There's also a design without any leader, where you write to several copies and read from several: [quorums](/learn/system-design/quorums).
+
+<Note kind="trap" title="Common mistake: a replica as a backup">
+Someone runs `DELETE FROM orders` without a `WHERE`. The replica repeats it faithfully within 10 milliseconds. Replicas protect you from a dead machine, not from a mistake. For that you need [backups](/learn/system-design/backup-and-recovery).
+</Note>
+
+**Security:** replicas hold everything the primary does. Same encryption, same access rules. The "harmless reporting copy" that half the company can read is a classic leak.
+
+<Trade gain={["Many more reads", "A machine that can take over", "Reports and backups away from the main one"]} cost={["Reads that may be old", "Not a single write more", "Failover to build, test and fear"]} />
+
+<Fit yes={["Many reads for each write", "You must survive the loss of a machine", "Heavy reports next to a live shop"]} no={["Writes are the bottleneck: look at [sharding](/learn/system-design/sharding)", "One slow query is the problem: [fix it](/learn/system-design/query-optimization) first", "The data fits a [cache](/learn/system-design/cache-patterns) better"]} />
+
+## Interview questions
+
+<Check q="Why don't replicas help with writes?">
+Each replica must repeat **every** write. Ten replicas mean ten times the writing in total, and none of them takes any away from the primary.
+</Check>
+<Check q="The primary fails and you promote an asynchronous replica. What do you tell the business?">
+That the writes of the last moments may be gone, although customers were told "done". How many depends on the lag at that second. If that's not acceptable, pay for synchronous replication.
+</Check>
+<Check q="Users complain that changes disappear and come back when they reload. Diagnosis?">
+Their reads go to replicas with different lag. Keep each user on the primary for a few seconds after a write, or on one replica, or track the version they've seen.
+</Check>
+
+## Try it yourself
+
+1. Use the `Router` with a fake clock. Write, read at once, read after 6 seconds, then let all replicas lag by a minute.
+2. Set up a PostgreSQL replica with Docker, run a big `UPDATE` on the primary, and watch `pg_stat_replication`.

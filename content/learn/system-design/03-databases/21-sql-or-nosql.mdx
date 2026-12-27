@@ -1,0 +1,160 @@
+---
+title: SQL or NoSQL
+summary: Not old against new. It's about whether you know your questions beforehand.
+goals: ["Name the main families of databases and what each is good at", "Choose by the questions you'll ask, not by fashion", "Say what you lose with each choice"]
+needs: [requirements, consistency-models]
+cover: { viz: stores/hotKeys, step: 3 }
+checked: 2026-12-28
+takeaways: ["Relational: store facts once, ask anything later.", "NoSQL: decide the questions first, store the answers ready-made.", "Start with PostgreSQL or MySQL unless you can name the reason not to."]
+related: [data-modelling, sharding, distributed-databases, cloud/nosql-databases]
+sources: [["PostgreSQL: JSON types", "https://www.postgresql.org/docs/current/datatype-json.html"], ["MongoDB: Data modeling", "https://www.mongodb.com/docs/manual/data-modeling/"], ["DeCandia and others: Dynamo (2007)", "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf"], ["How Discord stores trillions of messages", "https://discord.com/blog/how-discord-stores-trillions-of-messages"]]
+---
+A new project. One colleague says: "MongoDB, it's flexible." Another: "Cassandra, it scales." A third: "PostgreSQL, as always."
+
+They're answering three different questions, and nobody has asked the important one: **what will we ask the data?**
+
+<Note title="Think of it like this">
+A relational database is a kitchen with raw ingredients on labelled shelves. You can cook anything, even a dish you hadn't thought of. A NoSQL database is a counter with finished boxes: "lunch for table 7". Incredibly fast to hand over. But when someone asks "how many tomatoes have we got?", you have to open every box.
+</Note>
+
+## The families
+
+| Family | Shape | Great at | Weak at | Examples |
+|---|---|---|---|---|
+| Relational | Tables with links | Any question, transactions | Growing beyond one machine | PostgreSQL, MySQL |
+| Document | JSON-like documents | Data read as a whole | Many links between documents | MongoDB |
+| Key-value | A key and a value | Speed, simplicity | Any question but "give me this key" | Redis, DynamoDB |
+| Wide column | Rows grouped by a key, sorted inside | Enormous writing | Questions you didn't plan for | Cassandra, ScyllaDB |
+| Graph | Things and connections | "Friends of friends who …" | Ordinary lists and totals | Neo4j |
+| Search | [Words and where they occur](/learn/system-design/search-indexes) | Finding text, ranking | Being the only copy | Elasticsearch, OpenSearch |
+| Time series | [Values over time](/learn/system-design/time-series) | Measurements | Everything else | TimescaleDB, InfluxDB |
+
+## The same order, twice
+
+Relational. Every fact is stored **once**:
+
+```mermaid
+erDiagram
+  CUSTOMER ||--o{ ORDER : places
+  ORDER ||--|{ ITEM : has
+  CUSTOMER {
+    bigint id PK
+    text name
+  }
+  ORDER {
+    bigint id PK
+    bigint customer_id FK
+  }
+  ITEM {
+    bigint order_id FK
+    text product
+    int paise
+  }
+```
+
+As a document, everything for one screen is together:
+
+```json
+{ "_id": 981,
+  "customer": { "id": 7, "name": "Asha" },
+  "items": [ { "product": "mug", "paise": 49900 },
+             { "product": "pen", "paise": 1900 } ] }
+```
+
+Showing the order: one read, no joins. Now Asha changes her name. In the first version you change one row. In the second you must find **every** order with her name in it, or live with the old one. For an order that may even be right, because it's a record of that day. For a chat, it looks broken.
+
+You can feel the difference in code:
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers);
+CREATE TABLE items (order_id INTEGER REFERENCES orders, product TEXT, paise INTEGER);
+INSERT INTO customers VALUES (7, 'Asha'), (8, 'Ravi');
+INSERT INTO orders VALUES (981, 7), (982, 8), (983, 7);
+INSERT INTO items VALUES (981,'mug',49900),(981,'pen',1900),(982,'mug',49900),(983,'cap',29900);
+""")
+docs = {
+    981: {"name": "Asha", "items": [("mug", 49900), ("pen", 1900)]},
+    982: {"name": "Ravi", "items": [("mug", 49900)]},
+    983: {"name": "Asha", "items": [("cap", 29900)]},
+}
+
+def who_bought_sql(product):
+    q = """SELECT DISTINCT c.name FROM items i JOIN orders o ON o.id = i.order_id
+           JOIN customers c ON c.id = o.customer_id WHERE i.product = ? ORDER BY 1"""
+    return [r[0] for r in db.execute(q, (product,))]
+
+def who_bought_docs(product):
+    """A question nobody planned for: open every document."""
+    return sorted({d["name"] for d in docs.values() if any(p == product for p, _ in d["items"])})
+```
+
+Both give the same names. The first can use an index and works for questions that you invent next year. The second reads everything, unless you prepared an index or a second copy of the data in another shape.
+
+## Questions first
+
+With Cassandra or DynamoDB you design backwards. Write down each question, then make a table that answers **that one** with a single lookup:
+
+| Question | Key |
+|---|---|
+| Messages of a chat, newest first | chat id, then time |
+| Chats of a user | user id, then last activity |
+| Search in messages | Not possible. Use a search engine |
+
+Data gets stored several times on purpose. In return, a query takes the same few milliseconds with a thousand rows or with a trillion, because it always touches one small place. The key decides everything, and a bad one gives you a [hot partition](/learn/system-design/hot-partitions).
+
+## What about scaling?
+
+"SQL doesn't scale" is half true. One PostgreSQL server handles tens of thousands of simple queries a second and terabytes of data. [Read replicas](/learn/system-design/replication) multiply the reads. What's hard is **writes** beyond one machine: you have to [shard](/learn/system-design/sharding), by hand or with a tool. Instagram [did it with PostgreSQL](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c). Newer [distributed SQL databases](/learn/system-design/distributed-databases) do it for you, for the price of slower writes.
+
+NoSQL systems were built for it from the start. They got there by **giving something up**: joins, transactions across many rows, and often immediate [consistency](/learn/system-design/consistency-models).
+
+<Note kind="story">
+Discord stores trillions of chat messages, always read as "the newest in this channel". One question, enormous writing: a perfect fit for a wide-column store. It used Cassandra, and later [moved to ScyllaDB](https://discord.com/blog/how-discord-stores-trillions-of-messages), which speaks the same language and gave steadier answer times.
+</Note>
+
+## The borders are fading
+
+PostgreSQL stores JSON and can index inside it. MongoDB has transactions. DynamoDB too, for up to 100 items. So "flexible or safe" is no longer the question. A common and good setup: ordinary columns for what you search and join, one `jsonb` column for the odd bits that differ from product to product.
+
+```sql
+CREATE TABLE products (
+  id     bigint PRIMARY KEY,
+  name   text NOT NULL,
+  paise  int  NOT NULL CHECK (paise >= 0),
+  extra  jsonb NOT NULL DEFAULT '{}'      -- {"colour": "red"} or {"pages": 320}
+);
+CREATE INDEX ON products USING gin (extra);
+SELECT name FROM products WHERE extra @> '{"colour": "red"}';
+```
+
+<Note kind="trap" title="Common mistake: no schema means no work">
+"No schema" only means that the database doesn't check. Your code still expects a shape, and now there are five old shapes in the same collection. Every reader must know all five. The schema hasn't gone. It has moved to a place where nobody can see it.
+</Note>
+
+**Security:** many leaks came from databases that were open to the internet without a password. Whatever you choose: private network, passwords, least rights.
+
+<Trade gains="Relational" costs="NoSQL" gain={["Any question, now or later", "Rules the database enforces: unique, not empty, must exist", "Transactions over everything", "But writes are limited by one machine"]} cost={["Grows by adding machines", "Always fast for the planned questions", "Fits data that's read as a whole", "But unplanned questions hurt, and rules live in your code"]} />
+
+<Fit yes={["Relational: money, orders, users, anything with rules and links, and every new project", "Document: articles, forms, catalogues with very different items", "Wide column or key-value: huge volume, few and fixed questions"]} no={["NoSQL because you \"might be big one day\"", "Relational for billions of sensor values a day or for full-text search over everything", "Five databases in a team of four. Each needs backups, updates and someone who understands it"]} />
+
+## Interview questions
+
+<Check q="When would you choose Cassandra over PostgreSQL?">
+When writes are more than one machine can take, the questions are few and fixed, and reading slightly old data is fine. Messages, events, sensor data. Not for orders with rules and reports.
+</Check>
+<Check q="Your document database needs a report across all orders. What now?">
+Don't run it on the live system. Copy the data into something made for it, like a [warehouse](/learn/cloud/data-warehouses), through [change data capture](/learn/system-design/outbox-and-cdc). Using one store for running the business and another for analysing it is normal.
+</Check>
+<Check q="Is a JSON column in PostgreSQL a good idea?">
+For parts that differ from row to row and that you rarely search, yes. For things you filter, join or validate all the time, use real columns: they're smaller, checked, and the planner knows how they're distributed.
+</Check>
+
+## Try it yourself
+
+1. Write down the ten questions your app asks most. Which of them need joins? Which could be answered with one key?
+2. Asha changes her name. Write the update for both versions above. Then imagine that it crashes halfway.

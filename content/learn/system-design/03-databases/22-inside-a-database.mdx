@@ -1,0 +1,130 @@
+---
+title: Inside a database
+summary: Pages, memory and a log. How a database is fast and still survives a power cut.
+goals: ["Follow an UPDATE from your code to the disk", "Explain write-ahead logging and why it's fast", "Compare trees that change in place with files that never change"]
+needs: [sql-or-nosql]
+cover: { viz: pages/wal, step: 4 }
+checked: 2026-12-28
+takeaways: ["Databases read and write whole pages, not rows.", "First the log, then the answer, and the table some time later.", "B-trees favour reading. LSM trees favour writing."]
+related: [indexes, transactions, replication, performance]
+sources: [["PostgreSQL: Write-Ahead Logging", "https://www.postgresql.org/docs/current/wal-intro.html"], ["PostgreSQL: Database page layout", "https://www.postgresql.org/docs/current/storage-page-layout.html"], ["PostgreSQL: Asynchronous commit", "https://www.postgresql.org/docs/current/wal-async-commit.html"], ["RocksDB overview", "https://github.com/facebook/rocksdb/wiki/RocksDB-Overview"], ["CMU Database Group: Intro to Database Systems", "https://15445.courses.cs.cmu.edu/"]]
+---
+You run `UPDATE accounts SET balance = 400 WHERE id = 1`. A millisecond later you hear "UPDATE 1". Pull the plug out now, start the machine again, and the 400 is there.
+
+How? Writing to a random place on a disk is slow, and memory forgets everything. The answer is a trick from the 1970s that every serious database uses.
+
+<Note title="Think of it like this">
+A busy waiter doesn't run to the ledger in the back office for every coffee. He writes each order on a pad, one line under the other, in seconds. In a quiet moment the pad is copied into the ledger. If he faints, someone picks up the pad and finishes the copying. The pad is what counts.
+</Note>
+
+## The parts
+
+```mermaid What an UPDATE touches. It waits only for the yellow one.
+flowchart TD
+  Q[UPDATE] --> P[Parser and planner]
+  P --> E[Executor]
+  E --> B[Pages in memory]
+  E --> W[(Log on disk)]
+  B -.->|later, checkpoint| T[(Table on disk)]
+  class W look
+```
+
+- **Planner.** SQL says **what** you want. The planner decides **how**: which index, in which order. See [query optimization](/learn/system-design/query-optimization).
+- **Pages.** Everything lives in blocks, 8 KB in PostgreSQL and 16 KB in MySQL's InnoDB. To read one row of 100 bytes, the database reads the whole page. So "how many pages?" is the question behind most performance problems.
+- **Buffer pool.** Memory that holds the pages in use. If your busy data fits in here, the disk is hardly touched. If it doesn't, everything gets ten or a hundred times slower, and rather suddenly.
+- **Log.** The waiter's pad: the write-ahead log, or WAL.
+
+## Log first
+
+<Viz name="pages/wal" />
+
+The rule has two parts. **Before** a changed page may reach the table, the note about it must be in the log. And before you hear "committed", the log must be **really** on the disk.
+
+Why is this faster than writing the table directly? A transaction may change ten pages in ten different places. The log is one file that only grows at the end, so it's one short write instead of ten scattered ones. And 50 transactions that commit at the same moment can share one write.
+
+You can build the whole idea in a few lines:
+
+```python
+import json
+
+class Database:
+    def __init__(self, disk=None):
+        self.disk = disk if disk is not None else {"log": [], "table": {}}
+        self.memory = dict(self.disk["table"])
+        self.recover()
+
+    def commit(self, changes):
+        """Append to the log. After this line, the change can't be lost."""
+        self.disk["log"].append(json.dumps(changes))
+        self.memory.update(changes)
+
+    def checkpoint(self):
+        """Now and then: write the table, and forget the old log."""
+        self.disk["table"] = dict(self.memory)
+        self.disk["log"].clear()
+
+    def recover(self):
+        for line in self.disk["log"]:
+            try:
+                self.memory.update(json.loads(line))
+            except json.JSONDecodeError:
+                break                                  # half a line: that commit never finished
+```
+
+To crash it, throw the object away and create a new one with the same `disk`. Everything committed is back. A half-written last line is ignored, and that's right, since nobody was told that it worked.
+
+**Checkpoints** write the changed pages to the table, so that the log doesn't grow for ever and recovery stays short. They also cause a burst of disk work. If your database gets slow every few minutes like a clock, look there.
+
+## "Really on the disk"
+
+Operating systems lie a little: "written" often means "in my memory, I'll do it soon". A database calls `fsync` to insist. That's the slow part of a commit, about 0.1 ms on a good SSD and several on a network disk.
+
+PostgreSQL lets you skip the wait with `synchronous_commit = off`. Commits get much faster, and a crash may lose the last fraction of a second. The data stays **consistent**, only the newest commits are missing. Fine for page-view counters, and you can set it for a single transaction. Turning `fsync` itself off is different: after a crash the whole database may be unusable.
+
+## Two ways to keep a table
+
+So far, pages are **changed in place**, in a [B-tree](/learn/system-design/indexes). Many NoSQL databases do the opposite: they never change a file.
+
+<Viz name="pages/lsm" />
+
+| | B-tree | LSM tree |
+|---|---|---|
+| A write | Finds the page and changes it | Goes to memory, later to a new file |
+| A read | One place to look | Memory, then perhaps several files |
+| Writes many small values | Slower | Very fast |
+| Space | Pages are often two thirds full | Compact, plus old versions until cleaned |
+| Surprise | Bloat, page splits | Compaction eats disk and processor in the background |
+| Used by | PostgreSQL, MySQL, SQLite | Cassandra, RocksDB, ScyllaDB, HBase |
+
+Every design writes the same data more than once. That's called **write amplification**: log plus page in one, log plus several rounds of compaction in the other. You can have cheap reads, cheap writes or little space. Pick two.
+
+## What it means for you
+
+- **Many small transactions are slow, one big one is fast.** Each commit waits for the disk once. Loading 100,000 rows one by one means 100,000 waits. In groups of 1,000 it's 100.
+- **Memory is the best upgrade**, as long as your busy data doesn't fit in it.
+- **Watch the free space.** If a [replica](/learn/system-design/replication) is gone for days, the log is kept for it and may fill the disk. Then the main database stops.
+
+<Note kind="trap" title="Common mistake: the disk is full, so I delete the log">
+The folder is called `pg_wal`, looks like old logs and is 40 GB large. Delete it, and the database won't start again, or starts with damage. These aren't log files for reading. They're your data. Find out **why** they're kept: a dead replica, a broken backup job.
+</Note>
+
+**Security:** the log holds your data too. If you encrypt the table, encrypt the log and the backups as well.
+
+<Trade gains="Log first gives you" costs="And costs" gain={["Commits that survive a crash", "One quick write instead of many scattered ones", "Replicas and backups from the same log"]} cost={["Everything is written at least twice", "Recovery time after a crash", "Bursts of work at checkpoints"]} />
+
+## Interview questions
+
+<Check q="Why does the log make commits faster, if the data is written twice?">
+Because you only **wait** for the log, which is one append. The pages are written later, together, and a page that changed 100 times is written once.
+</Check>
+<Check q="What happens on restart after a crash?">
+The database finds the last checkpoint and replays the log from there. Changes of transactions that committed are repeated. Those that didn't are undone or, in PostgreSQL, simply never become visible.
+</Check>
+<Check q="Your app has 90% writes and always reads by key. Which kind of storage?">
+An LSM tree is made for that. But test with your real data, because compaction can disturb the reading at bad moments.
+</Check>
+
+## Try it yourself
+
+1. Use the `Database` class: commit twice, make a checkpoint, commit once more, then crash and recover. Now cut the last log line in half and recover again.
+2. In PostgreSQL, insert 10,000 rows with one commit each, then with a single commit. Measure both. (`\timing` in psql.)

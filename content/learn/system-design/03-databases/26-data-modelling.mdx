@@ -1,0 +1,142 @@
+---
+title: Normalization and denormalization
+summary: Store each fact once, until you have a measured reason to store it twice.
+goals: ["Spot the three classic problems of a badly divided table", "Bring a table into third normal form without the jargon", "Denormalize on purpose, and keep the copies right"]
+needs: [sql-or-nosql, transactions]
+icon: db
+checked: 2026-12-28
+takeaways: ["Each fact in one place: then it can't contradict itself.", "Denormalizing is a cache inside your database. It needs the same care.", "Copying is right when the copy should not change, like the price on an old order."]
+related: [indexes, cache-patterns, event-sourcing-and-cqrs]
+sources: [["E. F. Codd: A Relational Model of Data for Large Shared Data Banks", "https://dl.acm.org/doi/10.1145/362384.362685"], ["PostgreSQL: Constraints", "https://www.postgresql.org/docs/current/ddl-constraints.html"], ["PostgreSQL: Materialized views", "https://www.postgresql.org/docs/current/rules-materializedviews.html"]]
+---
+Your orders began as a spreadsheet, and the spreadsheet became a table:
+
+| order | customer | phone | product | price |
+|---|---|---|---|---|
+| 1 | Asha | 98450 | mug | 499 |
+| 2 | Ravi | 99020 | pen | 19 |
+| 3 | Asha | 98450 | pen | 19 |
+
+Asha gets a new phone number. You change row 1 and forget row 3. Now she has two numbers, and nobody can tell which is right. **The table is able to lie.** A good design makes some lies impossible.
+
+<Note title="Think of it like this">
+If your address is written in the school's file, the doctor's file and the library's file, moving house means three visits, and one of them will be forgotten. If all three files said "see the town register", you'd go once. But the doctor would have to phone the register each time. That's the whole trade.
+</Note>
+
+## What goes wrong in one big table
+
+- **Changing**: one fact sits in many rows, so you'll miss one.
+- **Adding**: you can't store a new product before someone orders it.
+- **Deleting**: remove order 2, and you've forgotten Ravi's phone number too.
+
+## Dividing it up
+
+The rule fits into one sentence: **every column should tell you something about the key, the whole key, and nothing but the key.**
+
+- *About the key* (first normal form): one value for each cell. Not `products = "mug, pen"`.
+- *The whole key* (second): in a table with key (order, product), the product's **name** depends only on the product. Move it out.
+- *Nothing but the key* (third): the phone depends on the customer, not on the order. Move it out.
+
+```mermaid Every fact has exactly one home.
+erDiagram
+  CUSTOMER ||--o{ ORDER : places
+  ORDER ||--|{ ITEM : has
+  PRODUCT ||--o{ ITEM : "appears in"
+  CUSTOMER {
+    bigint id PK
+    text name
+    text phone
+  }
+  ORDER {
+    bigint id PK
+    bigint customer_id FK
+    timestamptz placed_at
+  }
+  ITEM {
+    bigint order_id FK
+    bigint product_id FK
+    int count
+    int paise_each
+  }
+  PRODUCT {
+    bigint id PK
+    text name
+    int paise
+  }
+```
+
+Look closely: the price is there **twice**, in `product` and in `item`. Is that a mistake? No. `product.paise` is today's price. `item.paise_each` is what this customer agreed to pay back then. If tomorrow's price changed yesterday's invoice, you'd be in trouble with the tax office. They're two different facts that happen to look alike.
+
+Let the database guard the rules:
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("PRAGMA foreign_keys = ON")
+db.executescript("""
+CREATE TABLE product (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, paise INT NOT NULL CHECK (paise >= 0));
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, total INT NOT NULL DEFAULT 0);
+CREATE TABLE item (order_id INT NOT NULL REFERENCES orders, product_id INT NOT NULL REFERENCES product,
+                   count INT NOT NULL CHECK (count > 0), paise_each INT NOT NULL,
+                   PRIMARY KEY (order_id, product_id));
+INSERT INTO product VALUES (1, 'mug', 49900), (2, 'pen', 1900);
+INSERT INTO orders (id, customer) VALUES (1, 'Asha');
+""")
+
+def add_item(order_id, product_id, count):
+    """Copies the price of today, and keeps the stored total right in the same transaction."""
+    with db:
+        paise = db.execute("SELECT paise FROM product WHERE id = ?", (product_id,)).fetchone()[0]
+        db.execute("INSERT INTO item VALUES (?, ?, ?, ?)", (order_id, product_id, count, paise))
+        db.execute("UPDATE orders SET total = total + ? WHERE id = ?", (paise * count, order_id))
+
+def totals_that_lie():
+    """Run this every night. An empty list means the copies are right."""
+    return db.execute("""SELECT o.id FROM orders o LEFT JOIN item i ON i.order_id = o.id
+        GROUP BY o.id HAVING o.total <> COALESCE(SUM(i.count * i.paise_each), 0)""").fetchall()
+```
+
+## When joining hurts
+
+A list shows 50 orders with customer, number of items and total. That's a join over three tables with a sum. On a normal day it takes 2 ms with the right [indexes](/learn/system-design/indexes), and you should leave it alone.
+
+Then one day it's the home page, with 5,000 views a second. Now store the total **in the order**, as the code above does. That's denormalization: you make reading cheaper by writing more, and you take on the job of keeping both the same.
+
+| Way | Copies stay right by | Good for |
+|---|---|---|
+| Same transaction | The database's own promise | Totals, counters inside one database |
+| Trigger | The database runs your code at each change | Many programs that write. But hidden magic |
+| Materialized view | You refresh it, say every 5 minutes | Reports |
+| Events | A listener updates the copy a moment later | [Other services, search](/learn/system-design/outbox-and-cdc) |
+
+Whichever you choose, also write `totals_that_lie()`. Copies drift apart sooner or later: a script that fixes data by hand, a bug, an import. Better that you notice before the customer.
+
+<Note kind="trap" title="Common mistake: denormalizing before measuring">
+"Joins are slow" is a rumour from the times of small memory. Joining 50 rows by primary key is 50 quick lookups. First look at the [query plan](/learn/system-design/query-optimization), then add an index, then think about a cache, and only then store things twice.
+</Note>
+
+A second trap is a busy counter. `UPDATE posts SET likes = likes + 1` makes all fans of one post wait for the same row. Count in Redis, or in 16 rows of which each fan picks one, and add them up. See [hot partitions](/learn/system-design/hot-partitions).
+
+**Security** likes normal forms: when someone asks you to delete their data, you must know every place where it is.
+
+<Trade gains="Normalized" costs="Denormalized" gain={["A fact can't contradict itself", "Small, quick writes", "New questions are easy", "But reading joins several tables"]} cost={["Reading is one lookup", "Fits databases that can't join", "But every change touches many places", "And copies can disagree"]} />
+
+<Fit yes={["Normalize: everything, first", "Denormalize: a measured, frequent, slow read of data that rarely changes", "Copy: when the past must stay as it was"]} no={["Don't normalize until a phone number has its own table with country, area and digits", "Don't store a sum without a check that finds wrong ones"]} />
+
+## Interview questions
+
+<Check q="Why does an order store the price, if the product has one?">
+Because they're different facts: today's price and the agreed price. The order is a record of the past and must not change with the catalogue.
+</Check>
+<Check q="How would you store tags for articles?">
+Three tables: articles, tags, and one with pairs of ids. A comma-separated text can't be indexed well, and "all articles with tag x" would read everything. In PostgreSQL an array column with a GIN index is a fair shortcut if tags have no data of their own.
+</Check>
+<Check q="Your analytics database has one huge flat table. Is that bad?">
+No. There you load once and read often, and [column storage](/learn/cloud/data-warehouses) makes wide tables cheap. Normal forms protect data that **changes**.
+</Check>
+
+## Try it yourself
+
+1. Try to add an item with a product that doesn't exist, then with a count of 0. Then break a total by hand and find it with `totals_that_lie()`.
+2. Take a spreadsheet you use and divide it with the "key, whole key, nothing but the key" rule.

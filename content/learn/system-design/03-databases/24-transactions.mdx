@@ -1,0 +1,162 @@
+---
+title: Transactions, ACID and isolation
+summary: All or nothing, and what two people at the same time may see of each other.
+goals: ["Explain the four letters of ACID with real failures", "Recognise lost updates and write skew", "Choose an isolation level, or a lock, for a real case"]
+needs: [inside-a-database]
+cover: { viz: pages/isolation, step: 4 }
+checked: 2026-12-28
+takeaways: ["A transaction is all or nothing, even when the power goes.", "The usual isolation level is weaker than you think. Read, decide, write is where it breaks.", "Fixes, from simple to strong: one atomic UPDATE, a row lock, a version number, SERIALIZABLE with retries."]
+related: [mvcc, distributed-transactions, locks-and-leases, ticket-booking]
+sources: [["PostgreSQL: Transaction isolation", "https://www.postgresql.org/docs/current/transaction-iso.html"], ["PostgreSQL: Explicit locking", "https://www.postgresql.org/docs/current/explicit-locking.html"], ["MySQL: InnoDB isolation levels", "https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html"], ["Berenson and others: A Critique of ANSI SQL Isolation Levels", "https://www.microsoft.com/en-us/research/publication/a-critique-of-ansi-sql-isolation-levels/"]]
+---
+Move ₹100 from Asha to Ravi. Two updates: hers minus 100, his plus 100. Between the two, the server loses power.
+
+Asha has paid. Ravi has nothing. ₹100 have left the world.
+
+A **transaction** ties the two together: both happen, or neither.
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE name = 'Asha';
+UPDATE accounts SET balance = balance + 100 WHERE name = 'Ravi';
+COMMIT;
+```
+
+<Note title="Think of it like this">
+A handshake deal at the market. You hold out the money, I hold out the mangoes, and we let go at the same moment. If either of us pulls back, nobody has lost anything. Nobody walking past ever sees one of us with both.
+</Note>
+
+## The four letters
+
+| Letter | Promise | Without it |
+|---|---|---|
+| **A**tomic | All steps, or none | Money disappears halfway |
+| **C**onsistent | Your rules hold before and after | A booking for a customer who doesn't exist |
+| **I**solated | Others don't see your half-finished work | A report counts money that's in the air |
+| **D**urable | Committed means kept | "Paid", then a crash, then unpaid |
+
+A and D come from the [log](/learn/system-design/inside-a-database). C is mostly **your** job: `NOT NULL`, `UNIQUE`, `CHECK (balance >= 0)`, foreign keys. Write the rules into the database. It's the only place that no program can go around.
+
+The interesting letter is I.
+
+## Two people at once
+
+Perfect isolation means that the result is the same **as if** transactions ran one after another. That's called serializable. It's also the most expensive, so databases offer weaker levels, and most use a weak one unless you ask.
+
+Here's what goes wrong. Both withdraw from ₹500 at the same time.
+
+```mermaid A lost update. Two withdrawals of 100 and 50, and only 50 is gone.
+sequenceDiagram
+  participant A as App 1
+  participant D as Database
+  participant B as App 2
+  A->>D: read balance
+  D-->>A: 500
+  B->>D: read balance
+  D-->>B: 500
+  A->>D: write 400
+  B->>D: write 450
+  Note over D: 450, should be 350
+```
+
+I ran exactly this on PostgreSQL 16. With its default level, `READ COMMITTED`, the balance was **450**, and nobody got an error. With `REPEATABLE READ`, the second write failed with *"could not serialize access due to concurrent update"*, and the balance stayed correct at 400 until the app tried again.
+
+| Level | Dirty read | Changes between two reads | Lost update | Write skew |
+|---|---|---|---|---|
+| Read uncommitted | Possible* | Possible | Possible | Possible |
+| Read committed | No | Possible | Possible | Possible |
+| Repeatable read | No | No | No in PostgreSQL | Possible |
+| Serializable | No | No | No | No |
+
+*PostgreSQL never shows uncommitted data, even at the lowest level. MySQL's default is repeatable read, but its version works differently and doesn't stop the lost update above. The same **name** means different things in different databases, so read the manual of yours.
+
+## Write skew: the sneaky one
+
+<Viz name="pages/isolation" />
+
+Each transaction looked at two rows and changed **one**, a different one. Nobody wrote over anybody. Still, the rule "at least one doctor" is broken. I ran this too: repeatable read ended with **0** doctors on call. Serializable refused the second one.
+
+You meet it whenever the rule is about **several** rows: the last free room, a budget shared by three projects, "at most 5 devices for each account".
+
+## Four ways to fix it
+
+**1. Let the database do it in one step.** The best, whenever it's possible.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE accounts (name TEXT PRIMARY KEY, balance INT CHECK (balance >= 0), version INT DEFAULT 0)")
+db.execute("INSERT INTO accounts (name, balance) VALUES ('Asha', 500)")
+
+def withdraw(name, amount):
+    """Read and write in one statement. There's no moment in between."""
+    done = db.execute("UPDATE accounts SET balance = balance - ? WHERE name = ? AND balance >= ?", (amount, name, amount))
+    return done.rowcount == 1
+
+def read(name):
+    return db.execute("SELECT balance, version FROM accounts WHERE name = ?", (name,)).fetchone()
+
+def write_if_unchanged(name, balance, version):
+    """Optimistic locking: only works if nobody was faster."""
+    done = db.execute("UPDATE accounts SET balance = ?, version = version + 1 WHERE name = ? AND version = ?", (balance, name, version))
+    return done.rowcount == 1
+```
+
+**2. Lock the row while you think.** `SELECT … FOR UPDATE` makes others wait until you commit. In Django: `Account.objects.select_for_update().get(…)` inside `transaction.atomic()`.
+
+**3. Check the version when you write.** `write_if_unchanged` above. If it returns `False`, read again and start over. Also right when a **person** thinks for minutes between reading and writing. You wouldn't hold a lock that long.
+
+**4. Ask for `SERIALIZABLE`** and be ready to retry:
+
+```py
+# needs a PostgreSQL server
+from django.db import transaction, OperationalError
+
+def with_retry(work, tries=5):
+    for attempt in range(tries):
+        try:
+            with transaction.atomic():
+                return work()
+        except OperationalError:              # serialization failure or deadlock
+            if attempt == tries - 1:
+                raise
+```
+
+| | Good when | Costs |
+|---|---|---|
+| One UPDATE | The rule fits into a WHERE | Nothing. Use it |
+| Row lock | Conflicts are common | Others wait, deadlocks are possible |
+| Version check | Conflicts are rare | You retry, and may starve on a hot row |
+| Serializable | The rule covers many rows | Retries, some speed |
+
+## Deadlocks
+
+Transaction 1 locks Asha and wants Ravi. Transaction 2 locks Ravi and wants Asha. Both wait for ever. The database notices after a second or so and kills one of them.
+
+The cure is boring: **always lock in the same order**, for example by id. And keep transactions short.
+
+<Note kind="trap" title="Common mistake: calling the bank inside a transaction">
+`BEGIN`, lock the order, call the payment company, wait 8 seconds, `COMMIT`. For 8 seconds the row is locked and a [connection](/learn/system-design/connection-pools) is taken. With 50 buyers at once, the whole site stands still. And if the commit fails after the bank said yes, you can't roll back the bank. Do outside calls **between** two short transactions.
+</Note>
+
+<Trade gains="Stronger isolation gives you" costs="And costs" gain={["You can think as if you were alone", "Rules over several rows hold"]} cost={["Retries in your code", "More waiting or more cancelled work", "Fewer transactions a second on busy rows"]} />
+
+<Fit yes={["A transaction: whenever two changes belong together", "Serializable or locks: money, stock, bookings, anything countable"]} no={["One transaction around a job of an hour. It blocks [cleaning up](/learn/system-design/mvcc) and holds locks", "Transactions across two services. That's a different problem: [sagas](/learn/system-design/distributed-transactions)"]} />
+
+## Interview questions
+
+<Check q="Two people buy the last ticket at the same moment. How do you prevent selling it twice?">
+One statement: `UPDATE tickets SET owner = 7 WHERE id = 5 AND owner IS NULL`, then look at how many rows changed. Zero means that somebody was faster. Or a unique constraint, so that the second insert fails.
+</Check>
+<Check q="Does a transaction protect me from a lost update?">
+Not by itself. At read committed, two transactions can both read 500. You need a stronger level, a lock, or a single atomic statement.
+</Check>
+<Check q="Optimistic or pessimistic locking?">
+Pessimistic (lock first) when conflicts are frequent, because retrying would waste work. Optimistic (check at the end) when they're rare, or when a person sits between read and write.
+</Check>
+
+## Try it yourself
+
+1. Open two `psql` windows and play the lost update by hand, with `BEGIN` in both. Then again with `BEGIN ISOLATION LEVEL REPEATABLE READ`.
+2. Use `read` and `write_if_unchanged` for two withdrawals at once. Write the loop that makes both succeed.
