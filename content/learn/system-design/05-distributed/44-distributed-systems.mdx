@@ -1,0 +1,145 @@
+---
+title: What makes distributed systems hard
+summary: As soon as two machines work together, you can no longer know what happened. You can only make sure that it doesn't matter.
+goals: ["Explain partial failure, and why it's new", "Name the wrong assumptions behind most outages", "Deal with the third answer: \"I don't know\""]
+needs: [reliability, tcp-and-udp]
+icon: split
+checked: 2026-12-28
+takeaways: ["On one machine it works or it crashes. Across machines, half of it can fail.", "No answer doesn't mean no. It means that you don't know.", "Three things can't be trusted: the network, the clocks, and that a program runs without pauses."]
+related: [failure-detection, clocks, idempotency, retries]
+sources: [["Peter Deutsch and others: The eight fallacies of distributed computing", "https://en.wikipedia.org/wiki/Fallacies_of_distributed_computing"], ["Fischer, Lynch and Paterson: Impossibility of Distributed Consensus with One Faulty Process", "https://groups.csail.mit.edu/tds/papers/Lynch/jacm85.pdf"], ["Waldo and others: A Note on Distributed Computing", "https://scholar.harvard.edu/waldo/publications/note-distributed-computing"], ["Bailis and Kingsbury: The Network is Reliable", "https://queue.acm.org/detail.cfm?id=2655736"]]
+---
+You call a function. It returns a value or it raises an error. Those are the two possibilities, and your whole way of programming rests on them.
+
+Now the function runs on another machine. You send the request and wait. One second, two, ten. Nothing.
+
+Did it not arrive? Did it arrive and the machine die? Did it do the work, and the **answer** got lost? Is it still working? You can't tell these four apart. Welcome.
+
+<Note title="Think of it like this">
+You send a letter to a friend: "Please buy two tickets with my money." No reply. Do you write again? If the first letter was lost, you must. If only the reply was lost, you'll have four tickets. No amount of thinking in your own room will tell you which it is.
+</Note>
+
+## The third answer
+
+```mermaid For the client, these three look exactly the same.
+flowchart LR
+  C[No answer] --> A[Request lost]
+  C --> B[Server died]
+  C --> D[Answer lost]
+  A --> X[Nothing happened]
+  B --> Y[Perhaps it did]
+  D --> Z[It happened]
+  class C look
+  class X,Y,Z range
+```
+
+This is called **partial failure**: one part is broken and the rest works, and nobody has the full picture. It's the one thing that makes distributed systems a subject of its own. Look at it in code:
+
+```python
+import random
+
+class Unknown(Exception):
+    """No answer. It may or may not have happened."""
+
+class Bank:
+    def __init__(self):
+        self.balance, self.seen = 0, set()
+    def add(self, amount, request_id=None):
+        if request_id is not None:
+            if request_id in self.seen:
+                return "ok"
+            self.seen.add(request_id)
+        self.balance += amount
+        return "ok"
+
+def over_network(action, rng):
+    """Loses one in five requests, and one in five answers."""
+    if rng.random() < 0.2:
+        raise Unknown()
+    result = action()
+    if rng.random() < 0.2:
+        raise Unknown()
+    return result
+
+def keep_trying(action, rng):
+    while True:
+        try:
+            return over_network(action, rng)
+        except Unknown:
+            continue
+```
+
+Send 1,000 payments of ₹1 with `keep_trying(lambda: bank.add(1), rng)` and the bank ends up with about **1,250**. Never try again, and it has about 800. Neither is right. Only with a `request_id` that stays the same for each payment is it exactly 1,000. That small idea, [idempotency](/learn/system-design/idempotency), is the most useful one in this whole level.
+
+## Eight things that aren't true
+
+In the 1990s, engineers at Sun wrote down what newcomers believe. The list still explains most outages:
+
+| Belief | Reality | So |
+|---|---|---|
+| The network is reliable | Cables, switches and settings fail | Timeouts and [retries](/learn/system-design/retries) |
+| It takes no time | 0.5 ms next door, 200 ms across the world | Fewer trips |
+| There's endless room | It fills up, just when it's busy | Send less |
+| It's secure | Somebody is listening | [Encrypt](/learn/system-design/encryption-and-secrets), inside too |
+| It never changes | Machines come and go every hour | [Look them up](/learn/system-design/service-mesh), don't write addresses down |
+| One person runs it | Ten teams and three companies do | Agree on contracts |
+| Sending is free | Turning data into bytes costs time, and clouds charge for traffic | Measure |
+| It's the same everywhere | Different devices and speeds | Test on the worst |
+
+## Two more things you can't trust
+
+**Clocks.** Two servers never agree exactly on the time. Usually it's a few milliseconds, sometimes seconds. "The newer one wins" is a coin toss if two things happen close together. See [clocks](/learn/system-design/clocks).
+
+**That time passes evenly.** Your program checks "I still have the lock", and then the machine freezes for 15 seconds: garbage collection, a busy neighbour, a virtual machine being moved. It wakes up and goes on **as if nothing had happened**. Meanwhile somebody else has taken over. See [locks and leases](/learn/system-design/locks-and-leases).
+
+## What's impossible, and what we do instead
+
+In 1985 it was proved that no method can **always** reach an agreement in limited time if messages can take any time and even a single machine can fail. (It's named FLP, after its authors.) It sounds hopeless, but it only means: you can't promise "always correct **and** always finished". Practical systems like [Raft](/learn/system-design/raft) promise "always correct", and finish as soon as the network behaves for a moment.
+
+It's the same bargain as in [CAP](/learn/system-design/cap-and-pacelc): decide what you give up when it's bad.
+
+## A way of thinking
+
+For each arrow in your picture, ask four questions:
+
+1. What if it's **slow**? How long do I wait, and what then?
+2. What if it's **lost**?
+3. What if it happens **twice**?
+4. What if it comes **too late**, after I've given up or decided something else?
+
+If you have an answer to each, you're already building more solid systems than most. The rest of this level gives you those answers.
+
+```mermaid The tools of this level, by the question they answer.
+flowchart LR
+  S[Slow or gone?] --> F[Failure detection]
+  L[Lost?] --> R[Retries]
+  T[Twice?] --> I[Idempotency]
+  W[Who decides?] --> Q[Quorums, Raft, leases]
+  O[In which order?] --> K[Logical clocks]
+  class S,L,T,W,O look
+```
+
+<Note kind="trap" title="Common mistake: making a remote call look like a local one">
+A library hides the network, and `user.orders.first().items` makes three calls to other machines without anybody seeing it. A remote call is a million times slower and can fail in new ways. It should **look** different in the code: with a timeout, and with handling of "I don't know".
+</Note>
+
+<Trade gains="Several machines give you" costs="And take" gain={["More than one machine can do", "Life after a machine's death", "Closeness to users all over the world"]} cost={["Certainty about what has happened", "Simple transactions, a shared clock, one log to read", "Easy tests: some bugs show up once in a million runs"]} />
+
+<Fit yes={["One machine really isn't enough, in size or in safety", "Different teams, places or laws need separate systems"]} no={["It fits on one machine and a short outage is fine. That's not a weakness. It's the most reliable distributed system there is"]} />
+
+## Interview questions
+
+<Check q="A call to the payment service times out. Was the customer charged?">
+You don't know. Say so in your data: "pending". Then find out: ask again with the same request id, or look up the state. Never assume either way.
+</Check>
+<Check q="What's the difference between a crash and a partial failure?">
+After a crash, everything has stopped and you start from a known state. With a partial failure, some parts go on working with old beliefs. That's harder, since they can still do harm.
+</Check>
+<Check q="How would you test a distributed system?">
+By breaking it on purpose: drop messages, delay them, send them twice, stop a machine for 20 seconds and let it go on, move its clock. Tools like Toxiproxy and Jepsen do that. See [chaos engineering](/learn/system-design/recovery-and-chaos).
+</Check>
+
+## Try it yourself
+
+1. Run the bank with 1,000 payments in the three ways: never repeat, always repeat, and repeat with an id.
+2. Take one call between two of your services and write down your answers to the four questions.

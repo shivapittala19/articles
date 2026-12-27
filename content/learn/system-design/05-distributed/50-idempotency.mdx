@@ -1,0 +1,140 @@
+---
+title: Idempotency and delivery guarantees
+summary: Messages get lost or come twice. Make "twice" harmless, and the rest becomes easy.
+goals: ["Explain at most once, at least once and exactly once", "Build an idempotency key that survives two requests at the same moment", "Make any operation safe to repeat"]
+needs: [distributed-systems, transactions]
+cover: { viz: systems/payment, step: 4 }
+checked: 2026-12-28
+takeaways: ["Exactly-once delivery over a network is impossible. Exactly-once **effect** isn't.", "At least once plus idempotent equals exactly once, for all that matters.", "The key and the effect must be saved in one transaction."]
+related: [retries, payment-gateway, outbox-and-cdc, webhooks]
+sources: [["Stripe: Designing robust and predictable APIs with idempotency", "https://stripe.com/blog/idempotency"], ["Stripe API: Idempotent requests", "https://docs.stripe.com/api/idempotent_requests"], ["RFC 9110: Idempotent methods", "https://www.rfc-editor.org/rfc/rfc9110#name-idempotent-methods"], ["AWS Builders' Library: Making retries safe with idempotent APIs", "https://aws.amazon.com/builders-library/making-retries-safe-with-idempotent-APIs/"]]
+---
+Ravi pays ₹2,000 on a train. He presses the button, and the train enters a tunnel. The spinner turns and stops: "Network error". He presses again.
+
+Was the first one lost, or only its answer? If you charge again, he may pay twice. If you don't, perhaps he hasn't paid at all. You can't find out which it was. But you can make sure that **it doesn't matter**.
+
+<Note title="Think of it like this">
+A lift button. You press it, and nothing seems to happen, so you press five more times. The lift comes once. Now imagine a button that sent one lift for each press. "Call the lift to floor 3" can be repeated. "Send one more lift" can't. Good design turns the second kind into the first.
+</Note>
+
+## Three promises
+
+| | The sender | Lost? | Twice? | For |
+|---|---|---|---|---|
+| **At most once** | Sends once and forgets | Possible | Never | Sensor values, live positions |
+| **At least once** | Repeats until confirmed | Never | Possible | Nearly everything |
+| **Exactly once** | … | Never | Never | What everybody wants |
+
+Why not simply the third? Think it through. The receiver does the work and confirms, and the confirmation gets lost. The sender must now decide. Repeat: perhaps twice. Don't repeat: perhaps never. There's no third way, however clever the protocol is.
+
+So when a product promises "exactly once", read closely. It means: messages may **arrive** twice, and the system makes sure that the **effect** happens once, inside its own walls. Kafka does that [between its own topics](/learn/system-design/ordering-and-retries). When you send an e-mail or charge a card, you're outside those walls.
+
+## Naturally safe
+
+An operation is **idempotent** if doing it twice changes no more than doing it once.
+
+| Safe to repeat | Not safe | Made safe |
+|---|---|---|
+| Set the price to 399 | Lower the price by 100 | "Set to 399 if it's 499" |
+| Delete order 7 | Delete the newest order | Name the order |
+| Add user 7 to the **set** of likes | likes + 1 | Keep the set, count it |
+| | Create an order | Let the client choose the id |
+
+Before you build anything, see if you can say it in the left column's way.
+
+## A key for the rest
+
+The client makes up a random key for each **intention**, and sends the same key with each repetition.
+
+```mermaid The answer is lost. The second try gets the stored answer, and nothing is charged again.
+sequenceDiagram
+  participant P as Phone
+  participant A as API
+  participant D as Database
+  P->>A: pay 2000, key K1
+  A->>D: save key and payment together
+  A--xP: 201, lost in the tunnel
+  P->>A: pay 2000, key K1
+  A->>D: K1 is known
+  A-->>P: the same 201
+```
+
+```python
+import hashlib
+import json
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE payments (id INTEGER PRIMARY KEY, customer INT, rupees INT);
+CREATE TABLE keys (customer INT, key TEXT, request TEXT, answer TEXT, PRIMARY KEY (customer, key));
+""")
+
+class Conflict(Exception):
+    pass
+
+def pay(customer, rupees, key):
+    request = hashlib.sha256(json.dumps([rupees]).encode()).hexdigest()
+    try:
+        with db:                                                        # one transaction for all
+            db.execute("INSERT INTO keys VALUES (?, ?, ?, NULL)", (customer, key, request))
+            id = db.execute("INSERT INTO payments (customer, rupees) VALUES (?, ?)", (customer, rupees)).lastrowid
+            answer = {"status": 201, "payment": id}
+            db.execute("UPDATE keys SET answer = ? WHERE customer = ? AND key = ?", (json.dumps(answer), customer, key))
+            return answer
+    except sqlite3.IntegrityError:                                      # this key was here before
+        old, answer = db.execute("SELECT request, answer FROM keys WHERE customer = ? AND key = ?", (customer, key)).fetchone()
+        if old != request:
+            raise Conflict("this key was used for a different request")
+        return json.loads(answer)
+```
+
+What makes it right:
+
+- **Insert first, don't look first.** "Is the key there? No? Then go on" fails when two requests arrive together, because both see "no". The primary key lets only one through. In PostgreSQL, the second even waits until the first is finished.
+- **One transaction.** Key and payment are saved together or not at all. If the server dies in the middle, neither exists, and the repetition does the work.
+- **The key belongs to a customer**, so nobody can fetch someone else's answer by guessing.
+- **The content is compared.** The same key with another amount is a bug in the client, and must not be answered with the old result.
+
+Stripe's API [works like this](https://docs.stripe.com/api/idempotent_requests): it stores the first result for each key, whether it was a success or a server error, compares the parameters, and may remove keys after at least 24 hours.
+
+## When the effect is outside
+
+You charge a card at a bank. That can't be in your transaction. So:
+
+1. Save "about to charge, key K1", and commit.
+2. Call the bank **with your own key** for it. Then the bank can recognise the repetition.
+3. Save the result.
+
+If you crash after step 2, a background job finds the unfinished payment and asks the bank: "what happened to K1?" If the other side knows no keys and can't be asked, you must choose between "maybe twice" and "maybe never". For an e-mail, twice is better. For a rocket, never.
+
+## In message queues
+
+Every message carries an id. The worker saves the id in the **same transaction** as its work, as shown in [the queue lesson](/learn/cloud/queues). For [webhooks](/learn/system-design/webhooks) it's the event id.
+
+How long do you keep the ids? Longer than anybody may repeat: a day for clients, a week or more for queues with long storage.
+
+<Note kind="trap" title="Common mistake: a new key for each try">
+The app makes the key inside the function that sends the request. Each repetition then gets a new one, and the whole protection is gone. Make it when the **user acts**, when the payment page opens, and keep it until you have an answer, even if the app is restarted.
+</Note>
+
+<Trade gain={["Repeat without fear: clients, queues, jobs, people", "Simple recovery after a crash: run it again"]} cost={["A table of keys to keep and to clean", "One more write each time", "Discipline in every client"]} />
+
+<Fit yes={["Payments, orders, messages, anything that shouldn't happen twice", "Every worker that reads from a queue"]} no={["Reading. It's safe already", "Statistics where one double count in a million doesn't matter"]} />
+
+## Interview questions
+
+<Check q="Why is 'check if the key exists, then insert' wrong?">
+Between the check and the insert, a second request can make the same check. Both see nothing, and both go on. The insert into a column with a unique rule is check and reservation in one step.
+</Check>
+<Check q="Two identical requests arrive while the first is still running. What do you answer?">
+Either let the second wait for the first and give the same answer, or say `409`, "still in progress", and let the client ask again shortly. Never start the work a second time.
+</Check>
+<Check q="Kafka says exactly once. So my worker that sends e-mails needs no protection?">
+It does. Kafka's promise covers reading from and writing to Kafka. If the worker sends the mail and dies before it notes its progress, the message comes again, and so does the mail. Store the message id, or use the mail provider's own key.
+</Check>
+
+## Try it yourself
+
+1. Call `pay(7, 2000, "K1")` twice, then with another amount, then as another customer. Count the payments each time.
+2. Find a POST in one of your projects that creates something. What happens on a double click?

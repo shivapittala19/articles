@@ -1,0 +1,134 @@
+---
+title: Heartbeats and failure detection
+summary: How do you find out that a machine is dead, when dead and slow look the same?
+goals: ["Choose a timeout with open eyes", "Explain gossip and why it scales", "Detect the half-dead machine that says it's fine"]
+needs: [distributed-systems]
+cover: { viz: agree/raft, step: 1 }
+checked: 2026-12-28
+takeaways: ["You can never prove that a machine is dead. You can only decide to treat it as dead.", "Short timeouts react quickly and make mistakes. Long ones are right and late.", "Ask several watchers before you act on it."]
+related: [raft, locks-and-leases, proxies-and-load-balancers, circuit-breakers]
+sources: [["Hayashibara and others: The φ Accrual Failure Detector", "https://dspace.jaist.ac.jp/dspace/bitstream/10119/4784/1/IS-RR-2004-010.pdf"], ["Das, Gupta and Motivala: SWIM", "https://www.cs.cornell.edu/projects/Quicksilver/public_pdfs/SWIM.pdf"], ["Huang and others: Gray Failure", "https://www.microsoft.com/en-us/research/publication/gray-failure-achilles-heel-cloud-scale-systems/"]]
+---
+Your database has a standby, ready to take over. The primary hasn't answered for three seconds.
+
+Is it dead? Then every second you wait costs money. Is it only busy? Then switching now gives you **two** primaries, and a night of repairing data. You must decide, and you can't know.
+
+<Note title="Think of it like this">
+A climber on a rope. Every minute you pull twice, and he pulls back. This time, nothing. Has he fallen, or does he have both hands on the rock? You wait another minute. How many minutes, before you call the helicopter? It depends on what a false alarm costs, and what waiting costs.
+</Note>
+
+## Heartbeats
+
+Each machine says "I'm alive" every so often, say once a second. If you've heard nothing for some time, you suspect it.
+
+```mermaid Three missing heartbeats lead to a suspicion, not to a fact.
+sequenceDiagram
+  participant A as Server A
+  participant W as Watcher
+  A->>W: alive
+  A->>W: alive
+  Note over A: frozen for 4 s
+  Note over W: 1, 2, 3 missing
+  Note over W: suspects A
+  A->>W: alive
+  Note over W: oh.
+```
+
+| Timeout | Reaction | False alarms |
+|---|---|---|
+| 1 s | Very quick | Every garbage collection pause, every little network cough |
+| 10 s | OK for most | Few |
+| 60 s | Slow | Hardly any |
+
+Between machines in one data centre, 5 to 10 seconds is a common start. Across continents, more. And ask what follows from it: taking a web server out of the [load balancer](/learn/system-design/proxies-and-load-balancers) is harmless, so be quick. Moving the primary database isn't, so be slow.
+
+## A detector that learns
+
+A fixed number treats a calm network and a nervous one alike. Better: look at how regular the heartbeats have been **so far**, and ask how surprising the present silence is. That's the idea of the φ (phi) detector, which Cassandra and Akka use.
+
+```python
+import math
+import statistics
+
+class Phi:
+    """How suspicious is this silence? 1 means about 10% chance of being wrong, 2 means 1%, 3 means 0.1%."""
+    def __init__(self, least_spread=0.1):
+        self.last, self.gaps, self.least = None, [], least_spread
+
+    def heartbeat(self, now):
+        if self.last is not None:
+            self.gaps = (self.gaps + [now - self.last])[-100:]
+        self.last = now
+
+    def suspicion(self, now):
+        mean = statistics.fmean(self.gaps)
+        spread = max(self.least, statistics.pstdev(self.gaps))
+        z = (now - self.last - mean) / spread
+        later = 0.5 * math.erfc(z / math.sqrt(2))            # chance that it still comes
+        return -math.log10(max(later, 1e-300))
+```
+
+It doesn't say "dead" or "alive", but **how sure** it is. So different parts can act at different levels: at 1 stop sending new work, at 8 start a failover.
+
+## A thousand machines
+
+If everyone sends heartbeats to everyone, 1,000 machines make a million messages a second. If all send to one watcher, that one is a [single point of failure](/learn/system-design/reliability).
+
+**Gossip** solves it the way rumours do. Every second, each machine tells a few random others what it knows about everybody. The news spreads like an infection:
+
+```python
+import random
+
+def rounds_until_all_know(machines, tell=3, seed=1):
+    rng, know, rounds = random.Random(seed), {0}, 0
+    while len(know) < machines:
+        for _ in list(know):
+            know.update(rng.sample(range(machines), tell))
+        rounds += 1
+    return rounds
+```
+
+For 1,000 machines it takes about 6 rounds, for 100,000 about 10. And each machine sends only a few messages a second, however large the cluster is. The price: for some seconds, machines have different opinions.
+
+Another trick, from the SWIM method: if I can't reach you, I ask three others to try. Perhaps only **my** way to you is broken. This avoids many false alarms. HashiCorp's Consul works this way.
+
+## Don't trust one witness
+
+One watcher may be cut off itself, and then **everybody else** looks dead to it. So decisions with consequences need a majority: of five watchers, three must agree. A watcher that's cut off will never get three votes. That's the bridge to [quorums](/learn/system-design/quorums) and [Raft](/learn/system-design/raft).
+
+## The half-dead
+
+The hardest case isn't silence. It's a machine that sends its heartbeats on time and does its work badly: the disk is dying and each write takes 8 seconds. One network card drops 2% of the packets. One of its threads hangs. Microsoft's engineers call this **grey failure**: the watcher says "fine" and the users say "broken".
+
+What helps:
+
+- Let the heartbeat pass through the **same path** as the work. A separate little thread that says "alive" proves only that the little thread is alive.
+- Look at results: which server's error rate or p99 is far worse than that of its brothers? Take **that** one out.
+- Trust the callers. If five clients complain about the same machine, they're right, whatever its own report says.
+
+<Note kind="trap" title="Common mistake: the cure that kills">
+The network has a problem, and half of all machines look dead. Your automation obediently starts to replace 500 machines and copies terabytes around, over that same network. Now it's really broken. Limit the automation: never treat more than, say, 10% as dead at once. Above that, stop and call a person.
+</Note>
+
+**Security:** heartbeats decide who's in the cluster. If they aren't signed, a stranger on the network can join or declare others dead.
+
+<Trade gains="A short timeout" costs="A long timeout" gain={["Quick replacement", "But healthy machines get thrown out", "And work gets moved for nothing"]} cost={["Few false alarms", "But users wait longer", "And requests pile up meanwhile"]} />
+
+<Fit yes={["Heartbeats: anything that should take over by itself", "Gossip: hundreds of machines without a centre", "Comparing with brothers: groups of equal servers"]} no={["Your own detector for a database failover. Use a proven tool", "Gossip for three machines"]} />
+
+## Interview questions
+
+<Check q="Why can't you tell a crashed machine from a slow one?">
+Both look like silence. Messages can take any time, so the answer may still be on its way. All you can do is choose how long to wait, and make sure that being wrong does no damage.
+</Check>
+<Check q="Heartbeats arrive, but users get errors from this server. What's missing?">
+A check of the real work. The heartbeat only shows that some part of the program runs. Look at error rates and answer times, compared with other servers.
+</Check>
+<Check q="What's the danger of declaring a machine dead too early?">
+It's still working and believes that it's in charge. Then two do the same job. So before someone takes over, the old one must be stopped for sure, or its writes must be refused with a [fencing token](/learn/system-design/locks-and-leases).
+</Check>
+
+## Try it yourself
+
+1. Feed `Phi` with regular heartbeats and look at the suspicion after 1.2, 1.5 and 3 seconds. Then with very irregular ones.
+2. Try `rounds_until_all_know` with 100, 1,000 and 100,000 machines, telling 2 or 5 others.

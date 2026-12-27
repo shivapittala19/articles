@@ -1,0 +1,148 @@
+---
+title: Quorums
+summary: Ask a majority, and two groups can never decide opposite things.
+goals: ["Explain why majorities overlap, and what follows from it", "Choose N, R and W for a purpose", "Say why quorums alone don't make a perfect database"]
+needs: [cap-and-pacelc, failure-detection]
+cover: { viz: agree/quorum, step: 2 }
+checked: 2026-12-28
+takeaways: ["Any two majorities share at least one member. Everything else follows from that.", "R + W > N means that a read meets the newest completed write.", "Use odd numbers. Four machines survive no more failures than three."]
+related: [raft, consistency-models, eventual-consistency, distributed-databases]
+sources: [["DeCandia and others: Dynamo (2007)", "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf"], ["Apache Cassandra: Dynamo and tunable consistency", "https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html"], ["Gifford: Weighted Voting for Replicated Data (1979)", "https://dl.acm.org/doi/10.1145/800215.806583"]]
+---
+Five people must decide something by phone, and the lines keep breaking. If each group that can talk decides for itself, you may get two opposite decisions.
+
+One rule prevents it: **a decision needs three of five**. Two groups of three can't exist among five people. At least one person would be in both, and that person would say: "Wait, we've already decided."
+
+<Note title="Think of it like this">
+A shared house with five flatmates and one rule: a new sofa needs three signatures. Two can be on holiday, and life goes on. And it can never happen that two different sofas are ordered, because somebody would have signed both.
+</Note>
+
+## Majorities
+
+| Machines | Majority | May fail |
+|---|---|---|
+| 1 | 1 | 0 |
+| 2 | 2 | **0** |
+| 3 | 2 | 1 |
+| 4 | 3 | **1** |
+| 5 | 3 | 2 |
+| 7 | 4 | 3 |
+
+Two machines are worse than one: now both must work. Four are no better than three. That's why you always see 3, 5 or 7. More than 7 is rare, because each decision then needs more answers.
+
+```python
+def majority(n):
+    return n // 2 + 1
+
+def may_fail(n):
+    return n - majority(n)
+```
+
+When the network splits five machines into 3 and 2, the three go on and the two stop. No clock is needed for this, and no central judge. It's the engine inside [Raft](/learn/system-design/raft), etcd, ZooKeeper and all [CP systems](/learn/system-design/cap-and-pacelc).
+
+## Without a leader: R and W
+
+Dynamo, Cassandra and others have no leader. Every value has N copies. A write goes to all, and is "done" when **W** have confirmed. A read asks, and waits for **R** answers.
+
+<Viz name="agree/quorum" />
+
+If **R + W > N**, both groups must overlap, so at least one of the answers is the newest. How do you know which one? By a version number.
+
+```python
+import random
+
+class Copies:
+    def __init__(self, n, seed=1):
+        self.nodes, self.rng = [(0, None)] * n, random.Random(seed)       # (version, value)
+
+    def write(self, value, w):
+        """Worst case: only w copies get it, the rest are slow."""
+        version = max(v for v, _ in self.nodes) + 1
+        for i in self.rng.sample(range(len(self.nodes)), w):
+            self.nodes[i] = (version, value)
+
+    def read(self, r):
+        asked = self.rng.sample(range(len(self.nodes)), r)
+        newest = max((self.nodes[i] for i in asked), key=lambda x: x[0])
+        for i in asked:
+            self.nodes[i] = newest                                      # read repair
+        return newest[1]
+
+def stale_reads(n, w, r, tries=2000):
+    bad = 0
+    for t in range(tries):
+        c = Copies(n, seed=t)
+        c.write("old", n)
+        c.write("new", w)
+        bad += c.read(r) != "new"
+    return bad / tries
+```
+
+`stale_reads(3, 2, 2)` is 0. `stale_reads(3, 1, 1)` is about 0.67: two of three readers get the old value, **if** the other copies are still behind at that moment. In real life they catch up within milliseconds.
+
+| N | W | R | Character |
+|---|---|---|---|
+| 3 | 2 | 2 | The usual choice. One copy may fail |
+| 3 | 3 | 1 | Quick reads, but no write if one is down |
+| 3 | 1 | 3 | Quick writes, but no read if one is down |
+| 3 | 1 | 1 | Fastest, may be old |
+
+In Cassandra you choose this **for each query**: `ONE`, `QUORUM`, `ALL`. With copies in several regions there's `LOCAL_QUORUM`: a majority **here**, without waiting for the other continent.
+
+Look at latency too: with R = 2 you wait for the **second fastest** of three. One slow machine doesn't hurt. That's a nice extra which a single leader can't give you.
+
+## Repair
+
+Copies that missed a write must get it somehow:
+
+- **Read repair**: a read finds an old copy and corrects it on the way. See the line in the code.
+- **Hinted handoff**: the neighbour keeps the message and delivers it when the machine is back.
+- **Background comparison**: two copies compare their data with a tree of hashes (Merkle tree) and exchange only what differs.
+
+```mermaid A Merkle tree. If the top is equal, everything is equal. If not, follow the difference down.
+flowchart TD
+  R[hash of all: differs] --> L[left half: equal]
+  R --> M[right half: differs]
+  M --> A[part 3: equal]
+  M --> B[part 4: differs, send only this]
+  class R,M,B look
+  class L,A done
+```
+
+With a million rows, two copies find a single difference with about 20 comparisons.
+
+## Where quorums aren't enough
+
+R + W > N sounds like perfect consistency. It isn't:
+
+- Two write at the **same time**. Copy 1 gets A then B, copy 2 gets B then A. The quorum doesn't say who won. [Version or time](/learn/system-design/clocks) must.
+- A write reaches one copy and then fails. It's "not done", but one copy has it, and a later read may show it and even spread it.
+- "Read, add one, write" by two clients loses an update, as in any database [without a transaction](/learn/system-design/transactions).
+- **Sloppy quorums**: if the right copies can't be reached, some systems accept a write on others instead. Good for availability, but the overlap is gone.
+
+For "only one may win", you need consensus. Cassandra offers "lightweight transactions" (`IF NOT EXISTS`) for it, built on [Paxos](/learn/system-design/raft), and several times slower.
+
+<Note kind="trap" title="Common mistake: three copies, two in one building">
+You have 3 machines: two in zone A and one in zone B. Zone A fails, and the majority is gone, although "only one zone" was lost. A majority needs **three** places. A cheap trick for two big sites is a tiny third voter somewhere else, which holds no data and only votes.
+</Note>
+
+<Trade gains="Leaderless with quorums" costs="One leader" gain={["No failover: any copy can answer", "One slow or dead machine isn't noticed", "But conflicts are yours to solve"]} cost={["One clear order of all writes", "Simple to think about", "But a pause when the leader dies"]} />
+
+<Fit yes={["Majorities: electing a leader, locks, settings, anything that must be decided once", "R and W: large stores where any one machine may be missing"]} no={["R + W > N for bank accounts. Take a database with real transactions", "Two machines and hope. Add a third voter"]} />
+
+## Interview questions
+
+<Check q="Why not use four servers instead of three, to be safer?">
+A majority of four is three, so only one may fail, the same as with three servers. But there are now four that can fail. Go to five if you want to survive two.
+</Check>
+<Check q="N = 3, W = 2, R = 2. One copy is down. Does everything work?">
+Yes. Both reading and writing need two, and two are there. If a second one fails, both stop.
+</Check>
+<Check q="Does R + W > N guarantee that I read the latest write?">
+It guarantees to meet at least one copy with the latest **completed** write. With writes at the same time, or half-failed ones, results can still surprise you. It isn't the same as linearizable.
+</Check>
+
+## Try it yourself
+
+1. Try `stale_reads` for all combinations with N = 5. Where exactly does it reach zero?
+2. You have three data centres and want to survive the loss of one **plus** one more machine. How many machines do you need, and where?

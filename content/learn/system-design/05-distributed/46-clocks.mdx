@@ -1,0 +1,135 @@
+---
+title: Time and order
+summary: "Clocks on different machines disagree. If you need to know what came first, don't ask the clock. Count."
+goals: ["Say how wrong clocks are, and what that breaks", "Order events with Lamport clocks", "Detect real conflicts with vector clocks"]
+needs: [distributed-systems]
+cover: { viz: agree/vector, step: 4 }
+checked: 2026-12-28
+takeaways: ["Never use the clock of a server to decide which of two writes is newer, if losing one matters.", "Lamport clocks give an order that never contradicts cause and effect.", "Vector clocks can tell \"later\" from \"at the same time\"."]
+related: [eventual-consistency, unique-ids, distributed-databases, consistency-models]
+sources: [["Leslie Lamport: Time, Clocks, and the Ordering of Events (1978)", "https://lamport.azurewebsites.net/pubs/time-clocks.pdf"], ["Corbett and others: Spanner", "https://research.google/pubs/spanner-googles-globally-distributed-database-2/"], ["Kulkarni and others: Logical Physical Clocks", "https://cse.buffalo.edu/tech-reports/2014-04.pdf"], ["RFC 5905: Network Time Protocol v4", "https://www.rfc-editor.org/rfc/rfc5905"]]
+---
+Asha saves a document on server 1 at 10:00:00.120. Ravi reads it, changes a line and saves on server 2. That clock runs a little behind and says 10:00:00.095.
+
+The rule is "last write wins". Asha's older version has the bigger number, so it wins. Ravi's change disappears, without an error, without a trace.
+
+<Note title="Think of it like this">
+Two villages, each with a church clock, and one is five minutes slow. "Who wrote first?" can't be answered from the times on the letters. But if Ravi's letter says "in reply to yours", there's no doubt at all. Look for **who knew about whom**, not for the time.
+</Note>
+
+## How wrong are clocks?
+
+A normal quartz clock drifts by about a second in a day or two. Servers correct it all the time through **NTP**, by asking better clocks and taking the travel time into account.
+
+| Setup | Typical error |
+|---|---|
+| NTP over the internet | 1 to 50 ms, sometimes far more |
+| NTP inside a good data centre | Under 1 ms |
+| Special hardware (PTP, GPS, atomic clocks) | Microseconds |
+
+And a correction can make time **jump back**. So there are two clocks in every computer, for two purposes:
+
+- **Wall clock** (`time.time()`): what day is it? May jump. For showing times to people.
+- **Monotonic clock** (`time.monotonic()`): how much time has passed? Never goes back. For timeouts and measuring. Means nothing on another machine.
+
+Measure a duration with the wall clock, and one day you'll see a request that took minus 200 ms.
+
+## Counting instead
+
+In 1978 Leslie Lamport pointed out that we rarely need the time. We need to know: could **this** have influenced **that**? One small counter is enough:
+
+```python
+class Lamport:
+    def __init__(self):
+        self.time = 0
+    def event(self):
+        self.time += 1
+        return self.time
+    def send(self):
+        return self.event()                           # put this number on the message
+    def receive(self, stamp):
+        self.time = max(self.time, stamp) + 1         # never behind anything I've heard of
+        return self.time
+```
+
+```mermaid Every message carries its number. The receiver jumps ahead if needed.
+sequenceDiagram
+  participant A as Server A
+  participant B as Server B
+  participant C as Server C
+  Note over A: 1
+  A->>B: message, 2
+  Note over B: max(0, 2) + 1 = 3
+  B->>C: message, 4
+  Note over C: max(0, 4) + 1 = 5
+```
+
+The promise: if X led to Y, then X has the smaller number. For ties, add the name of the machine, and you have one order that everybody agrees on.
+
+What it does **not** say: a smaller number doesn't mean earlier, or that one led to the other. 3 on server A and 7 on server C may have nothing to do with each other.
+
+## Knowing that you don't know
+
+To find out whether two changes happened **independently**, one number isn't enough. Keep one for each machine:
+
+<Viz name="agree/vector" />
+
+```python
+def bump(clock, me):
+    return {**clock, me: clock.get(me, 0) + 1}
+
+def merge(a, b):
+    return {k: max(a.get(k, 0), b.get(k, 0)) for k in a.keys() | b.keys()}
+
+def compare(a, b):
+    keys = a.keys() | b.keys()
+    less = all(a.get(k, 0) <= b.get(k, 0) for k in keys)
+    more = all(a.get(k, 0) >= b.get(k, 0) for k in keys)
+    return "same" if less and more else "older" if less else "newer" if more else "conflict"
+```
+
+"Conflict" is the valuable answer. It means: neither knew of the other, so **don't throw one away**. Join them, or ask. Amazon's Dynamo did this for shopping baskets. The price is size: with a thousand writers, the clock is bigger than the data. So people count for each **copy** of the data, not for each client.
+
+## Having both
+
+**Hybrid logical clocks** combine a wall clock and a counter: the time part stays near the real time, and the counter makes sure that cause always comes before effect, even if a clock is behind. CockroachDB, YugabyteDB and MongoDB use this. You get numbers that people can read as a time and that never contradict what happened.
+
+**Spanner**, Google's database, takes another way. It has atomic clocks and GPS in its data centres, and its clock doesn't say "10:00:00.120" but "between .118 and .122". Before it says "committed", it simply **waits** until that uncertainty is over, a few milliseconds. After that, everybody's clock agrees that it's in the past.
+
+| You need | Use |
+|---|---|
+| A time to show people | Wall clock |
+| A timeout, a duration | Monotonic clock |
+| One order that respects cause and effect | Lamport clock |
+| Finding real conflicts | Vector clock |
+| Readable times and a safe order | Hybrid clock |
+| The strictest order across the world | Spanner-like, with special hardware |
+
+On one database server you need none of this. A sequence or a version number decides the order, and there's only one place that hands them out. That's a good reason for having one.
+
+<Note kind="trap" title="Common mistake: last write wins, by accident">
+You didn't choose it, but your database does it. Cassandra compares timestamps for each column, and the times may come from the clients. A phone with a wrong date (2030!) writes a value that nothing can overwrite for years. Know whose clock it is, and take times only from your own servers.
+</Note>
+
+**Security:** certificates, tokens and signed links depend on the clock. A server that's five minutes off rejects valid logins, or accepts expired ones. Watch the offset as you watch the disk.
+
+<Trade gains="Logical clocks give you" costs="And don't give you" gain={["An order you can rely on", "Conflicts that you see, instead of losing data", "No need for exact clocks"]} cost={["Real times: \"5\" says nothing to a person", "Small sizes, for vector clocks with many writers"]} />
+
+<Fit yes={["Version numbers: in one database, always", "Vector clocks: several copies that accept changes on their own", "\"Last write wins\": presence, temperatures, caches"]} no={["Wall clocks for money, stock or documents", "Vector clocks where one leader decides the order anyway"]} />
+
+## Interview questions
+
+<Check q="Why not simply synchronise all clocks perfectly?">
+Because reading a time from elsewhere takes time itself, and you can't know exactly how long. You can make the error small, never zero. So either tolerate it, wait it out like Spanner, or don't use clocks for order.
+</Check>
+<Check q="Lamport numbers 4 and 9. Did the first cause the second?">
+You can't say. If it had, its number would be smaller, and it is. But independent events can have any numbers. Only a vector clock can tell.
+</Check>
+<Check q="What clock do you use for a 5-second timeout?">
+The monotonic one. The wall clock can jump back during the wait, and your timeout then takes an hour.
+</Check>
+
+## Try it yourself
+
+1. Play the phone and the laptop from the animation with `bump`, `merge` and `compare`.
+2. On two servers, compare `chronyc tracking` or `timedatectl`. How far apart are they? What in your system would break at one second?

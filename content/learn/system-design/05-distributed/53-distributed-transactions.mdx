@@ -1,0 +1,145 @@
+---
+title: "Distributed transactions: two-phase commit and sagas"
+summary: One change across two databases. Either hold everyone still until all agree, or go step by step and be able to undo.
+goals: ["Explain two-phase commit and where it gets stuck", "Design a saga with compensations", "Choose between orchestration and choreography"]
+needs: [transactions, idempotency, raft]
+cover: { viz: flows/saga, step: 3 }
+checked: 2026-12-28
+takeaways: ["Best is not to need one: keep what belongs together in one database.", "Two-phase commit is correct, and blocks when the coordinator is gone.", "A saga is a chain of small commits, each with an undo. In between, everyone sees half-finished work."]
+related: [outbox-and-cdc, event-driven, e-commerce, monolith-or-microservices]
+sources: [["Garcia-Molina and Salem: Sagas (1987)", "https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf"], ["Chris Richardson: Pattern: Saga", "https://microservices.io/patterns/data/saga.html"], ["PostgreSQL: PREPARE TRANSACTION", "https://www.postgresql.org/docs/current/sql-prepare-transaction.html"], ["Pat Helland: Life beyond Distributed Transactions", "https://queue.acm.org/detail.cfm?id=3025012"]]
+---
+A holiday: a flight, a hotel and a rental car, from three companies. The flight is booked, the hotel is booked, and there's no car. Now what?
+
+Within one database you'd say `ROLLBACK`. But the flight is in somebody else's database, committed, and they've never heard of your transaction.
+
+<Note title="Think of it like this">
+**Two-phase commit** is a wedding. The registrar asks both: "Do you?" Only when both have said yes does it count. But if the registrar faints after the two yeses, everyone stands there and may not leave. A **saga** is a trip you book piece by piece, with cancellation terms. If the last piece fails, you cancel the others. It costs a little, and nobody has to stand still.
+</Note>
+
+## First: avoid it
+
+Ask why two databases are involved at all. If "order" and "stock" always change together, perhaps they belong into **one** service. A wrong [boundary](/learn/system-design/domain-driven-design) is the most common reason for distributed transactions.
+
+## Two-phase commit
+
+<Viz name="flows/twoPhase" />
+
+PostgreSQL has the building blocks (`PREPARE TRANSACTION 'x'`, later `COMMIT PREPARED 'x'`), and Java people know it as XA. It gives real all-or-nothing. The price:
+
+- Locks are held during **two** round trips, and longer if someone is slow.
+- If the coordinator disappears after "prepare", all participants are stuck with their locks until it's back.
+- All participants must be there. Three services of 99.9% give 99.7%.
+
+So between independent companies it's never used, and between microservices rarely. **Inside** a [distributed database](/learn/system-design/distributed-databases) it's normal: there the coordinator is itself a group of machines, so it doesn't simply vanish.
+
+## Saga
+
+Cut the large transaction into small ones. Each commits for real. For each there's a **compensation** that cancels its effect.
+
+<Viz name="flows/saga" />
+
+```python
+class SagaFailed(Exception):
+    pass
+
+def run_saga(steps, state, log):
+    """steps: (name, do, undo). Writes down each step, so that a restart can go on."""
+    done = [name for name, what in log if what == "done"]
+    for name, do, undo in steps:
+        if name in done:
+            continue
+        try:
+            do(state)
+            log.append((name, "done"))
+        except Exception as problem:
+            log.append((name, "failed"))
+            for back, _, undo_it in reversed(steps):
+                if (back, "done") in log and (back, "undone") not in log:
+                    undo_it(state)                      # must be safe to repeat
+                    log.append((back, "undone"))
+            raise SagaFailed(f"{name}: {problem}")
+```
+
+The log isn't decoration. If the program dies after step 2, a new one reads it and knows where to go on. In real life it's a table, and each line is saved [together with](/learn/system-design/outbox-and-cdc) the message that starts the next step.
+
+### Not everything can be undone
+
+An e-mail can't be un-sent. A parcel on the lorry can't be called back so easily. So sort the steps:
+
+1. First those that can be **undone**: reserve stock, block the amount on the card.
+2. Then the **turning point**: the one that decides. Take the money.
+3. After it only steps that will **surely work in the end**, if you repeat them long enough: send the mail, tell the warehouse.
+
+A useful trick is to **reserve** first and **confirm** later, instead of doing and undoing. A card payment works like that: authorise, then capture. If nobody confirms, the reservation ends by itself.
+
+### What others see meanwhile
+
+A saga has no isolation. Between step 1 and step 3, everybody can see an order that may never happen. So:
+
+- Give it a **state** that says so: `pending`, not `confirmed`.
+- Reserve instead of taking: "10 in stock, 1 reserved".
+- Check again at the turning point, because things may have changed.
+
+## Who leads?
+
+```mermaid Orchestration: one conductor. Choreography: everybody listens and knows their part.
+flowchart TD
+  subgraph O [Orchestration]
+    C[Order saga] --> S1[Stock]
+    C --> P1[Payment]
+    C --> D1[Delivery]
+  end
+  subgraph K [Choreography]
+    E1[Order placed] --> S2[Stock]
+    S2 -->|reserved| P2[Payment]
+    P2 -->|paid| D2[Delivery]
+  end
+  class C look
+```
+
+| | Orchestration | Choreography |
+|---|---|---|
+| Where's the plan? | In one place, readable | Spread over all services |
+| Adding a step | Change the conductor | Add a listener, change nobody |
+| "Where does order 7 hang?" | Ask the conductor | Look for clues in five logs |
+| Danger | The conductor learns too much | Nobody understands the whole any more |
+
+With two or three steps, choreography is pleasant. From four on, or with money, take a conductor. There are products that keep the state and the repeats for you: Temporal, AWS Step Functions, Camunda.
+
+## Compared
+
+| | One database | Two-phase commit | Saga |
+|---|---|---|---|
+| All or nothing | Yes | Yes | In the end |
+| Others see half of it | No | No | **Yes** |
+| A participant is down | – | Everything waits | Goes on later |
+| Speed | Fast | Slow | Fast for each step |
+| Your work | None | Little | A lot: undo, states, repeats |
+
+<Note kind="trap" title="Common mistake: compensation that can fail">
+You release the stock, and the stock service is down just now. If you only write "undo failed" into a log file, the mug is reserved for ever. Undoing must be repeated **until it works**, over hours if needed, and at the end of the line there's a list that a person looks at.
+</Note>
+
+**Security:** each step must check rights on its own. And someone who can start sagas and let them fail can block all your stock with reservations. Limit how many each user may have open.
+
+<Trade gains="A saga gives you" costs="And costs" gain={["No locks across services", "Works with partners and slow steps", "Survives a service being away for an hour"]} cost={["An undo for each step, thought through and tested", "In-between states that users can see", "Much more code than BEGIN and COMMIT"]} />
+
+<Fit yes={["Saga: processes over several services or companies, and long ones", "Two-phase commit: a few databases of the same owner, close together"]} no={["Everything fits in one database. Use that", "Steps that can't be undone, all at the beginning"]} />
+
+## Interview questions
+
+<Check q="Order, payment, stock and shipping are four services. How do you keep an order consistent?">
+A saga with a conductor: reserve stock, authorise the card, confirm the order (the turning point), capture the money, tell shipping. Each step is idempotent, the progress is stored, and a failure before the turning point releases what was reserved.
+</Check>
+<Check q="Why is two-phase commit called blocking?">
+After saying yes, a participant may neither commit nor cancel on its own. If the coordinator is gone, it holds its locks until somebody tells it the decision.
+</Check>
+<Check q="The payment succeeded, but the message 'paid' got lost. What happens?">
+Nothing may depend on a single message. The conductor asks again after a while, with the same key, and the payment service answers "yes, already paid". That's why every step has to be [idempotent](/learn/system-design/idempotency).
+</Check>
+
+## Try it yourself
+
+1. Build a trip with three steps for `run_saga`, and let the car fail. Check the state. Then let the program "crash" after step 2, and start again with the same log.
+2. Take the checkout of a shop. Which steps can be undone, which one is the turning point, which must succeed in the end?

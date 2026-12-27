@@ -1,0 +1,145 @@
+---
+title: Distributed locks, leases and split brain
+summary: Letting only one machine do a thing, although you can never be quite sure who's still awake.
+goals: ["Build a lock with an expiry, and free only your own", "Explain why every lock needs a fencing token when it matters", "Prevent two leaders from writing"]
+needs: [raft, redis-inside]
+cover: { viz: agree/fence, step: 4 }
+checked: 2026-12-28
+takeaways: ["A lock across machines is a lease: it ends by itself.", "The holder may be asleep when it ends. So the thing you protect must check a number.", "Often you don't need a lock, but a unique constraint or an atomic update."]
+related: [transactions, failure-detection, idempotency, ticket-booking]
+sources: [["Martin Kleppmann: How to do distributed locking", "https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html"], ["Redis: Distributed locks", "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/"], ["Mike Burrows: The Chubby lock service", "https://research.google/pubs/the-chubby-lock-service-for-loosely-coupled-distributed-systems/"], ["PostgreSQL: Advisory locks", "https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS"]]
+---
+Every night at 2:00, a job sends invoices. You now run three servers, so the job runs three times, and customers get three invoices.
+
+"Only one at a time" is easy inside one program: a lock. Between machines, the lock must live somewhere all can reach. And then the holder dies and never gives it back.
+
+<Note title="Think of it like this">
+A meeting room with one key. If someone takes the key home, nobody gets in any more. So you change the rule: the key card works for 30 minutes and then goes dead. Better. But now somebody may still be **sitting** in the room, deep in a talk, not noticing that their time is up, while the next group walks in.
+</Note>
+
+## A lock with an end
+
+```py
+# needs a Redis server
+import secrets
+FREE = r.register_script("""
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0""")
+
+me = secrets.token_hex(16)
+if r.set("lock:invoices", me, nx=True, ex=30):      # only if nobody has it, for 30 s
+    try:
+        send_invoices()
+    finally:
+        FREE(keys=["lock:invoices"], args=[me])     # only if it's still mine
+```
+
+Three details, each learned the hard way:
+
+- `NX` and `EX` in **one** command. If you set first and add the time later, a crash in between locks for ever.
+- A **random value**. Suppose you took 40 seconds. Your lock ended at 30, another machine has it now, and a plain `DEL` would free **theirs**.
+- Check and delete in one [script](/learn/system-design/redis-inside), or there's a gap between the two.
+
+A lock that ends by itself is called a **lease**. Long work must renew it in time.
+
+## Why that's not enough
+
+<Viz name="agree/fence" />
+
+You check the lock, it's yours, and then the program freezes. Garbage collection, a virtual machine being moved, a full disk. It wakes up after 40 seconds and carries on with its next line, which writes. No check in your program can prevent this, because the freeze can always come **after** the check.
+
+The protection has to sit where the damage would happen. Each lease gets a rising number, and the storage refuses anything lower than it has already seen:
+
+```python
+import itertools
+
+class LockService:
+    def __init__(self):
+        self.numbers, self.holder, self.until = itertools.count(33), None, 0
+    def take(self, who, now, seconds=30):
+        if now < self.until and self.holder != who:
+            return None
+        self.holder, self.until = who, now + seconds
+        return next(self.numbers)                       # the fencing token
+
+class Storage:
+    def __init__(self):
+        self.highest, self.content = 0, None
+    def write(self, token, content):
+        if token < self.highest:
+            return False                                # someone newer has been here
+        self.highest, self.content = token, content
+        return True
+```
+
+In SQL it's one condition: `UPDATE files SET content = …, token = 34 WHERE id = 7 AND token <= 34`.
+
+## Do you need it exactly, or nearly?
+
+| | Why you lock | If two get in | Good enough |
+|---|---|---|---|
+| **To save work** | The same report shouldn't be made twice | A bit of waste | Redis, one instance |
+| **To be correct** | Money, stock, files | Damage | Consensus (etcd, ZooKeeper) **and** a fencing token, or the database itself |
+
+People argue about "Redlock", a method that takes a lock on five separate Redis servers. It survives the death of one. It doesn't give you a rising number, and it depends on clocks and pauses being well-behaved. So for the first row it's more than you need, and for the second row it's not enough.
+
+## Often you don't need a lock
+
+A look at the actual task helps:
+
+- "Only one invoice per order and month": a **unique constraint** on (order, month). Let all three try. Two fail. Done.
+- "Take the next job": `SELECT … FOR UPDATE SKIP LOCKED LIMIT 1` in PostgreSQL. Each worker gets a different row, and if one dies its lock is gone with its connection.
+- "Don't sell the last item twice": one [atomic UPDATE](/learn/system-design/transactions).
+- "Run the nightly job once": insert a row `('invoices', '2026-12-28')` with a unique key. Whoever succeeds does it.
+
+These are stronger than any lock, since the check and the effect are in the same place.
+
+## Split brain
+
+The largest version of the same problem: two halves of a system that **both** think they're in charge.
+
+```mermaid The old primary is only cut off. Both sides take writes.
+flowchart TD
+  subgraph A [Side A]
+    U1[Users] --> P1[(Old primary)]
+  end
+  subgraph B [Side B]
+    U2[Users] --> P2[(New primary)]
+  end
+  P1 -.->|cut| P2
+  class P1 clash
+  class P2 look
+```
+
+When the line is repaired, there are two histories, and no program can join them for you. Three defences, best used together:
+
+1. **Majority.** Only a side with [more than half](/learn/system-design/quorums) may have a primary.
+2. **Leases.** The primary must renew its right at the majority every few seconds. If it can't, it stops writing **by itself**, before the others choose a new one. For this, its clock may run a bit wrong, but not much: so the new one waits a little longer than the lease.
+3. **Fencing.** The new one makes sure that the old one can't do harm: it cuts its access to the storage, or switches off its power. Engineers call that STONITH, "shoot the other node in the head".
+
+<Note kind="trap" title="Common mistake: a lock around everything">
+A global lock makes ten servers as fast as one. Lock the smallest thing: `lock:order:7`, not `lock:orders`. And hold it for milliseconds, never while waiting for another company's API.
+</Note>
+
+**Security:** whoever can delete the lock key can start your job twice. Separate the lock store from public parts, and use names that users can't influence.
+
+<Trade gain={["Only one does the job", "A crashed holder doesn't block for ever"]} cost={["A new service everyone depends on", "Waiting, and possible deadlocks", "A false sense of safety, without a fencing token"]} />
+
+<Fit yes={["Choosing one worker for a repeated job", "Expensive work that shouldn't run twice"]} no={["The database can guard the rule by itself", "Work that takes longer than the lease and can't be renewed or checked"]} />
+
+## Interview questions
+
+<Check q="Why does a distributed lock need an expiry, and what new problem does it bring?">
+Without it, a crashed holder blocks everyone for ever. With it, a slow holder may still be working when the next one starts. So the protected thing must be able to refuse the older one.
+</Check>
+<Check q="How does `FOR UPDATE SKIP LOCKED` make a job queue?">
+Each worker selects and locks one free row, and skips those that others have locked, instead of waiting. If the worker dies, the transaction ends, the lock goes, and the next one gets the job.
+</Check>
+<Check q="Two database primaries were active for 40 seconds. What now?">
+Stop one at once. Keep both logs. Choose one as the truth, and go through the other's writes of those 40 seconds, one by one or by rules, together with the people who understand the business. Then add a majority and fencing.
+</Check>
+
+## Try it yourself
+
+1. Play the animation with `LockService` and `Storage`: A takes the lock at 0, B at 31, B writes, then A.
+2. Look for `lock` in one of your projects. Which of them could be a unique constraint?

@@ -1,0 +1,123 @@
+---
+title: "Consensus: Raft and Paxos"
+summary: How a group of machines agrees on one list of decisions, even while some of them fail.
+goals: ["Explain what consensus is for, and where you already use it", "Follow a leader election and a write in Raft", "Say how Paxos relates to it"]
+needs: [quorums, clocks]
+cover: { viz: agree/raft, step: 3 }
+checked: 2026-12-28
+takeaways: ["Consensus gives several machines the same list, in the same order.", "Raft: one leader at a time, chosen by majority, for one numbered term.", "A write counts when a majority has it. It can never be undone after that."]
+related: [quorums, locks-and-leases, kafka-replication, distributed-databases]
+sources: [["Ongaro and Ousterhout: In Search of an Understandable Consensus Algorithm (Raft)", "https://raft.github.io/raft.pdf"], ["The Raft site, with a visualisation", "https://raft.github.io/"], ["Leslie Lamport: Paxos Made Simple", "https://lamport.azurewebsites.net/pubs/paxos-simple.pdf"], ["etcd: FAQ", "https://etcd.io/docs/latest/faq/"], ["Apache Kafka 4.0 release announcement", "https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/"]]
+---
+Your Kubernetes cluster knows which containers should run. Kafka knows which broker leads each partition. Your distributed database knows who may write.
+
+If that knowledge sits on one machine, everything stands still when it dies. If it sits on three, they must **never** disagree, or two leaders will write at the same time. Getting several machines to agree, although some of them fail, is called **consensus**.
+
+<Note title="Think of it like this">
+A town council with five members and a book of minutes for each. One of them is the chair and dictates each decision. It's valid once three have written it down. If the chair falls ill, they elect a new one, but only somebody whose minutes are complete. And each meeting has a number, so that an old chair who turns up late can't dictate under last month's number.
+</Note>
+
+## The goal: one list
+
+The machines keep a **log**: a list of commands. If everyone has the same list in the same order, and carries it out one by one, all end up in the same state.
+
+```text
+1: x = 3    2: y = 7    3: x = 5    4: delete y
+```
+
+So the whole problem becomes: agree on what stands in line 5.
+
+## Raft in three parts
+
+<Viz name="agree/raft" />
+
+**1. Electing a leader.** Time is divided into numbered **terms**. A follower that hears nothing from a leader for a while (a random 150 to 300 ms in the paper) raises the term, becomes a candidate and asks for votes. Each machine votes once per term. Whoever gets a majority leads.
+
+**2. Copying the log.** All writes go through the leader. It adds a line, sends it to the others, and when a majority has it, the line is **committed**. Along with each new line it sends the number and term of the line before. If the follower doesn't have that one, it says no, and the leader goes back until they match, then overwrites the rest.
+
+**3. Staying safe.** You only vote for somebody whose log is at least as complete as yours. A committed line is on a majority. A new leader needs votes from a majority. The two groups share someone, and that one would refuse a candidate who lacks the line. So **every new leader has every committed line**. That's the whole proof in four sentences.
+
+A small version of the voting, with the rules that matter:
+
+```python
+class Server:
+    def __init__(self, name):
+        self.name, self.term, self.voted_for, self.log = name, 0, None, []       # log: (term, command)
+
+    def last(self):
+        return (self.log[-1][0] if self.log else 0, len(self.log))
+
+    def ask_vote(self, term, candidate, last):
+        if term > self.term:
+            self.term, self.voted_for = term, None             # a new term, a new vote
+        if term < self.term or self.voted_for not in (None, candidate):
+            return False
+        if last < self.last():
+            return False                                       # my log knows more than yours
+        self.voted_for = candidate
+        return True
+
+def elect(candidate, reachable, total):
+    candidate.term += 1
+    candidate.voted_for = candidate.name
+    votes = 1 + sum(s.ask_vote(candidate.term, candidate.name, candidate.last()) for s in reachable)
+    return votes > total // 2
+```
+
+Three things to try. A candidate that reaches only one other of five can't win. A second candidate in the **same** term finds the votes gone. And one with an old log is refused by those who know more.
+
+## What if…
+
+| Situation | What Raft does |
+|---|---|
+| A follower dies | Nothing. The rest is still a majority |
+| The leader dies | A new election after a few hundred ms. No writes until then |
+| Two candidates split the votes | Nobody wins, both wait a new random time, and try again |
+| Network splits 3 and 2 | The side with 3 goes on. An old leader on the side of 2 can't commit anything |
+| The leader dies before a line has a majority | The line may survive or vanish. The client was never told "done", so both are fine |
+
+Reading has a trap, too. An old leader that's been cut off doesn't know that it's old. If it answers reads from its own memory, they may be stale. So a leader first checks with a majority that it still leads, or it holds a [lease](/learn/system-design/locks-and-leases).
+
+## And Paxos?
+
+Leslie Lamport described it years earlier, and it was the only known practical method for a long time. In its basic form it agrees on **one** value:
+
+1. **Prepare**: a proposer picks a number n and asks a majority: "Promise not to accept anything lower than n. And tell me if you've already accepted something."
+2. **Accept**: if anybody had already accepted a value, it must propose **that one**. Otherwise its own. If a majority accepts, it's decided.
+
+The same foundation, overlapping majorities and rising numbers. For a whole log you run it again and again (Multi-Paxos) and usually add a leader, and then it looks a lot like Raft. Raft's authors had a different aim: to be **understood**. They tested it with students, and it has become the usual choice for new systems. Google's Chubby and Spanner use Paxos. etcd, Consul, CockroachDB and TiKV use Raft. Kafka moved its own administration to a [Raft variant](https://kafka.apache.org/blog/2025/03/18/apache-kafka-4.0.0-release-announcement/), and since version 4.0 it runs without ZooKeeper altogether.
+
+All of them assume that machines may be **slow or dead, but don't lie**. If some may be malicious, as in public blockchains, you need other methods (Byzantine fault tolerance) that take more machines and more messages.
+
+## What it costs
+
+- Each write waits for a majority: about one round trip, plus writing to disk. In one region 1 to 5 ms. Across continents 100 ms and more.
+- All writes go through **one** leader. Adding machines makes it slower, not faster.
+- So consensus is for **small, precious** data: who leads, settings, locks, the map of shards. For large data, a system has thousands of small Raft groups, one for each part. That's what [distributed SQL databases](/learn/system-design/distributed-databases) do.
+
+<Note kind="trap" title="Common mistake: etcd on slow disks">
+Every line must be safely on disk before it's confirmed. If the disk sometimes needs 500 ms, heartbeats come late, the others elect a new leader, and it starts over again. The cluster seems "unstable" and nobody thinks of the disk. Give such systems their own fast SSD, and don't share it with a noisy neighbour.
+</Note>
+
+**Don't write it yourself**, except to learn. The paper is easy to read, and the details (changing the members, compacting the log, restarting) have humbled many good teams. Use etcd, Consul or ZooKeeper, or a library that others have tested.
+
+<Trade gain={["One truth that survives failures", "Automatic change of leader, in under a second", "No manual repair of split data"]} cost={["At least three machines in three places", "A wait on every write", "Nothing works without a majority"]} />
+
+<Fit yes={["Electing a leader, locks, configuration, membership", "Databases that must be right in spite of failures"]} no={["Millions of independent events a second", "Data that may be a bit old. [Simple replication](/learn/system-design/replication) is faster", "Two machines"]} />
+
+## Interview questions
+
+<Check q="Can Raft have two leaders at the same time?">
+Two machines may both **believe** it for a moment, but in different terms. Only the one with the newer term can reach a majority, so only one can commit. There's never more than one leader in the same term.
+</Check>
+<Check q="Why are the election timeouts random?">
+With equal times, all followers would become candidates at once, each votes for itself, and nobody gets a majority. Random times let one be first.
+</Check>
+<Check q="A cluster of five loses three machines. What can the other two do?">
+Nothing that needs a decision. They have no majority, so no writes and no safe reads. A person must bring one back, or rebuild the cluster from a backup, knowing that the newest lines may be lost.
+</Check>
+
+## Try it yourself
+
+1. Use `Server` to build the three failures described under the code.
+2. Open the visualisation on [raft.github.io](https://raft.github.io/). Stop the leader, let another be elected, start the old one again, and watch its term.

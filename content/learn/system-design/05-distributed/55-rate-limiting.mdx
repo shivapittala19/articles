@@ -1,0 +1,164 @@
+---
+title: Rate limiting
+summary: How many is too many, who decides, and how a hundred servers count together.
+goals: ["Compare the four usual algorithms", "Count across servers with Redis, in one atomic step", "Say what to do when the counter itself is down"]
+needs: [redis-inside, api-gateways]
+cover: { viz: load/bucket, step: 2 }
+checked: 2026-12-28
+takeaways: ["A limit protects everybody else from the one who asks too much.", "Token bucket is the friendly default: a steady rate, plus short bursts.", "Count and decide in one atomic step, or two servers will both let the last one in."]
+related: [rate-limiter, backpressure, api-security, api-gateways]
+sources: [["Stripe: Scaling your API with rate limiters", "https://stripe.com/blog/rate-limiters"], ["RFC 6585: 429 Too Many Requests", "https://www.rfc-editor.org/rfc/rfc6585"], ["Cloudflare: How we built rate limiting capable of scaling to millions of domains", "https://blog.cloudflare.com/counting-things-a-lot-of-different-things/"], ["nginx: limit_req module", "https://nginx.org/en/docs/http/ngx_http_limit_req_module.html"]]
+---
+A customer writes a script that fetches your product list. It has a bug and does it 2,000 times a second. Your other 5,000 customers get timeouts.
+
+He isn't an attacker. He doesn't even know. And still he has taken your service away from everyone.
+
+<Note title="Think of it like this">
+A bakery on Saturday: "Ten rolls per customer, please." Not to annoy anyone, but so that the last in the queue gets some too. A good baker lets a regular have twelve now and then. And she says it at the counter, politely and at once, not after an hour in the queue.
+</Note>
+
+## Four ways to count
+
+**Fixed window.** Count for each minute, start again at the full minute. One number for each user. The flaw: 100 at 10:00:59 and 100 more at 10:01:00 are 200 within a second.
+
+**Sliding log.** Remember the time of each request, count those of the last 60 seconds. Exact, and expensive in memory.
+
+**Sliding window counter.** Two numbers: this minute and the one before. Estimate: this one, plus the share of the previous minute that still counts. Nearly exact, and tiny. Cloudflare described [using it](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/).
+
+**Token bucket.** Tokens drip in at a steady rate, up to a maximum. Each request takes one.
+
+<Viz name="load/bucket" />
+
+```python
+import time
+
+class TokenBucket:
+    def __init__(self, size, per_second, clock=time.monotonic):
+        self.size, self.rate, self.clock = size, per_second, clock
+        self.tokens, self.at = size, clock()
+    def allow(self, cost=1):
+        now = self.clock()
+        self.tokens = min(self.size, self.tokens + (now - self.at) * self.rate)
+        self.at = now
+        if self.tokens < cost:
+            return False
+        self.tokens -= cost
+        return True
+
+class SlidingWindow:
+    def __init__(self, limit, seconds, clock=time.monotonic):
+        self.limit, self.width, self.clock = limit, seconds, clock
+        self.window, self.now, self.before = 0, 0, 0
+    def allow(self):
+        t = self.clock()
+        w = int(t // self.width)
+        if w != self.window:
+            self.before = self.now if w == self.window + 1 else 0
+            self.window, self.now = w, 0
+        part = 1 - (t % self.width) / self.width              # how much of the last window still counts
+        if self.now + self.before * part >= self.limit:
+            return False
+        self.now += 1
+        return True
+```
+
+Nobody has to drip the tokens in. The code works out how many **would** have come since the last visit. So an idle user costs nothing.
+
+| | Memory for each user | Bursts | Exact |
+|---|---|---|---|
+| Fixed window | 1 number | Double at the border | No |
+| Sliding log | One entry for each request | None | Yes |
+| Sliding counter | 2 numbers | Hardly | Nearly |
+| Token bucket | 2 numbers | Yes, as large as you choose | Yes |
+
+There's a sibling, the **leaky bucket**: requests go into a queue and come out at a steady pace. It protects a delicate service behind, at the price of waiting.
+
+## A hundred servers
+
+If each server counts for itself with a limit of 100, a user gets 100 × 100. So they share the count, usually in Redis:
+
+```mermaid Read, calculate and write happen inside Redis, in one step.
+sequenceDiagram
+  participant C as Client
+  participant G as Gateway 1 to 100
+  participant R as Redis
+  C->>G: request
+  G->>R: run script for user 7
+  Note over R: refill, check, take one
+  R-->>G: yes, 41 left
+  G-->>C: 200
+```
+
+Reading, thinking and writing back must be **one** step. If two gateways read "1 token left" at the same moment, both say yes. A [Lua script](/learn/system-design/redis-inside) runs without interruption. I tested this one on Redis 7:
+
+```lua
+local t = redis.call('TIME')
+local now = t[1] + t[2] / 1e6
+local b = redis.call('HMGET', KEYS[1], 'tokens', 'at')
+local size, rate = tonumber(ARGV[1]), tonumber(ARGV[2])
+local tokens = math.min(size, (tonumber(b[1]) or size) + (now - (tonumber(b[2]) or now)) * rate)
+local ok = tokens >= 1
+if ok then tokens = tokens - 1 end
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'at', now)
+redis.call('EXPIRE', KEYS[1], math.ceil(size / rate) * 2)
+return {ok and 1 or 0, tostring(tokens)}
+```
+
+It takes the time from Redis, so the clocks of the 100 gateways don't matter. And unused buckets delete themselves.
+
+At very large scale, even one Redis call for each request is a lot. Then each gateway fetches tokens **in groups**, say 20 at a time, and spends them locally. Slightly inexact, and 20 times fewer calls. The [rate limiter case study](/learn/system-design/rate-limiter) builds that in full.
+
+## Limit by what?
+
+- **By user or key**: fair, but only after login.
+- **By address**: for login pages and unknown visitors. Careful, a whole university or mobile network can share one.
+- **By cost**: a search costs 10, a simple read 1.
+- **By what's running**: at most 20 **at the same time** for each user. For slow requests this is better than counting them.
+- **For the whole service**: if it's overloaded, refuse the unimportant first. Stripe [described](https://stripe.com/blog/rate-limiters) using four kinds together, two for each user and two for the system as a whole.
+
+## Say no nicely
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 12
+Content-Type: application/problem+json
+
+{"title": "Too many requests", "detail": "100 a minute are allowed. Try again in 12 seconds."}
+```
+
+Also tell people on **successful** requests how much is left, so that good clients can slow down by themselves.
+
+## When Redis is down
+
+You must choose, beforehand:
+
+- **Let everyone through** (fail open): the limit is missing for a few minutes. Right for most.
+- **Let nobody through** (fail closed): your limiter has taken down your whole service.
+- **Count locally** meanwhile, each server with a hundredth of the limit. The best compromise.
+
+And give the call to Redis a timeout of a few milliseconds. For login attempts, choose the strict way.
+
+<Note kind="trap" title="Common mistake: limits that nobody has tried on real traffic">
+You pick "100 a minute" because it sounds good, and lock out your biggest customer. First only **count and log** who would have been refused, for a week. Then switch it on.
+</Note>
+
+<Trade gain={["One user can't hurt the others", "Costs and attacks stay limited", "Plans: free 100, paid 10,000"]} cost={["Good users get refused sometimes", "A look at the counter on each request", "Support questions, and exceptions to manage"]} />
+
+<Fit yes={["Public APIs, logins, search, anything expensive", "In front of a delicate service"]} no={["As your only protection against large attacks. [Those](/learn/system-design/api-security) must be stopped before they reach you", "Between your own services, better solve it with [backpressure](/learn/system-design/backpressure)"]} />
+
+## Interview questions
+
+<Check q="What's wrong with a fixed window?">
+Two full loads can meet at the border: the end of one window and the beginning of the next. For a moment, twice the limit gets through.
+</Check>
+<Check q="Token bucket with size 20 and 5 a second. What can a user do?">
+Send 20 at once after a quiet time, and then 5 a second for ever. In any 10 seconds, at most 20 + 50 = 70.
+</Check>
+<Check q="Two gateways check the same user at the same time. How do you prevent both from taking the last token?">
+Let the check and the change happen in one atomic step at the shared place, for example with a Lua script in Redis. Reading and then writing from the outside always leaves a gap.
+</Check>
+
+## Try it yourself
+
+1. In the animation, find settings where a burst of 9 passes, but a steady 3 a second doesn't.
+2. Compare `TokenBucket(100, 100/60)` and `SlidingWindow(100, 60)` with a fake clock: 100 requests at second 59, and 100 more at second 61.

@@ -1,0 +1,172 @@
+---
+title: Circuit breakers and bulkheads
+summary: One slow service shouldn't sink the ship. Stop calling what's broken, and keep the water in one room.
+goals: ["Explain how a slow part takes down healthy ones", "Build a circuit breaker with its three states", "Divide threads and connections so that failures stay local"]
+needs: [retries, connection-pools]
+cover: { viz: load/breaker, step: 3 }
+checked: 2026-12-28
+takeaways: ["Slow is worse than dead. A dead service fails at once, a slow one takes your threads hostage.", "Breaker: after enough failures, stop asking for a while.", "Bulkhead: give each dependency its own small share, so that it can't use up everything."]
+related: [retries, high-availability, backpressure, rate-limiting]
+sources: [["Martin Fowler: CircuitBreaker", "https://martinfowler.com/bliki/CircuitBreaker.html"], ["Azure Architecture: Circuit Breaker pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/circuit-breaker"], ["Azure Architecture: Bulkhead pattern", "https://learn.microsoft.com/en-us/azure/architecture/patterns/bulkhead"], ["Michael Nygard: Release It!", "https://pragprog.com/titles/mnee2/release-it-second-edition/"]]
+---
+Your product page shows price, stock and customer reviews. The review service has a bad day and needs 30 seconds for each answer.
+
+You have 100 workers. Each page view now holds one for 30 seconds. At 20 views a second, all 100 are gone after **five seconds**. Now the checkout doesn't work either, and login, and everything else. The shop is closed, because nobody could read "Nice mug, 5 stars".
+
+<Note title="Think of it like this">
+In your fuse box there's a switch for each room. If the kettle has a fault, one switch jumps out, the kitchen goes dark, and the rest of the house has light. Nobody would build a house without it. And a ship is divided by walls, the bulkheads. A hole fills one room, not the ship.
+</Note>
+
+## Why slow is worse than dead
+
+If the service were **dead**, your call would be refused after a millisecond. You'd show the page without reviews. A slow one keeps you hoping. By [Little's law](/learn/system-design/latency-and-throughput), workers in use = requests a second × time for each. If the time grows from 0.05 to 30 seconds, you need 600 times as many.
+
+So the first defence is a short [timeout](/learn/system-design/retries). With 0.5 seconds, those 20 requests a second hold 10 workers. Better. But they still wait half a second each time, for nothing.
+
+## The breaker
+
+It watches the calls, and if too many fail, it **doesn't call any more**.
+
+<Viz name="load/breaker" />
+
+```mermaid Three states. Half open is the careful question: are you well again?
+stateDiagram-v2
+  [*] --> Closed
+  Closed --> Open: too many failures
+  Open --> HalfOpen: after 30 s
+  HalfOpen --> Closed: test works
+  HalfOpen --> Open: test fails
+```
+
+```python
+import time
+
+class OpenCircuit(Exception):
+    pass
+
+class Breaker:
+    def __init__(self, failures=5, rest=30.0, clock=time.monotonic):
+        self.limit, self.rest, self.clock = failures, rest, clock
+        self.failed, self.opened_at, self.testing = 0, None, False
+
+    @property
+    def state(self):
+        if self.opened_at is None:
+            return "closed"
+        return "half open" if self.clock() - self.opened_at >= self.rest else "open"
+
+    def call(self, work):
+        state = self.state
+        if state == "open" or (state == "half open" and self.testing):
+            raise OpenCircuit()                       # at once, without touching the network
+        self.testing = state == "half open"
+        try:
+            result = work()
+        except Exception:
+            self.failed += 1
+            if state == "half open" or self.failed >= self.limit:
+                self.opened_at = self.clock()
+            raise
+        else:
+            self.failed, self.opened_at = 0, None
+            return result
+        finally:
+            self.testing = False
+```
+
+It helps **both** sides. You answer quickly instead of waiting, and the sick service gets some quiet to recover instead of ever more requests.
+
+Real ones count a **share** ("more than half of the last 20 calls") instead of a row of failures, and also count calls that were too **slow**. A `404` isn't a failure of the service, so don't count it. In Python there's `pybreaker`, in Java Resilience4j, and Envoy does it outside of your code.
+
+## What do you show instead?
+
+An open breaker is only half of the answer. The other half is a **fallback**:
+
+| What's missing | Show |
+|---|---|
+| Reviews | Nothing, or yesterday's from the cache |
+| Recommendations | The bestsellers, the same for everyone |
+| Exact stock | "Usually ships in 2 days" |
+| Payment | No fallback. Say it honestly, keep the basket |
+
+Decide this with the people who own the business, **before** it happens. [High availability](/learn/system-design/high-availability) goes further with this idea.
+
+## Bulkheads
+
+A breaker reacts after failures. A bulkhead limits the damage from the start: each dependency gets its own small amount of threads or connections. If reviews are allowed 10 of the 100 workers, then at the very worst **10** are stuck.
+
+```python
+import threading
+
+class Full(Exception):
+    pass
+
+class Bulkhead:
+    """At most `size` calls at the same time. Everyone else is told immediately."""
+    def __init__(self, size):
+        self.places = threading.BoundedSemaphore(size)
+    def call(self, work):
+        if not self.places.acquire(blocking=False):
+            raise Full()
+        try:
+            return work()
+        finally:
+            self.places.release()
+```
+
+```mermaid One pool for all, or one for each. On the right, only the review page suffers.
+flowchart TD
+  subgraph X [Shared]
+    A1[All requests] --> P1[100 workers]
+    P1 --> R1[Reviews, slow]
+  end
+  subgraph Y [Divided]
+    A2[All requests] --> P2[90 for the rest]
+    A2 --> P3[10 for reviews]
+    P3 --> R2[Reviews, slow]
+  end
+  class P1 clash
+  class P2 done
+  class P3 look
+```
+
+The idea works at every size:
+
+- Separate [connection pools](/learn/system-design/connection-pools) for the web site and for reports.
+- Separate worker groups in Celery for quick and for slow jobs, so that 10,000 PDFs don't hold up the password mails.
+- Separate copies of a whole system for groups of customers, called **cells**. If one has a problem, 5% of the customers notice.
+
+How big? Again Little's law: 20 calls a second × 0.1 s = 2 at the same time, in normal times. Give it 5 to 10.
+
+## The order of the layers
+
+From the outside in: **fallback** ( **bulkhead** ( **breaker** ( **retry** ( **timeout** ( call )))). Each has its own job. If you put the retry outside of the breaker, it hammers against an open door.
+
+<Note kind="trap" title="Common mistake: one breaker for many things">
+Your breaker watches "the database cluster", which has 16 shards. One shard is ill, 6% of the calls fail, and the breaker either never opens, or opens for **all** 16. Watch the smallest unit that can fail by itself: each server, each shard, each partner.
+</Note>
+
+Also watch the breakers themselves. "Reviews: open for 20 minutes" must be visible on a screen and raise an alarm. A fallback that works well can hide a dead service for weeks.
+
+**Security:** don't let the login fall back to "allow". If the permission service can't be reached, the answer is no. This is called *fail closed*.
+
+<Trade gain={["A fault stays where it is", "Quick answers, even bad ones, instead of hanging", "Sick services recover faster"]} cost={["Limits and times to choose, for each dependency", "Healthy requests are refused now and then", "Fallbacks to write and to test"]} />
+
+<Fit yes={["Every call to another service or company", "Several features share the same workers"]} no={["Calls inside one process", "Work from a queue. There you just stop reading for a while"]} />
+
+## Interview questions
+
+<Check q="What's the difference between a retry and a circuit breaker?">
+A retry hopes that the next attempt works: right for short, random faults. A breaker assumes that it won't: right for faults that last. They fit together: few retries inside, the breaker around them.
+</Check>
+<Check q="Why does the breaker let only one call through when half open?">
+If everybody rushed back at once, a service that has just recovered would be knocked over again. One test is enough to find out.
+</Check>
+<Check q="How large should the bulkhead for a payment API be with 50 calls a second of 400 ms?">
+50 × 0.4 = 20 at the same time on average. Some room for peaks: 30 to 40. If more are waiting, something is wrong, and it's better to say so quickly.
+</Check>
+
+## Try it yourself
+
+1. Use a fake clock: 5 failures, look at the state, 30 seconds later, one success.
+2. Find out how many workers your app has, and which outside services it calls. How long until everything stands still if one of them takes 30 seconds?

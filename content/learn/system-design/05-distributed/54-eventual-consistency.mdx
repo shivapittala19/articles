@@ -1,0 +1,130 @@
+---
+title: Eventual consistency and merging
+summary: Let every copy accept changes on its own, and design data that can always be joined again.
+goals: ["Say what \"eventual\" promises, and what it leaves open", "Choose a rule for conflicts", "Use data types that merge by themselves (CRDTs)"]
+needs: [consistency-models, clocks, quorums]
+cover: { viz: agree/vector, step: 5 }
+checked: 2026-12-28
+takeaways: ["If changes stop, all copies become equal. Nothing is said about when, or which value wins.", "Conflicts need a rule. \"Last one wins\" is also a rule, and it loses data.", "If order and repetition don't matter, copies can merge without talking to anyone."]
+related: [consistency-models, shopping-cart, multi-region, file-sync]
+sources: [["Shapiro and others: Conflict-free Replicated Data Types", "https://inria.hal.science/inria-00609399v1/document"], ["Werner Vogels: Eventually Consistent", "https://www.allthingsdistributed.com/2008/12/eventually_consistent.html"], ["crdt.tech", "https://crdt.tech/"], ["DeCandia and others: Dynamo (2007)", "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf"]]
+---
+You write a shopping list with your partner. Both phones are offline in the supermarket. You cross out milk, your partner adds bread. When both are online again, what should the list look like?
+
+Obviously: no milk, and bread. You see that at a glance. But a database that compares two **whole lists** and keeps the "newer" one will lose one of the two changes.
+
+<Note title="Think of it like this">
+Two people collect signatures in different streets. In the evening they put their sheets together. No order is needed, a name that's on both counts once, and it doesn't matter if they do it twice. Some data is made for this. For other data ("who gets the last seat?") no evening meeting can help.
+</Note>
+
+## The promise
+
+**If nobody writes any more, all copies will be equal some day.** That's all. In practice it's mostly milliseconds, in a disturbance hours. It's fine if you can answer two questions:
+
+1. What do users see **in between**? See [consistency models](/learn/system-design/consistency-models).
+2. What happens with changes that **contradict** each other?
+
+You've met it often: DNS, CDNs, read replicas, a search index, the calendar on your phone.
+
+## Rules for conflicts
+
+| Rule | Good for | Danger |
+|---|---|---|
+| Last write wins | Presence, positions, settings | One change is lost without a word |
+| One place decides | Seats, stock, usernames | That place must be reachable |
+| Keep both, ask the person | Documents, notes | People don't like being asked |
+| Merge by meaning | Lists, counters, baskets | Must be designed from the start |
+
+## Data that merges itself
+
+There's a family of data types for which merging **always** works: CRDTs, conflict-free replicated data types. The merge must fulfil three simple things: the order doesn't matter, the grouping doesn't matter, and doing it twice changes nothing. Then it's all the same which way and how often the copies talk to each other.
+
+**A counter.** A single number can't be merged: is 5 and 6 together 6 or 11? But if each copy counts **its own**, it's easy:
+
+```python
+class Counter:
+    """Each copy raises only its own entry. Merging takes the larger one of each."""
+    def __init__(self, me):
+        self.me, self.up, self.down = me, {}, {}
+    def add(self, n=1):
+        side = self.up if n >= 0 else self.down
+        side[self.me] = side.get(self.me, 0) + abs(n)
+    def value(self):
+        return sum(self.up.values()) - sum(self.down.values())
+    def merge(self, other):
+        for mine, theirs in ((self.up, other.up), (self.down, other.down)):
+            for k, v in theirs.items():
+                mine[k] = max(mine.get(k, 0), v)
+```
+
+**A set in which you can also delete.** Harder than it looks. If one copy deletes milk while the other adds it again, who's right? A good rule: each **adding** gets its own mark, and deleting removes only the marks it has **seen**. An adding that the deleter didn't know about survives.
+
+```python
+import itertools
+
+class Basket:
+    def __init__(self, me):
+        self.me, self.n = me, itertools.count(1)
+        self.added, self.removed = set(), set()              # sets of (item, mark)
+    def add(self, item):
+        self.added.add((item, (self.me, next(self.n))))
+    def remove(self, item):
+        self.removed |= {(i, m) for i, m in self.added if i == item}
+    def items(self):
+        return {i for i, _ in self.added - self.removed}
+    def merge(self, other):
+        self.added |= other.added
+        self.removed |= other.removed
+```
+
+```mermaid Both changed the list offline. After merging, in any order, both show the same.
+flowchart TD
+  S[milk, eggs] --> A[Phone A: removes milk]
+  S --> B[Phone B: adds bread]
+  A --> M[Merged: eggs, bread]
+  B --> M
+  class M done
+```
+
+The old story about Amazon's basket fits here: when two versions were simply joined, deleted items could [come back](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf). They found that acceptable. A forgotten item costs a sale. An item too many gets deleted by the customer.
+
+For text that several people write at once, there are CRDTs too (Yjs, Automerge). Figma, Linear and others have described systems built on related ideas.
+
+**The bill**: marks for deleted things have to be kept, or a copy that comes back after a month brings them to life again. These "tombstones" pile up. Cassandra keeps them for 10 days by default. A machine that was away for longer must not simply rejoin.
+
+## What can't be merged
+
+"At most 100 seats." Mumbai sells the 100th, and so does Delhi. Each was right for itself. No clever type can undo that, since the **rule** needs to look at the total. For such limits you need one place that decides, or you share the seats out **in advance**: 50 for each side, and whoever runs out asks the other. This is called escrow, and it's an elegant way to be quick and correct most of the time.
+
+So: **adding is mergeable, limits aren't.**
+
+## Does it really become equal?
+
+Messages get lost, bugs happen. Let the copies compare themselves regularly ([Merkle trees](/learn/system-design/quorums)), and measure the lag. "Eventually" without a graph is only a hope.
+
+<Note kind="trap" title="Common mistake: eventual where nobody has told the user">
+"Your order was cancelled", and the list still shows it as active. The user cancels again, calls the hotline, posts a bad review. Technically everything was right. Show their own change **at once** on their own screen, and say "being updated" where it takes longer.
+</Note>
+
+**Security:** removing a right is a change like any other. With eventual consistency, someone you've blocked can still get in for a while at another copy. Keep that path short, and check it in one place for important actions.
+
+<Trade gain={["Works without a connection, and close to the user", "No waiting for other places", "Survives any partition"]} cost={["Old values in between", "Rules for conflicts, thought through beforehand", "Tombstones and extra data"]} />
+
+<Fit yes={["Collaboration, offline apps, baskets, likes, presence", "Copies in many regions for reading"]} no={["Limits and uniqueness: seats, balances, usernames", "When a wrong value for a second does harm"]} />
+
+## Interview questions
+
+<Check q="Can two users register the same username in an eventually consistent system?">
+Yes, at two copies at the same time. Uniqueness is a rule over all data, so it needs one place that decides, or consensus.
+</Check>
+<Check q="Why can't you merge two counters by adding them?">
+Because the copies talk to each other more than once. If you add the same number twice, it counts double. Keeping a number for each copy and taking the maximum makes merging repeatable.
+</Check>
+<Check q="What's a tombstone, and when may it be deleted?">
+The note "this was deleted". It may go when every copy has seen it. In practice you wait for a fixed time, and rebuild a copy that was away for longer.
+</Check>
+
+## Try it yourself
+
+1. Use two `Basket`s: one removes milk while the other adds milk again. Merge in both directions. Who wins, and is that what you'd expect?
+2. Merge `Counter` a into b twice, then b into a. Is the value still right?

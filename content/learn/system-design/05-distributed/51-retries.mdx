@@ -1,0 +1,130 @@
+---
+title: Timeouts, retries and backoff
+summary: Trying again repairs most small failures. Done badly, it turns them into big ones.
+goals: ["Set timeouts that make sense together", "Retry with growing, random pauses and a budget", "Recognise a retry storm"]
+needs: [idempotency, latency-and-throughput]
+cover: { viz: load/jitter, step: 2 }
+checked: 2026-12-28
+takeaways: ["No timeout means waiting for ever. Set one on every call.", "Retry only what's safe and has a chance, with growing and random pauses.", "Retry at one level only. Three tries at four levels are 81."]
+related: [circuit-breakers, idempotency, backpressure, ordering-and-retries]
+sources: [["AWS Builders' Library: Timeouts, retries, and backoff with jitter", "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/"], ["AWS Architecture Blog: Exponential Backoff and Jitter", "https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/"], ["Google SRE Book: Addressing Cascading Failures", "https://sre.google/sre-book/addressing-cascading-failures/"]]
+---
+One request in a thousand fails for no good reason: a lost packet, a server that's just restarting. Try again, and it works. With one retry, one in a million fails instead of one in a thousand, almost for free.
+
+Then one day the service behind is really overloaded. Now everybody tries again. The load doubles, then triples, exactly when it can bear it least. The cure has become the disease.
+
+<Note title="Think of it like this">
+You ring a friend, and it's engaged. If you redial every second, and so do 50 others, the line stays engaged for ever. If each waits a bit longer after every try, and not all the same time, everyone gets through.
+</Note>
+
+## First: a timeout
+
+Many libraries wait **for ever** by default. `requests.get(url)` in Python does. One hanging service, and one after another all your workers stand still.
+
+How long? Look at the normal times: a little above the p99, say 300 ms if p99 is 200. And look **up** the chain:
+
+```mermaid Each level must be shorter than the one above it, including its retries.
+flowchart TD
+  U[User gives up after about 10 s] --> G[Gateway: 8 s in all]
+  G --> A[Service A: 3 s in all]
+  A --> B[Call to B: 1 s, tried up to 2 times]
+  B --> D[Query: 0.8 s]
+  class U look
+```
+
+If the lower one is longer, it keeps working for somebody who left long ago. A clean way is to pass on a **deadline**: "the answer is worth something until 10:00:08.0". Each service looks at how much is left, and doesn't even begin if it isn't enough. gRPC does this for you.
+
+Set two limits for each call: a short one for connecting (if a machine in the same data centre doesn't pick up within 200 ms, it's gone), and one for the answer.
+
+## Then: when to try again
+
+| | Again? |
+|---|---|
+| Connection refused, 502, 503 | Yes |
+| 429 "too many" | Yes, after the time in `Retry-After` |
+| Timeout | Only if it's [safe to repeat](/learn/system-design/idempotency) |
+| 400, 404, 422 | No. It will be just as wrong the next time |
+| 401 | Once, after fetching a new token |
+
+## Growing and random
+
+<Viz name="load/jitter" />
+
+```python
+import random
+import time
+
+class Budget:
+    """Retries may be at most a tenth of all calls. Then even a dead service gets only 10% extra load."""
+    def __init__(self, share=0.1, start=10):
+        self.share, self.left = share, start
+    def on_call(self):
+        self.left = min(self.left + self.share, 100)
+    def allow_retry(self):
+        if self.left < 1:
+            return False
+        self.left -= 1
+        return True
+
+def call(work, tries=4, base=0.1, cap=5.0, budget=None, retry_on=(ConnectionError, TimeoutError), sleep=time.sleep, rng=random):
+    if budget:
+        budget.on_call()
+    for attempt in range(tries):
+        try:
+            return work()
+        except retry_on:
+            last = attempt == tries - 1
+            if last or (budget and not budget.allow_retry()):
+                raise
+            sleep(rng.uniform(0, min(cap, base * 2 ** attempt)))       # full jitter
+```
+
+- The pause **doubles**: up to 0.1 s, 0.2, 0.4, and never more than `cap`.
+- It's a random time **between zero and** that limit ("full jitter"). AWS compared several variants and found that this one finishes the work with the fewest calls.
+- A **budget**. Usually only a few calls fail, and all of them may be repeated. If everything fails, repeating is pointless, and the budget turns it off by itself.
+
+In Python the library `tenacity` has all this ready. In Celery: `autoretry_for=(ConnectionError,), retry_backoff=True, retry_jitter=True, max_retries=5`.
+
+## Multiplication
+
+A calls B, B calls C, C calls the database. Each tries 3 times. When the database has a problem, one click becomes 3 × 3 × 3 = **27** queries. With four levels, 81.
+
+```python
+def queries_for_one_click(levels, tries):
+    return tries ** levels
+```
+
+So retry at **one** level only: the one closest to the problem, or the one closest to the user. The others pass the failure on, with a sign that says "I've already tried, don't you do it as well".
+
+And don't forget the invisible ones: the browser, the load balancer, your HTTP library and the queue may all retry too. So does the user, with the F5 key.
+
+## Hedging: a second try before the first one fails
+
+Most answers take 10 ms, a few take 500, by bad luck. If there's no answer after, say, the p95, ask a **second** server and take whichever comes first. That costs about 5% more calls and cuts off most of the slow tail. Only for reading, and never when the service is already overloaded.
+
+<Note kind="trap" title="Common mistake: the storm after the storm">
+The service was down for five minutes. It comes back, and in the same second it's hit by all the clients that waited, plus all scheduled jobs that piled up, plus empty caches. It goes down again. Let traffic back in slowly, keep the random pauses, and let the service say "not now" quickly, through [load shedding](/learn/system-design/backpressure).
+</Note>
+
+**Security:** retrying a login with the same wrong password locks the account. And endless retries from a million phones with a buggy app version are a [DDoS attack](/learn/system-design/api-security) that you've built yourself. Always have a maximum.
+
+<Trade gain={["Small failures become invisible", "Releases and restarts without errors for users"]} cost={["More load at the worst time", "Slower answers when it does fail", "Everything must be safe to repeat"]} />
+
+<Fit yes={["Short, random faults: network, restarts, failover", "Background work. There you can take hours: 1 minute, 5, 30, 2 hours"]} no={["Real errors in the request", "Overload, without backoff and a budget", "Payments without an idempotency key"]} />
+
+## Interview questions
+
+<Check q="Why isn't exponential backoff enough without jitter?">
+Clients that failed together also come back together, after 1, 2, 4 and 8 seconds, as one wave each time. Randomness spreads the wave.
+</Check>
+<Check q="How do you choose a timeout?">
+From measured times: slightly above p99, so that about 1% of healthy calls are cut off at most. Then check that it fits into the time of the caller, including retries.
+</Check>
+<Check q="Service B is down completely. Each call from A waits 1 s and is tried 3 times. What's wrong with that?">
+Every request to A now takes 3 seconds and holds a worker, for a result that's certain to be bad. After a few failures, stop calling at all for a while. That's a [circuit breaker](/learn/system-design/circuit-breakers).
+</Check>
+
+## Try it yourself
+
+1. Give `call` a function that fails twice and then works. Record the pauses by passing your own `sleep`.
+2. Let 1,000 calls fail, with and without a `Budget`. How often is `work` run in each case?
