@@ -1,0 +1,123 @@
+---
+title: Python for DSA
+summary: The built-ins and one-liners that save the most typing when you solve problems.
+updated: 2026-12-28
+tags: [dsa, python]
+---
+## Imports to know
+
+```python
+from collections import Counter, defaultdict, deque
+from functools import cache, cmp_to_key
+from heapq import heapify, heappop, heappush, nlargest, nsmallest
+from bisect import bisect_left, bisect_right, insort
+from itertools import accumulate, combinations, permutations, product
+from math import ceil, comb, gcd, inf, isqrt, lcm
+```
+
+## Lists
+
+```python
+grid = [[0] * 3 for _ in range(2)]        # never [[0] * 3] * 2
+prefix = [0, *accumulate([3, 1, 4])]      # [0, 3, 4, 8]
+flipped = list(zip(*[[1, 2], [3, 4]]))    # [(1, 3), (2, 4)]
+```
+
+| You want | Write | Cost |
+|---|---|---|
+| Last item | `a[-1]` | O(1) |
+| A reversed copy | `a[::-1]` | O(n) |
+| Remove the last | `a.pop()` | O(1) |
+| Remove the first | `deque.popleft()`, not `a.pop(0)` | O(1) |
+| Position and value | `for i, x in enumerate(a)` | |
+| Two lists together | `for x, y in zip(a, b)` | |
+
+## Sorting
+
+```python
+people = [("Asha", 31), ("Ravi", 25)]
+people.sort(key=lambda p: (-p[1], p[0]))  # oldest first, then by name
+
+def compare(a, b):                         # when one key isn't enough
+    return -1 if a + b > b + a else 1
+largest = "".join(sorted(["3", "30", "9"], key=cmp_to_key(compare)))
+```
+
+## Maps and sets
+
+```python
+count = Counter("banana")
+top = count.most_common(1)                # [('a', 3)]
+groups = defaultdict(list)
+groups["even"].append(2)                  # no need to check first
+seen = {}
+seen[5] = seen.get(5, 0) + 1
+both = {1, 2, 3} & {2, 3, 4}              # {2, 3}
+```
+
+`Counter` returns 0 for a missing key without adding it. `defaultdict` adds the key as soon as you read it, which can surprise you while looping.
+
+## Heaps
+
+```python
+heap = [5, 1, 4]
+heapify(heap)                             # O(n)
+heappush(heap, 2)
+smallest = heappop(heap)                  # 1
+heappush(heap, -9)                        # negate for a max-heap
+```
+
+## Binary search
+
+```python
+a = [1, 3, 3, 5]
+first = bisect_left(a, 3)                 # 1, the first 3
+after = bisect_right(a, 3)                # 3, just past the last 3
+insort(a, 4)                              # keeps a sorted, O(n)
+```
+
+## Bits
+
+```python
+n = 44
+bin(n), n.bit_count(), n.bit_length()     # ('0b101100', 3, 6)
+n & 1                                     # is it odd?
+n & (n - 1)                               # drop the lowest 1
+n & -n                                    # keep only the lowest 1
+1 << 5                                    # 2 to the power 5
+```
+
+## Numbers
+
+```python
+-7 // 2, int(-7 / 2)                      # (-4, -3): floor or towards zero
+isqrt(17)                                 # 4, exact for big numbers
+pow(3, 200, 10**9 + 7)                    # fast power under a modulus
+divmod(17, 5)                             # (3, 2)
+```
+
+## Recursion
+
+```python
+import sys
+sys.setrecursionlimit(10**6)
+
+@cache                                    # arguments must be hashable
+def ways(n):
+    return 1 if n <= 1 else ways(n - 1) + ways(n - 2)
+```
+
+## Reading input fast
+
+```python
+def read_ints():
+    return list(map(int, sys.stdin.readline().split()))
+```
+
+## Traps
+
+- `a = b = []` makes both names point at the **same** list.
+- `def f(x, seen=set())` shares `seen` between calls. Use `None` and create it inside.
+- Changing a dictionary while looping over it raises an error. Loop over `list(d)`.
+- `is` compares identity and `==` compares value. Use `is` only for `None` and for nodes.
+- `s += ch` in a loop can be O(n²). Collect the pieces, then `"".join(parts)`.

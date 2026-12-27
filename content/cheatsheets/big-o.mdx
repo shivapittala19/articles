@@ -1,0 +1,70 @@
+---
+title: Big O
+summary: What every common operation and algorithm costs, and how large an input each can handle.
+updated: 2026-12-28
+tags: [dsa]
+---
+## From input size to target
+
+| Largest n | You can afford | Typical methods |
+|---|---|---|
+| 10 | O(n!) | Permutations |
+| 20 | O(2ⁿ × n) | Subsets, bitmask DP |
+| 500 | O(n³) | Interval DP, Floyd-Warshall |
+| 5,000 | O(n²) | 2D DP, every pair |
+| 200,000 | O(n log n) | Sorting, heap, binary search |
+| 10 million | O(n) | One pass, two pointers, sieve |
+| 10¹⁸ | O(log n) | Halving, fast power |
+
+## Data structures
+
+Average cost, with the worst case in brackets where it differs.
+
+| Structure | Read by position | Search | Insert | Delete |
+|---|---|---|---|---|
+| Array | O(1) | O(n) | O(n) | O(n) |
+| Dynamic array, at the end | O(1) | O(n) | O(1) (O(n)) | O(1) |
+| Linked list, at a known node | O(n) | O(n) | O(1) | O(1) |
+| Hash map or set | – | O(1) (O(n)) | O(1) (O(n)) | O(1) (O(n)) |
+| Binary search tree | – | O(log n) (O(n)) | O(log n) (O(n)) | O(log n) (O(n)) |
+| Balanced tree | – | O(log n) | O(log n) | O(log n) |
+| Heap | – | O(n) | O(log n) | O(log n) at the top |
+| Trie, word of length L | – | O(L) | O(L) | O(L) |
+
+## Range structures
+
+| Structure | Build | Query | Update |
+|---|---|---|---|
+| Prefix sums | O(n) | O(1) | O(n) |
+| Sparse table | O(n log n) | O(1) | None |
+| Fenwick tree | O(n) | O(log n) | O(log n) |
+| Segment tree | O(n) | O(log n) | O(log n) |
+
+## Sorting
+
+| Algorithm | Average | Worst | Space | Stable |
+|---|---|---|---|---|
+| Insertion | O(n²) | O(n²) | O(1) | Yes |
+| Merge | O(n log n) | O(n log n) | O(n) | Yes |
+| Quick | O(n log n) | O(n²) | O(log n) | No |
+| Heap | O(n log n) | O(n log n) | O(1) | No |
+| Counting, values up to k | O(n + k) | O(n + k) | O(n + k) | Yes |
+
+## Graphs
+
+V is the number of nodes and E is the number of edges.
+
+| Task | Algorithm | Cost |
+|---|---|---|
+| Visit everything, fewest steps | BFS | O(V + E) |
+| Visit everything, cycles | DFS | O(V + E) |
+| Order by dependency | Topological sort | O(V + E) |
+| Shortest path, weights ≥ 0 | Dijkstra with a heap | O((V + E) log V) |
+| Shortest path, negative weights | Bellman-Ford | O(V × E) |
+| Shortest path, every pair | Floyd-Warshall | O(V³) |
+| Minimum spanning tree | Kruskal | O(E log E) |
+| Minimum spanning tree | Prim with a heap | O(E log V) |
+| Join groups, check connection | Union-find | about O(1) each |
+| Bridges, strong components | Tarjan, Kosaraju | O(V + E) |
+
+Want the reasons behind the numbers? Start with [time and space complexity](/learn/dsa/complexity).

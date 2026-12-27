@@ -1,0 +1,198 @@
+---
+title: DSA templates
+summary: Short, tested starting points for the patterns that come up most.
+updated: 2026-12-28
+tags: [dsa]
+---
+## Two pointers, from both ends
+
+```python
+def pair_sum(nums, target):               # nums must be sorted
+    l, r = 0, len(nums) - 1
+    while l < r:
+        s = nums[l] + nums[r]
+        if s == target:
+            return l, r
+        if s < target:
+            l += 1
+        else:
+            r -= 1
+```
+
+[Lesson](/learn/dsa/two-pointers)
+
+## Sliding window
+
+```python
+def longest(s, k):                        # at most k different letters
+    count, left, best = {}, 0, 0
+    for right, ch in enumerate(s):
+        count[ch] = count.get(ch, 0) + 1
+        while len(count) > k:             # broken: shrink
+            count[s[left]] -= 1
+            if not count[s[left]]:
+                del count[s[left]]
+            left += 1
+        best = max(best, right - left + 1)
+    return best
+```
+
+For the **shortest** window, record the answer inside the while loop. [Lesson](/learn/dsa/sliding-window)
+
+## Binary search for a boundary
+
+```python
+def first_true(lo, hi, ok):
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if ok(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+```
+
+[Lesson](/learn/dsa/binary-search)
+
+## Monotonic stack
+
+```python
+def next_greater(nums):
+    out, stack = [-1] * len(nums), []
+    for i, x in enumerate(nums):
+        while stack and nums[stack[-1]] < x:
+            out[stack.pop()] = x
+        stack.append(i)
+    return out
+```
+
+[Lesson](/learn/dsa/stacks)
+
+## Backtracking
+
+```python
+def subsets(nums):
+    out, path = [], []
+    def go(start):
+        out.append(path[:])
+        for i in range(start, len(nums)):
+            path.append(nums[i])          # choose
+            go(i + 1)                     # explore
+            path.pop()                    # undo
+    go(0)
+    return out
+```
+
+[Lesson](/learn/dsa/backtracking)
+
+## BFS
+
+```python
+from collections import deque
+
+def bfs(graph, start):
+    dist, queue = {start: 0}, deque([start])
+    while queue:
+        u = queue.popleft()
+        for v in graph[u]:
+            if v not in dist:
+                dist[v] = dist[u] + 1
+                queue.append(v)
+    return dist
+```
+
+[Lesson](/learn/dsa/graph-traversal)
+
+## Topological sort
+
+```python
+def topo(n, edges):                       # a comes before b
+    graph, need = [[] for _ in range(n)], [0] * n
+    for a, b in edges:
+        graph[a].append(b)
+        need[b] += 1
+    queue = deque(i for i in range(n) if need[i] == 0)
+    order = []
+    while queue:
+        u = queue.popleft()
+        order.append(u)
+        for v in graph[u]:
+            need[v] -= 1
+            if need[v] == 0:
+                queue.append(v)
+    return order if len(order) == n else []   # empty: there is a cycle
+```
+
+[Lesson](/learn/dsa/topological-sort)
+
+## Union-find
+
+```python
+class DSU:
+    def __init__(self, n):
+        self.p, self.size = list(range(n)), [1] * n
+    def find(self, x):
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+    def union(self, a, b):
+        a, b = self.find(a), self.find(b)
+        if a == b:
+            return False
+        if self.size[a] < self.size[b]:
+            a, b = b, a
+        self.p[b] = a
+        self.size[a] += self.size[b]
+        return True
+```
+
+[Lesson](/learn/dsa/union-find)
+
+## Dijkstra
+
+```python
+from heapq import heappop, heappush
+
+def dijkstra(graph, start):               # graph[u] = [(v, weight), ...]
+    dist, heap = {start: 0}, [(0, start)]
+    while heap:
+        d, u = heappop(heap)
+        if d > dist[u]:
+            continue
+        for v, w in graph[u]:
+            if d + w < dist.get(v, float("inf")):
+                dist[v] = d + w
+                heappush(heap, (d + w, v))
+    return dist
+```
+
+[Lesson](/learn/dsa/shortest-paths)
+
+## Knapsack in one row
+
+```python
+def knapsack(items, cap):
+    dp = [0] * (cap + 1)
+    for weight, value in items:
+        for w in range(cap, weight - 1, -1):  # go forwards to allow repeats
+            dp[w] = max(dp[w], dp[w - weight] + value)
+    return dp[cap]
+```
+
+[Lesson](/learn/dsa/dp-grids-knapsack)
+
+## Longest increasing subsequence
+
+```python
+from bisect import bisect_left
+
+def lis(nums):
+    tails = []
+    for x in nums:
+        i = bisect_left(tails, x)
+        tails[i:i + 1] = [x]
+    return len(tails)
+```
+
+[Lesson](/learn/dsa/dp-sequences)
