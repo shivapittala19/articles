@@ -1,0 +1,304 @@
+---
+title: Design a payment system
+summary: Move money through other people's systems, over a network that loses answers, and be right to the last paisa.
+goals: ["Charge exactly once, although every step can fail", "Keep books in which every rupee has two sides", "Find and repair differences with the bank"]
+needs: [idempotency, distributed-transactions, webhooks, encryption-and-secrets]
+cover: { viz: flows/outbox, step: 2 }
+checked: 2026-12-28
+takeaways: ["Three outcomes: yes, no, and 'don't know'. The third is the normal case to plan for.", "Write down what you're about to do before you call the bank.", "Double-entry books plus a daily comparison find every mistake, including your own."]
+related: [e-commerce, idempotency, event-sourcing-and-cqrs, api-security]
+sources: [["Stripe: Designing robust and predictable APIs with idempotency", "https://stripe.com/blog/idempotency"], ["Stripe API: Idempotent requests", "https://docs.stripe.com/api/idempotent_requests"], ["Stripe: Ledger, for tracking and validating money movement", "https://stripe.com/blog/ledger-stripe-system-for-tracking-and-validating-money-movement"], ["PCI Security Standards Council: Document library", "https://www.pcisecuritystandards.org/document_library/"]]
+---
+Our own design. Rules for payments differ from country to country, and this page is no substitute for a lawyer or an auditor.
+
+## What are we building?
+
+A service like Razorpay or Stripe, in small: shops send "take ₹2,499 from this customer", and we deal with card networks, banks and UPI. **Key uses:** create a payment, confirm, refund, tell the shop, pay out to the shop, explain every rupee.
+
+What makes it special is one sentence: **the bank's answer can get lost.** Did it work? You don't know. Trying again may charge twice. Not trying may lose the sale.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Never charge twice | Always |
+| Never lose a payment | A confirmed one survives any single failure |
+| Explain every rupee | Even in seven years |
+| Accept payments | 99.99% |
+| Be quick | Our own share under 200 ms. Banks take 1 to 3 s |
+| Protect card data | As few systems as possible ever see it |
+
+Between "not available" and "wrong", choose **not available**.
+
+## The numbers
+
+<Estimate ask={[["pays", "Payments a day", "20M"], ["events", "Events for each (created, sent, confirmed, webhook …)", "8"], ["esize", "Size of an event", "1 KB", "bytes"], ["entries", "Lines in the books for each payment", "4"], ["years", "Years to keep it", "7"], ["wait", "Seconds the bank takes", "2"]]} work={[["tps", "Payments a second", "pays / 100000", "a second"], ["peak", "At the peak, 10 times that", "tps * 10", "a second"], ["open", "Payments waiting for a bank at the same time", "peak * wait"], ["log", "Books, lines a day", "pays * entries"], ["store", "Storage for all the years, 3 copies", "pays * events * esize * 365 * years * 3", "bytes"]]} />
+
+**What it tells us:** 2,000 a second is no size that would frighten anyone. **Correctness** is the difficulty, not load. So there's no reason to give up transactions. 4,000 waiting requests at once: don't hold a database connection while waiting.
+
+## The API
+
+```http
+POST /v1/payments          Idempotency-Key: order-o71        ← the shop's own number
+     { "paise": 249900, "currency": "INR", "method": "tok_8f2…", "order": "o71" }
+201  { "id": "pay_9", "state": "processing" }
+409  same key, other content          422  not possible (wrong currency)
+
+GET  /v1/payments/pay_9
+POST /v1/payments/pay_9/refunds      Idempotency-Key: …      { "paise": 50000 }
+
+→ to the shop:   POST shop.example/hooks    { "event": "payment.succeeded", "id": "ev_4", … }   signed
+```
+
+Amounts are **whole paise**, never decimals. `method` is a token. The shop never sees a card number. Webhooks are [signed and repeated](/learn/system-design/webhooks), and the shop can always ask with `GET`.
+
+## The data
+
+```mermaid
+erDiagram
+  SHOP ||--o{ PAYMENT : receives
+  PAYMENT ||--o{ ATTEMPT : "is tried by"
+  PAYMENT ||--o{ TRANSFER : causes
+  TRANSFER ||--|{ ENTRY : "has two or more"
+  ACCOUNT ||--o{ ENTRY : collects
+  SHOP {
+    bigint id PK
+  }
+  PAYMENT {
+    bigint id PK
+    bigint shop_id FK
+    text idem_key UK
+    bigint paise
+    text state
+    int version
+  }
+  ATTEMPT {
+    bigint payment_id PK
+    int n PK
+    text bank
+    text our_ref UK
+    text answer
+  }
+  TRANSFER {
+    bigint id PK
+    bigint payment_id FK
+    text why
+  }
+  ENTRY {
+    bigint transfer_id PK
+    int n PK
+    bigint account_id FK
+    bigint paise
+  }
+  ACCOUNT {
+    bigint id PK
+    text name
+  }
+```
+
+PostgreSQL, sharded by shop, with a **synchronous** second copy: a confirmed payment must not vanish in a failover. `UNIQUE (shop_id, idem_key)`. Books are only ever **added to**. The program's database user has no right to `UPDATE` or `DELETE` there. A mistake is corrected by a second booking. Card numbers are in a separate, small system.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  S[Shop] --> P[Payment service]
+  P --> B[Bank]
+  P --> D[(Payments and books)]
+```
+
+```mermaid The full version. Only the vault ever sees a card number.
+flowchart TD
+  C[Customer's browser] -->|card| V[Vault: card to token]
+  S[Shop] --> A[Payment API]
+  A --> D[(Payments, books)]
+  A --> R[Router]
+  R --> V
+  R --> B1[Bank A]
+  R --> B2[Bank B]
+  D -.->|outbox| K[Kafka]
+  K --> W[Webhooks]
+  D --> X[Daily check]
+  class V clash
+  class D done
+```
+
+The **vault** is the only system with card data. The strict rules of the card industry (PCI DSS) then apply above all to it, and not to 50 others. The **router** picks a bank: which is working, which is cheap, which accepts this card more often?
+
+## Inside
+
+```python
+class Books:
+    """Every movement has two sides, and their sum is zero. Whole paise only."""
+    def __init__(self):
+        self.entries, self.seen = [], set()
+
+    def transfer(self, ref, lines):
+        if ref in self.seen:
+            return False                                   # already booked
+        if any(type(p) is not int for _, p in lines) or sum(p for _, p in lines):
+            raise ValueError("whole paise, and both sides must be equal")
+        self.seen.add(ref)
+        self.entries += [(ref, account, p) for account, p in lines]
+        return True
+
+    def balance(self, account):
+        return sum(p for _, a, p in self.entries if a == account)
+
+class Payments:
+    def __init__(self, bank, books):
+        self.bank, self.books, self.rows = bank, books, {}
+
+    def pay(self, key, shop, paise):
+        row = self.rows.get(key)
+        if row and (row["shop"], row["paise"]) != (shop, paise):
+            raise ValueError("same key, different payment")
+        if not row:
+            row = self.rows[key] = dict(shop=shop, paise=paise, state="unknown")    # written BEFORE the call
+            self.ask(key, lambda: self.bank.charge(key, paise))
+        return row["state"]
+
+    def ask(self, key, call):
+        row = self.rows[key]
+        try:
+            answer = call()                                # "paid", "refused" or "never heard of it"
+        except TimeoutError:
+            return                                         # stays unknown. Never assume a "no"
+        if answer in ("paid", "refused"):
+            row["state"] = answer
+        if answer == "paid":
+            fee = row["paise"] * 2 // 100
+            self.books.transfer(key, [("bank", row["paise"]), (row["shop"], fee - row["paise"]), ("fees", -fee)])
+
+    def resolve(self):
+        """Every minute: ask about all open ones, with the same reference."""
+        for key, row in self.rows.items():
+            if row["state"] == "unknown":
+                self.ask(key, lambda: self.bank.lookup(key))
+
+def compare(ours, theirs):
+    """The bank's daily file against our books. Both: reference -> paise."""
+    return {ref: (ours.get(ref), theirs.get(ref)) for ref in ours.keys() | theirs.keys() if ours.get(ref) != theirs.get(ref)}
+```
+
+## The hard parts
+
+### "Don't know"
+
+```mermaid The answer gets lost. The same reference makes asking again harmless.
+sequenceDiagram
+  participant S as Shop
+  participant P as We
+  participant B as Bank
+  S->>P: pay, key o71
+  Note over P: writes "unknown"
+  P->>B: charge, ref o71
+  Note over B: charges
+  B--xP: answer is lost
+  P-->>S: processing
+  P->>B: what became of o71?
+  B-->>P: paid
+  P-->>S: webhook: paid
+```
+
+The order matters: **write first, then call.** If we die in between, there's a row that says "started, end unknown", and the `resolve` job takes care of it. The other way round, money would be charged that nobody knows about.
+
+And if the bank has "never heard of it"? Don't try again at once. The request may still be under way. Wait until the bank's own time limit is over, and only then call it failed.
+
+### Two sides to everything
+
+₹2,499 come in. In the books:
+
+| Account | Paise |
+|---|---|
+| Bank (our money there) | +249,900 |
+| Shop (we owe it) | −244,902 |
+| Fees (we've earned) | −4,998 |
+| **Sum** | **0** |
+
+A balance is never stored as the only truth, only calculated from the lines (with intermediate results for speed). If the total isn't zero, something is wrong, and you notice today, not at the end of the year. Stripe [describes](https://stripe.com/blog/ledger-stripe-system-for-tracking-and-validating-money-movement) such a ledger as the basis for watching its money flows.
+
+### Comparing every day
+
+Each bank sends a file: this is what we have. Compare line by line:
+
+- **We have it, they don't:** often just a day later. After three days: investigate.
+- **They have it, we don't:** a lost answer that `resolve` didn't catch. Book it or refund it.
+- **Different amount:** an error. A person looks at it.
+
+This is no safety net for bad code. It's an ordinary part of the system, because the **other** side makes mistakes too.
+
+### Two banks
+
+If Bank A is down, take Bank B. But only for **new** attempts, or when A has clearly refused. If the state is "unknown", switching could charge twice. That's the point where being available and being right contradict each other, and here right wins.
+
+### Fraud
+
+Between 'create' and 'charge' sits a check: 30 cards from one address in five minutes? An amount quite unlike the customer's normal ones? The answer has to come within 100 ms. If the check is down: let small amounts through, and hold large ones.
+
+## When it grows
+
+- **10 times.** Shards by shop. One very large shop gets several accounts in the books that are added up, or its row gets [hot](/learn/system-design/hot-partitions).
+- **100 times.** Books in a store of their own. Old years go to cheap storage that can't be changed.
+- **Several regions.** Every shop has **one** home region, with a synchronous copy in the neighbouring one. Two regions that both accept the same payment would be the worst of all worlds. In many countries, payment data also has to stay there. India's central bank requires that for payment data.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database | No payments for some seconds | Synchronous standby, nothing is lost |
+| Cache | A little slower | It never held anything important |
+| Kafka | Webhooks come later | Outbox. Shops can ask |
+| We die in the middle of a call | "Unknown" | `resolve` asks the bank |
+| Network cut to the bank | All unknown | [Breaker](/learn/system-design/circuit-breakers), new ones to Bank B |
+| Bank is slow | Requests pile up | Own limit for each bank, no connection held |
+| Shop's webhook is down | It hears nothing | Repeated for three days, then a list to fetch |
+| A sale | 10 times as many | We're fine. The banks' limits decide: queue |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Database | Relational, synchronous copy | Anything eventual | Money | 2 ms for each write, stops rather than guesses |
+| Answer | "Processing", then webhook | Let the shop wait | Banks take seconds, sometimes minutes | Shops must deal with an in-between state |
+| Books | Two sides, only add | A balance column | Every rupee explained, mistakes show | More rows, calculating balances |
+| Same request twice | Key in the database, for good | In Redis for a day | A failover mustn't forget it | A large index |
+| Card data | A vault of our own | Everywhere, encrypted | Fewer systems under strict rules | One system that must never go down |
+
+## The final design
+
+```mermaid First write, then act, then compare.
+flowchart TD
+  S[Shop] -->|key| P[Payment service]
+  P -->|1. unknown| D[(Payments)]
+  P -->|2. same reference| B[Bank]
+  B -->|3. answer| D
+  R[Resolve, every minute] --> B
+  D --> L[(Books, two sides)]
+  L --- X[Daily comparison with the bank]
+  class D done
+  class L done
+```
+
+It fits because it assumes that every single step can fail, and has an answer for each: a key against doubles, a written intention against forgetting, a question against not knowing, and a comparison against everything we haven't thought of.
+
+<Note kind="trap" title="Common mistake: a timeout counts as failure">
+"No answer after 10 seconds, so tell the customer it didn't work." He pays again, and both arrive. A timeout means "don't know". Say "we're checking", and find out.
+</Note>
+
+## Interview questions
+
+<Check q="Can you have 'exactly once' across a network?">
+Not the delivery. But the **effect**: repeat until there's an answer, and make sure that repeating does nothing new, by using the same reference. The bank has to play along. If it doesn't know references, only the daily comparison helps.
+</Check>
+<Check q="Why whole paise and not a float?">
+Because 0.1 + 0.2 isn't 0.3 for a computer. Tiny errors add up over millions of lines, and the books no longer balance. Whole numbers of the smallest unit, or an exact decimal type.
+</Check>
+<Check q="A customer wants a refund, but the shop has already been paid out. What then?">
+The refund is booked anyway: the shop's account goes below zero, and the next payout is smaller. That's why part of it is often held back for some days. In the books it's one more transfer. Nothing old is changed.
+</Check>
+
+## Try it yourself
+
+1. Write a bank that charges and then raises `TimeoutError` in 30% of cases. Send every payment three times. Do the bank and the books agree at the end?
+2. Build in a mistake: fees calculated with floats and rounded. When does `Books` complain?

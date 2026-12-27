@@ -1,0 +1,214 @@
+---
+title: Design a shopping cart
+summary: A small list that must never be unavailable, on three devices at once. The famous example where consistency gives way.
+goals: ["Decide when 'always writable' is worth more than 'always correct'", "Merge two carts without losing or reviving anything", "Join the guest's cart with the one from the account"]
+needs: [cap-and-pacelc, eventual-consistency, quorums, cache-patterns]
+cover: { viz: agree/vector, step: 3 }
+checked: 2026-12-28
+takeaways: ["Adding must always work. A cart that says 'try later' loses the sale.", "Store what happened with each item, not only the result. Then two versions can be merged.", "The cart is a wish, not a contract. Price and stock are checked at the checkout."]
+related: [e-commerce, eventual-consistency, clocks, quorums]
+sources: [["DeCandia and others: Dynamo, Amazon's Highly Available Key-value Store (2007)", "https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf"], ["Redis: Hashes", "https://redis.io/docs/latest/develop/data-types/hashes/"], ["Shapiro and others: Conflict-free Replicated Data Types", "https://inria.hal.science/inria-00609399v1/document"]]
+---
+Small, and yet famous: in 2007 Amazon used the cart to explain why it built [Dynamo](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf), a store that always accepts writes. The design here is our own.
+
+## What are we building?
+
+A list of items and amounts. **Key uses:** add, change the amount, remove, show, keep for weeks, take along from guest to account. Everything about [stock and orders](/learn/system-design/e-commerce) comes afterwards.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Adding works | Always. 99.99% and more |
+| Quick | 99% within 50 ms |
+| The same on all devices | After a few seconds |
+| Lose nothing that was added | Even with two devices at once |
+| Not bring back what was removed | As far as possible |
+| Keep it | 90 days for guests, for ever in an account |
+
+The two lines about losing and bringing back are the interesting ones. For a business, an item that comes back is annoying. One that's lost costs money.
+
+## The numbers
+
+<Estimate ask={[["users", "Carts in use a day", "50M"], ["acts", "Changes for each, a day", "6"], ["looks", "Views for each, a day", "20"], ["items", "Items in a cart", "5"], ["isize", "One item: id, amount, time, device", "60", "bytes"], ["all", "Carts kept altogether", "400M"]]} work={[["wps", "Changes a second", "users * acts / 100000", "a second"], ["rps", "Views a second", "users * looks / 100000", "a second"], ["size", "A cart", "items * isize", "bytes"], ["store", "All of them, 3 copies", "all * size * 3", "bytes"]]} />
+
+**What it tells us:** tiny. 360 GB for **all** carts of the world, three times over. That fits into memory. It isn't a question of size, only of always being there.
+
+## The API
+
+```http
+GET    /v1/cart                                    lines with name, price now, and whether it's available
+PATCH  /v1/cart/items/88      { "add": 1, "op": "dev7-1041" }      relative, with its own number
+PUT    /v1/cart/items/88      { "count": 3, "op": "dev7-1042" }    absolute
+DELETE /v1/cart/items/88
+POST   /v1/cart/merge         when logging in. The guest's cart comes from a cookie
+```
+
+`op` makes repeating safe. The guest's cart has a random, unguessable id in a cookie. At most 100 different items, or somebody will use it as free storage.
+
+## The data
+
+```mermaid
+erDiagram
+  CART ||--o{ CART_ITEM : holds
+  CART {
+    text id PK
+    bigint customer_id
+    timestamptz expires
+  }
+  CART_ITEM {
+    text cart_id PK
+    bigint offer_id PK
+    int count
+    bigint changed_at
+    text device
+    bool removed
+  }
+```
+
+One key, one small piece of data, no questions across carts: that's what a **key-value store** is for. Key `cart:{id}`, divided by it, 3 copies, writing with 2 of 3 ([quorum](/learn/system-design/quorums)). **No prices** in it. They're fetched fresh for each view, or people argue about last week's.
+
+`removed` stays as a mark (tombstone) for 30 days. Why, you'll see in a moment.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  U[User] --> C[Cart service] --> D[(Carts)]
+```
+
+```mermaid The full version. The browser keeps a copy, so the cart works even in a lift.
+flowchart TD
+  B[Browser with its own copy] <--> C[Cart service]
+  C --> S1[(Region 1)]
+  S1 <-.->|copy and merge| S2[(Region 2)]
+  C --> P[Prices]
+  C --> O[Checkout]
+  class C look
+```
+
+## Inside
+
+Each item keeps its last change with a time and the device. When merging, the newer one wins **for each item**, not for the cart as a whole. It's a small [CRDT](/learn/system-design/eventual-consistency): in whatever order copies meet, the result is the same.
+
+```python
+class Cart:
+    def __init__(self, items=()):
+        self.items = dict(items)                    # item -> (time, device, count). count 0 = removed
+
+    def set(self, item, count, now, device):
+        old = self.items.get(item, (0, "", 0))
+        time = max(now, old[0] + 1)                 # our own clock may be behind what we've already seen
+        self.items[item] = (time, device, max(0, count))
+
+    def merge(self, other):
+        """Newest change for each item. Device name decides ties, so both sides agree."""
+        both = self.items.keys() | other.items.keys()
+        none = (0, "", 0)
+        return Cart({i: max(self.items.get(i, none), other.items.get(i, none)) for i in both})
+
+    def visible(self):
+        return {i: count for i, (_, _, count) in self.items.items() if count}
+
+def join_guest(account, guest, now):
+    """Logging in: keep what's in the account, add what the guest has collected. Doing it twice changes nothing."""
+    result = Cart(account.items)
+    for item, count in guest.visible().items():
+        if count > result.visible().get(item, 0):
+            result.set(item, count, now, "login")
+    return result
+```
+
+Should amounts be added up when logging in? With 1 in the account and 1 as a guest, people nearly always mean the **same** shoe. So take the larger one. That also makes repeating harmless.
+
+## The hard parts
+
+### Two devices, one cart
+
+<Viz name="agree/vector" />
+
+Phone without a connection: shoes added. Laptop at the same time: book removed. What's the truth?
+
+- **Last cart wins, as a whole.** The phone sends its old cart with the book still in it. The book is back, or the shoes are gone. Bad.
+- **Union of both.** Nothing is lost, but removed things come back. The Dynamo paper describes precisely this for Amazon's cart of that time, and takes it into account.
+- **For each item, the last change wins.** Shoes in, book out. That's ours, and it needs the tombstone: without it, "not there" could mean "removed" or "never heard of it".
+
+And what about both changing the **same** item at the same time? One wins. For a cart that's fine. Nobody is harmed, and the checkout shows everything again.
+
+### Always writable
+
+If a database copy is down, we write to the other two. If the region is cut off, we write in our own and compare later. If the whole service is down, the **browser** keeps the change and sends it afterwards. Three nets, and people hardly ever see an error.
+
+That's the choice for [availability](/learn/system-design/cap-and-pacelc). It's right here because a contradiction is cheap and can be repaired. For stock or money it would be wrong.
+
+### Prices and availability
+
+When showing: one `MGET` for prices. Changed since it was added? Say so: "₹200 cheaper now". Sold out? Keep it in the cart, greyed out. Often it comes back. **Reserve nothing** in the cart.
+
+### Clocks
+
+The phone's clock may be a day ahead. Then its change would win for a whole day. So the **server** sets the time when it receives it, and `set` always goes at least one beyond the latest that's known. See [clocks](/learn/system-design/clocks).
+
+## When it grows
+
+- **10 times.** More nodes. Carts have nothing to do with each other: the simplest kind of scaling.
+- **100 times.** 36 TB. Move carts that haven't been touched for a month from memory to disk.
+- **Several regions.** Each accepts writes, and they merge as described. One of the few cases where that's really easy.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| One database node | Nothing noticeable | 2 of 3 are enough |
+| The cache with prices | Slower, or without prices | "Price at the checkout" |
+| Kafka | No reminders | They aren't urgent |
+| Cart service | | The browser keeps on collecting |
+| Regions cut off | Two versions | Merged afterwards |
+| Checkout is slow | | The cart doesn't care |
+| Sale begins | Everyone adds at once | Tiny writes, well spread |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Store | Key-value, with copies | A table in the shop's database | Works even when the shop doesn't | A second system |
+| Consistency | Eventual, merged | Strict | Adding must always work | Now and then a strange amount |
+| Merging | For each item, newest wins | Union, or last cart | Loses little and revives nothing | Tombstones, times |
+| Price | Fetched when shown | Stored with it | Never out of date | One lookup more |
+| Guests | In the same store, cookie as the key | Only in the browser | Survives, reminders possible | Rubbish that must expire |
+
+For a small shop, two tables in PostgreSQL are entirely sufficient. The effort above pays only when a minute without a cart costs a lot of money.
+
+## The final design
+
+```mermaid Write wherever possible, compare later.
+flowchart TD
+  P[Phone] --> A[(Copy A)]
+  L[Laptop] --> B[(Copy B)]
+  A <-.->|for each item: newest| B
+  A --> C[Checkout: price and stock, exact]
+  class C look
+```
+
+It fits because the cart is a **wish**. It may be imprecise, but always has to take new wishes. Exactness starts with one step, the checkout, and only that has to be strict.
+
+<Note kind="trap" title="Common mistake: storing the cart as one lump of JSON">
+Both devices read, change, write the whole lump back. The second one overwrites the first, silently. Either store items individually, or check a version when writing.
+</Note>
+
+## Interview questions
+
+<Check q="Why isn't the cart simply in the browser?">
+Because then it isn't on the other device, disappears with the cookies, and you can't send a reminder or suggest anything. As an additional copy, though, it's excellent.
+</Check>
+<Check q="How long must tombstones stay?">
+Longer than a device or a copy can be away. If a phone comes back after 40 days with its old cart, and the mark has been cleared after 30, the removed item returns. For carts you live with that. For other data you'd reject such an old copy.
+</Check>
+<Check q="Is Redis enough as the only store?">
+With replication and an append-only file, often yes. In a failover a few seconds of changes may be missing. Whether that's acceptable is a business question. With the copy in the browser, hardly anyone would notice.
+</Check>
+
+## Try it yourself
+
+1. Start two copies of the same cart. Remove the book in one, add shoes in the other, and merge in both directions.
+2. Leave out the tombstone (delete the entry instead of setting 0). What comes back?

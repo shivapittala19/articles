@@ -1,0 +1,281 @@
+---
+title: Design an online shop like Amazon
+summary: Hundreds of millions of products to look at, and a last one that only one person may buy.
+goals: ["Split a shop into parts that don't pull each other down", "Reserve stock correctly, even when 10,000 people want the last item", "Prepare for a sale that starts at a fixed minute"]
+needs: [data-modelling, distributed-transactions, cache-patterns, backpressure]
+cover: { viz: flows/saga, step: 3 }
+checked: 2026-12-28
+takeaways: ["Looking may be a bit old. Buying must be exact. Two paths, two rules.", "Take stock with one conditional UPDATE. The database decides who gets the last one.", "An order is a copy: prices and names as they were at that moment."]
+related: [shopping-cart, payment-gateway, search-engine, ticket-booking]
+sources: [["PostgreSQL: Explicit locking", "https://www.postgresql.org/docs/current/explicit-locking.html"], ["Martin Fowler: Bounded Context", "https://martinfowler.com/bliki/BoundedContext.html"], ["Chris Richardson: Pattern: Saga", "https://microservices.io/patterns/data/saga.html"], ["AWS Builders' Library: Using load shedding to avoid overload", "https://aws.amazon.com/builders-library/using-load-shedding-to-avoid-overload/"]]
+---
+Our own design for a shop of this size, not a description of Amazon's inside.
+
+## What are we building?
+
+A marketplace: many sellers, many products, one checkout. **Key uses:** search, product page, [cart](/learn/system-design/shopping-cart), checkout, [pay](/learn/system-design/payment-gateway), follow the order, return. This page is about how it all fits together, and about **stock**. Cart and payment have their own pages.
+
+A shop has two faces. 99% of the visits only **look**. That must be quick, and a price may be a minute old. 1% **buy**. There, each rupee and each item has to be right.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Show product pages | 95% within 200 ms, 99.99% available |
+| Sell nothing twice | Never more than there is |
+| Lose no order | Once confirmed, it stays |
+| Survive the sale | 20 times the normal load, from one minute to the next |
+| Take many sellers | Each sees only their own |
+
+In doubt: better to show an old price and correct it at the checkout than to show no page.
+
+## The numbers
+
+<Estimate ask={[["visits", "Pages a day", "2B"], ["orders", "Orders a day", "10M"], ["lines", "Items in each order", "3"], ["products", "Products", "300M"], ["psize", "Facts about a product", "10 KB", "bytes"], ["osize", "An order with its items", "3 KB", "bytes"], ["sale", "Sale compared to normal", "20"]]} work={[["rps", "Pages a second", "visits / 100000", "a second"], ["speak", "During the sale", "rps * sale", "a second"], ["ops", "Orders a second", "orders / 100000", "a second"], ["opeak", "Stock changes a second during the sale", "ops * lines * sale", "a second"], ["cat", "The whole catalogue", "products * psize", "bytes"], ["store", "Orders a year", "orders * osize * 365", "bytes"]]} />
+
+**What it tells us:** 400,000 pages a second only work with a CDN and caches. 6,000 stock changes a second are fine for a few database shards, **as long as they don't all hit the same row**. And that's exactly what a sale does.
+
+## The API
+
+```http
+GET  /v1/products/88                     cached, 60 s
+GET  /v1/search?q=shoes&brand=…&after=…
+POST /v1/checkouts                       Idempotency-Key: …     { "cart": "c5", "address": 3 }
+201  { "id": "k9", "lines": […], "total": 249900, "reserved_until": "20:15:00" }
+409  { "type": "changed", "sold_out": [88], "new_prices": [[91, 45000]] }
+
+POST /v1/checkouts/k9/pay                { "method": "upi" }    202 { "order": "o71" }
+GET  /v1/orders/o71
+POST /v1/orders/o71/returns              { "line": 2, "reason": "too small" }
+```
+
+## The data
+
+```mermaid
+erDiagram
+  SELLER ||--o{ OFFER : makes
+  PRODUCT ||--o{ OFFER : "is sold as"
+  OFFER ||--o{ STOCK : "lies in"
+  ORDERS ||--|{ ORDER_LINE : has
+  OFFER ||--o{ ORDER_LINE : "was bought as"
+  PRODUCT {
+    bigint id PK
+    text title
+    jsonb details
+  }
+  SELLER {
+    bigint id PK
+    text name
+  }
+  OFFER {
+    bigint id PK
+    bigint product_id FK
+    bigint seller_id FK
+    int paise
+  }
+  STOCK {
+    bigint offer_id PK
+    int warehouse PK
+    int free
+    int reserved
+  }
+  ORDERS {
+    bigint id PK
+    bigint customer_id
+    text state
+  }
+  ORDER_LINE {
+    bigint order_id PK
+    int n PK
+    text title_then
+    int paise_then
+  }
+```
+
+`title_then` and `paise_then` are **copies**. If the seller raises the price tomorrow, yesterday's order stays as it was.
+
+| Data | Where | Divided by |
+|---|---|---|
+| Catalogue | Document store or `jsonb`, a TV has different details from a shirt | Product |
+| Stock | PostgreSQL | Offer |
+| Orders | PostgreSQL, by month, two replicas | Customer |
+| Search | [Search engine](/learn/system-design/search-engine) | Product |
+
+`CHECK (free >= 0)` on the stock table is the last line of defence.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  U[Customer] --> S[Shop]
+  S --> P[(Products)]
+  S --> O[(Orders and stock)]
+```
+
+```mermaid On the left, looking: cached, always there. On the right, buying: exact.
+flowchart TD
+  U[Customer] --> E[CDN and gateway]
+  E -->|look| W[Page service]
+  E -->|buy| K[Checkout]
+  W --> C[(Cache)]
+  C --> P[(Catalogue)]
+  K --> B[Stock]
+  K --> Y[Payment]
+  K --> O[(Orders)]
+  O -.-> Q[Kafka]
+  Q --> V[Shipping]
+  class W done
+  class K look
+```
+
+- The **page service** puts the page together: facts, price, reviews, suggestions. If one part doesn't answer within 100 ms, the page comes without it.
+- **Checkout** is the conductor of a [saga](/learn/system-design/distributed-transactions): reserve, pay, confirm, or take everything back.
+- **Kafka** tells the rest: shipping, mails, search ("sold out"), suggestions, sellers' reports.
+
+Is it worth starting this way? No. A small shop is [one program with clear modules](/learn/system-design/modular-monolith). Stock and checkout get separated once they have different loads and teams.
+
+## Inside
+
+```python
+class Stock:
+    """free + reserved + sold never changes. Real code: one UPDATE … WHERE free >= n for each step."""
+    def __init__(self, amounts):
+        self.free, self.holds, self.sold = dict(amounts), {}, {}
+
+    def reserve(self, order, lines, until):
+        """All or nothing. The same order again is no problem."""
+        if order in self.holds:
+            return []
+        missing = [item for item, n in sorted(lines.items()) if self.free.get(item, 0) < n]
+        if missing:
+            return missing
+        for item, n in lines.items():
+            self.free[item] -= n
+        self.holds[order] = (lines, until)
+        return []
+
+    def confirm(self, order):
+        """Paid. If the hold has already run out, the caller has to try again or refund."""
+        if order not in self.holds:
+            return False
+        lines, _ = self.holds.pop(order)
+        for item, n in lines.items():
+            self.sold[item] = self.sold.get(item, 0) + n
+        return True
+
+    def release(self, order):
+        lines, _ = self.holds.pop(order, ({}, 0))
+        for item, n in lines.items():
+            self.free[item] += n
+
+    def sweep(self, now):
+        for order in [o for o, (_, until) in self.holds.items() if until <= now]:
+            self.release(order)
+```
+
+In the database, `reserve` is one transaction, and the items are always taken **in the same order** (sorted by id), or two carts with the same items lock each other out:
+
+```sql
+UPDATE stock SET free = free - 2, reserved = reserved + 2
+WHERE offer_id = 88 AND warehouse = 4 AND free >= 2;      -- 0 rows changed: sold out
+```
+
+No lock beforehand, no "read first, then write". The condition and the change are one step.
+
+## The hard parts
+
+### When do you take the stock?
+
+| Moment | Good | Bad |
+|---|---|---|
+| Into the cart | Feels safe | Carts lie around for weeks, and everything is "sold out" |
+| **At the checkout, for 10 minutes** | Fair, and frees itself | Needs an expiry time |
+| After paying | Simple | You take money for something that's gone |
+
+We take the second. The hold ends by itself, and a payment that comes too late is either served from what's left or refunded.
+
+### The last phone, 10,000 buyers
+
+All of them update **one** row. The database handles them one after another, perhaps 1,000 a second, and the rest wait and hold [connections](/learn/system-design/connection-pools) meanwhile. Three steps help, one behind the other:
+
+1. **Let fewer in.** A counter in Redis lets through about as many as there are pieces, plus some spare. Everyone else hears "sold out" at once.
+2. **Split the row.** 5,000 phones become 10 rows with 500 each. Buyers are spread over them.
+3. **A queue.** The offer page takes requests, one worker per item processes them, "you're number 412".
+
+Only the database counts in the end. The counter in Redis may be wrong. It only protects.
+
+### Prices
+
+The price is on the page (cached for 60 s), in the search (some minutes) and in the database (true). At the checkout it's calculated afresh. If it differs, we ask again. Never quietly take the higher one.
+
+### A sale at midnight
+
+Everyone knows the minute. So: capacity up **beforehand**, pages of the sale items put into the caches in advance, and a list of things that get switched off: suggestions, "others also bought", exact delivery times. A [waiting room](/learn/system-design/ticket-booking) in front of the checkout keeps orders at what the payment can handle.
+
+### Returns
+
+A return isn't an undone order. It's a new process with its own states: announced, received, checked, refunded. The order itself never changes. Otherwise last month's sales figures would change after the tax return has been filed.
+
+## When it grows
+
+- **10 times.** More cache, more read replicas. Shards for orders (customer) and stock (offer).
+- **100 times.** Some products are [hot](/learn/system-design/hot-partitions): keep them in every server's memory. Suggestions and search get systems of their own.
+- **Several regions.** The catalogue is copied everywhere. Stock lives where the **warehouse** is, orders where the customer is. Two regions never sell from the same shelf.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Order database | No buying | Standby in seconds. Looking goes on |
+| Stock database | No reservations | Pages show "few left" instead of a number |
+| Cache | Load on the catalogue | One request per key, limits, old copies |
+| Kafka | Shipping doesn't hear of it | [Outbox](/learn/system-design/outbox-and-cdc), comes later |
+| Checkout dies in the middle | Reserved, not paid | State in the database, another one goes on |
+| Payment is slow | Holds run out | [Breaker](/learn/system-design/circuit-breakers), longer hold, "we'll tell you" |
+| Network cut | A region can't see the other's warehouse | Only offers from its own |
+| The sale | 20 times the load | Prepared, waiting room, extras off |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Stock | Conditional update, hold for 10 min | Lock, or trust Redis | Short, exact, frees itself | Hot rows need extra care |
+| Checkout | Saga with a conductor | One transaction across all | Payment is another company | States in between |
+| Catalogue | Documents | One table with 3,000 columns | Every kind of goods is different | Rules only in the program |
+| Page parts | Independent, with time limits | All or nothing | A missing review never costs an order | Pages that differ |
+| Counting in the sale | Counter in front, database behind | Only the database | Protects it from 10,000 pointless tries | Now and then one says "sold out" too early |
+
+## The final design
+
+```mermaid Two paths through the same shop.
+flowchart TD
+  U[Customer] -->|99%| L[Look: CDN, cache, replicas]
+  U -->|1%| B[Buy: waiting room]
+  B --> K[Checkout] --> S[(Stock and orders)]
+  S -.-> Q[Kafka] --> L
+  class L done
+  class S look
+```
+
+It fits because it separates what has different needs. The large, tolerant half can be cached and scaled at will. The small, strict half stays in relational databases, whose rules prevent the expensive mistakes.
+
+<Note kind="trap" title="Common mistake: read, compare, write">
+`if stock > 0: stock = stock - 1`. Two requests read 1 at the same moment, both sell. It works in every test, and fails at the first sale. The condition belongs **inside** the UPDATE.
+</Note>
+
+## Interview questions
+
+<Check q="Payment succeeds, but the confirmation never arrives. What happens to the order?">
+It stays in the state "being paid". A job asks the payment provider about all such orders after a minute. If it was paid, the order is confirmed, or refunded if the goods are gone. Never guess, always ask.
+</Check>
+<Check q="Why not keep the stock only in Redis? It's much faster.">
+Because after a failover, the last changes may be missing, and then you sell things you don't have. As a filter in front it's excellent. The truth belongs where a confirmed change survives.
+</Check>
+<Check q="How does a product page come together in 200 ms from ten services?">
+Ask all at the same time, not one after another, each with its own limit of 100 ms. The basics (title, price, picture) are required and come from the cache. Everything else may be missing, or is loaded by the browser afterwards.
+</Check>
+
+## Try it yourself
+
+1. Give `Stock` three pieces, and let 100 orders try. How many holds are there? Let the time run out, and try again.
+2. In PostgreSQL, open two windows and buy the last piece in both, first with read-then-write, then with the conditional update.

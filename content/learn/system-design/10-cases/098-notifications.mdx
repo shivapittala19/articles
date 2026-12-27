@@ -1,0 +1,278 @@
+---
+title: Design a notification service
+summary: One sentence to the right person, on the right channel, at the right time, once. And not at 3 a.m.
+goals: ["Send millions of messages without delaying the urgent ones", "Prevent doubles, floods and messages at night", "Cope with providers that are slow, limited or down"]
+needs: [queues-or-streams, idempotency, circuit-breakers, rate-limiting]
+cover: { viz: load/breaker, step: 3 }
+checked: 2026-12-28
+takeaways: ["Separate queues by urgency. A login code must never wait behind an advertisement.", "Check preferences, quiet hours and doubles before a message is sent, in one place.", "You can only say 'handed over'. Whether it was seen is another question."]
+related: [chat, webhooks, rabbitmq-and-celery, circuit-breakers]
+sources: [["Firebase: About FCM messages", "https://firebase.google.com/docs/cloud-messaging/concept-options"], ["Apple: Sending notification requests to APNs", "https://developer.apple.com/documentation/usernotifications/sending-notification-requests-to-apns"], ["RFC 8058: One-Click Unsubscribe", "https://www.rfc-editor.org/rfc/rfc8058"], ["Celery documentation", "https://docs.celeryq.dev/en/stable/"]]
+---
+## What are we building?
+
+A service that the other teams use: "tell customer 9 that her parcel is here". It decides on push, SMS, e-mail or in the app, writes the text in her language, and sends it. **Key uses:** send to one, send to many, respect settings, show what happened, collect in the inbox of the app.
+
+Without it, each team builds its own sending. Then Asha gets four messages in ten minutes, two of them the same, in three styles, and switches everything off.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Login codes | 99% handed over within 5 s |
+| News about orders | Within a minute |
+| Advertising to 50 million | Within two hours, not at night |
+| Not send anything twice | As far as possible. Twice is better than never for codes, the reverse for advertising |
+| Respect settings | Always. It's the law in many countries |
+| Lose nothing | An accepted message is sent, or reported as failed |
+
+## The numbers
+
+<Estimate ask={[["users", "People", "100M"], ["each", "Messages for each, a day", "5"], ["camp", "Receivers of a large campaign", "50M"], ["hours", "It may take … hours", "2"], ["size", "A record with text and state", "500", "bytes"], ["days", "Days kept", "90"], ["sms", "Price of an SMS in rupees", "0.2"]]} work={[["rate", "Messages a second on average", "users * each / 100000", "a second"], ["crate", "The campaign on top of that", "camp / (hours * 3600)", "a second"], ["store", "Records for 90 days, 3 copies", "users * each * size * days * 3", "bytes"], ["cost", "The campaign by SMS, in rupees", "camp * sms"]]} grow={false} />
+
+**What it tells us:** 12,000 a second is no problem for queues, but it is for the **providers**: they have limits. And a campaign by SMS costs a crore. The choice of the channel is a question of money.
+
+## The API
+
+```http
+POST /v1/messages       Idempotency-Key: parcel-771-arrived
+     { "to": 9, "kind": "parcel_arrived", "data": { "name": "Asha", "shop": "BookBarn" } }
+202  { "id": "m81" }
+
+GET  /v1/messages/m81                     [ { "channel": "push", "state": "handed over", "at": … } ]
+PUT  /v1/users/9/settings                 { "advertising": { "push": false }, "quiet": ["22:00", "08:00"] }
+POST /v1/campaigns                        { "audience": "seg_12", "kind": "diwali", "starts": … }
+GET  /v1/inbox?after=…                    the list in the app
+```
+
+Other teams say **what** happened, not how it's worded and sent. `kind` decides on urgency, channels and text. "Accepted" (202), not "sent".
+
+## The data
+
+```mermaid
+erDiagram
+  USERS ||--o{ DEVICE : has
+  USERS ||--o{ SETTING : chooses
+  KIND ||--o{ MESSAGE : shapes
+  USERS ||--o{ MESSAGE : gets
+  MESSAGE ||--o{ DELIVERY : "is tried by"
+  USERS {
+    bigint id PK
+    text language
+    text timezone
+  }
+  DEVICE {
+    text token PK
+    bigint user_id FK
+    text platform
+    timestamptz last_ok
+  }
+  SETTING {
+    bigint user_id PK
+    text topic PK
+    text channel PK
+    bool allowed
+  }
+  KIND {
+    text name PK
+    text urgency
+    text channels
+  }
+  MESSAGE {
+    bigint id PK
+    bigint user_id FK
+    text idem_key UK
+    jsonb data
+  }
+  DELIVERY {
+    bigint message_id PK
+    text channel PK
+    text state
+    text provider_ref
+  }
+```
+
+Settings, devices and templates in PostgreSQL, with a cache in front, since they're read for each message. Messages and deliveries are large and are read by user, newest first: a [wide-column store](/learn/system-design/sql-or-nosql), key `user_id` and month, deleted by itself after 90 days.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  T[Teams] --> N[Notification service]
+  N --> Q[Queue] --> W[Workers]
+  W --> P[Push, SMS, mail]
+```
+
+```mermaid Three queues by urgency, and separate workers for each channel.
+flowchart TD
+  T[Teams and Kafka] --> A[Accept: key, store]
+  A --> D[Decide: settings, quiet hours, channel]
+  C[Campaigns] -->|in small portions| D
+  D --> Q1[Urgent]
+  D --> Q2[Normal]
+  D --> Q3[Bulk]
+  Q1 --> W[Workers for each channel]
+  Q2 --> W
+  Q3 --> W
+  W --> P1[Push]
+  W --> P2[SMS A, else B]
+  W --> P3[Mail]
+  class Q1 clash
+  class Q2 look
+```
+
+A message travels: accept → **decide** → render the text → hand over → note what the provider says. RabbitMQ fits well: single jobs, priorities, delays, retries. Here's how it looks with [Celery](/learn/system-design/rabbitmq-and-celery):
+
+```py
+@app.task(bind=True, acks_late=True, max_retries=6)
+def send_push(self, message_id, token, body):
+    if deliveries.state(message_id, "push") == "handed over":
+        return                                                     # delivered twice by the queue
+    try:
+        ref = push.send(token, body, collapse_id=str(message_id), timeout=3)
+    except TokenGone:
+        devices.delete(token)                                      # the app was uninstalled
+    except (Timeout, Busy) as e:
+        raise self.retry(exc=e, countdown=random.uniform(0, 2 ** self.request.retries))
+    else:
+        deliveries.set(message_id, "push", "handed over", ref)
+```
+
+## Inside
+
+The heart is the decision. It's pure logic without network, and therefore easy to test:
+
+```python
+from dataclasses import dataclass, field
+
+@dataclass
+class Person:
+    hour: int                                       # the hour where they are
+    allowed: dict                                   # (topic, channel) -> bool. Missing means yes
+    quiet: tuple = (22, 8)
+    today: int = 0                                  # how many non-urgent ones today already
+    channels: list = field(default_factory=lambda: ["push", "mail"])
+
+def in_quiet(hour, quiet):
+    start, end = quiet
+    return start <= hour < end if start <= end else hour >= start or hour < end
+
+def decide(kind, person, most_a_day=5):
+    """Returns (what to do, channel or hours to wait)."""
+    urgency, topic, wanted = kind
+    if urgency != "urgent" and person.today >= most_a_day:
+        return "inbox only", None
+    usable = [c for c in wanted if c in person.channels and (urgency == "urgent" or person.allowed.get((topic, c), True))]
+    if not usable:
+        return "inbox only", None
+    if urgency != "urgent" and in_quiet(person.hour, person.quiet):
+        return "wait", (person.quiet[1] - person.hour) % 24
+    return "send", usable[0]
+
+class Provider:
+    """Several providers for one channel. After three failures, one gets a break."""
+    def __init__(self, names, pause=30):
+        self.names, self.pause, self.failures, self.closed_until = names, pause, {}, {}
+    def pick(self, now):
+        return next((n for n in self.names if self.closed_until.get(n, 0) <= now), None)
+    def result(self, name, ok, now):
+        self.failures[name] = 0 if ok else self.failures.get(name, 0) + 1
+        if self.failures[name] >= 3:
+            self.closed_until[name] = now + self.pause
+```
+
+## The hard parts
+
+### The code behind the advertising
+
+A campaign puts 50 million messages into the queue. Then Ravi wants to log in, and his code is number 50,000,001. That's why there are **separate queues with separate workers**. A priority number alone isn't enough: once all workers are busy with slow e-mails, even the most urgent one waits.
+
+And the campaign isn't put in all at once, but in portions, only as fast as the "bulk" queue empties.
+
+### Doubles
+
+Doubles arise in three places: the team sends twice (key), the queue delivers twice (state in `DELIVERY`), the provider didn't answer, so we ask again. The last can't be fully prevented. Push services offer a **collapse id**: a second message with the same id replaces the first on the screen. For SMS: better twice than never for codes, for advertising the other way round.
+
+### Did it arrive?
+
+| State | Do we know it? |
+|---|---|
+| Handed over to the provider | Yes |
+| Arrived at the device | SMS and mail: often reported. Push: only partly |
+| Seen | Only if somebody taps |
+
+So for something really important (a payment, a flight), have a **second way**: no reaction to the push after five minutes, then an SMS.
+
+### Bundling
+
+"Asha, Ravi and 12 others like your picture." The first goes out at once. Further ones of the same kind within ten minutes are collected, and then replace the first. It saves money and nerves, and keeps people from switching off everything.
+
+### Time zones
+
+"9 in the morning, for everyone" means 24 starts or more. The campaign is divided by time zone, and each part gets its own time. Those whose settings don't say one get it by their country.
+
+## When it grows
+
+- **10 times.** More workers. Contracts with providers become the bottleneck: several for each channel.
+- **100 times.** Deciding gets its own service with settings in memory, divided by user. Kafka in front for campaigns.
+- **Several regions.** Send where the person is at home. Data on people stays in their region, and that's often prescribed. If the region fails, only urgent things go through another.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database | No new messages accepted | Teams keep them in their [outbox](/learn/system-design/outbox-and-cdc) |
+| Cache of settings | Slower | Database. If unknown: no advertising |
+| Queue | Nothing goes out | Accepted ones are in the database and put in again |
+| A worker | A message comes again | State prevents a double |
+| SMS provider is down | Codes don't arrive | Breaker, second provider, or code by app |
+| Provider is slow | Workers all wait | Time limit, own workers for each channel |
+| Region cut off | | Urgent ones through the other |
+| Cricket final | Everyone at once | "Goal"-type messages expire after 2 minutes: too late is worse than not at all |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Queue | RabbitMQ | Kafka | Single jobs with delay, retry and priority | No reading again. For that, the table |
+| Urgency | Separate queues and workers | One with priorities | Slow ones can't block | Idle workers sometimes |
+| Interface | "What happened" | "Send this text" | Rules and language in one place | Teams have to register kinds |
+| Providers | Two for each channel | One | Codes must always arrive | Two contracts, two integrations |
+| Doubles | At least once, then filtered | At most once | Losing codes is worse | Rarely a double |
+
+## The final design
+
+```mermaid Teams say what happened. One place decides if, when and how.
+flowchart TD
+  T[Teams] --> A[Accept] --> D[Decide]
+  S[(Settings)] --> D
+  D --> U[Urgent queue] --> P[Providers, two for each]
+  D --> B[Bulk queue] --> P
+  D --> I[(Inbox in the app)]
+  P -.->|handed over, gone, failed| I
+  class D look
+  class U clash
+```
+
+It fits because the difficult thing isn't sending, but **not** sending: at the wrong time, twice, too often. That decision sits in a single, well-tested place, and everything behind it's replaceable.
+
+<Note kind="trap" title="Common mistake: sending in the middle of the request">
+"Create the order, then call the mail provider, then answer." The provider takes 8 seconds, and your shop stands still because of an e-mail. Accept, put it in the queue, answer.
+</Note>
+
+## Interview questions
+
+<Check q="How do you send to 50 million without killing your own shop?">
+The message says "sale now", and everybody opens the app. Spread it: over two hours, in random order, and slower if the shop's response time rises. The sending has to know how the shop is doing.
+</Check>
+<Check q="What do you do with dead device tokens?">
+The push service reports them, and we delete them at once. If you keep on sending to them, you waste work, and providers may take it badly. Also delete tokens that haven't been confirmed for months.
+</Check>
+<Check q="How do you prevent abuse of login codes by SMS?">
+Limits for each number, account, network address and **country prefix**. There's a fraud in which programs request thousands of codes to expensive numbers and share the income. A sudden rise for one prefix should stop it automatically.
+</Check>
+
+## Try it yourself
+
+1. Call `decide` for an advertisement at 23:00, at 7:00, and for a login code at 3:00. Then with push switched off.
+2. Build bundling: within 10 minutes, several likes for the same picture become one text.

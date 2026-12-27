@@ -1,0 +1,256 @@
+---
+title: Design a ticket booking system
+summary: 50,000 seats, two million people, 10 o'clock sharp. Every seat exactly once, and the site must stay up.
+goals: ["Hold seats for a few minutes without double booking", "Put a fair waiting room in front of a limited system", "Decide between locks in Redis and rules in the database"]
+needs: [transactions, locks-and-leases, backpressure, rate-limiting]
+cover: { viz: load/bucket, step: 3 }
+checked: 2026-12-28
+takeaways: ["The database's unique rule prevents double booking. Everything in front only reduces the crowd.", "A hold is a lease: it ends by itself.", "Let in only as many as the system can serve, and tell the others their place in line."]
+related: [e-commerce, locks-and-leases, payment-gateway, backpressure]
+sources: [["PostgreSQL: Explicit locking (SKIP LOCKED)", "https://www.postgresql.org/docs/current/sql-select.html"], ["PostgreSQL: Range types and exclusion constraints", "https://www.postgresql.org/docs/current/rangetypes.html"], ["Redis: Sorted sets", "https://redis.io/docs/latest/develop/data-types/sorted-sets/"]]
+---
+## What are we building?
+
+A booking site for concerts, cinema and matches, like BookMyShow. **Key uses:** find an event, look at the seat map, choose seats, hold them while paying, get the ticket, let it be scanned at the entrance.
+
+On normal days it's a quiet little site. And then the tickets for the final go on sale. Two million people press at the same second, for 50,000 seats. Whatever you do: 1.95 million will go away empty-handed. The aim is that they do so **quickly and fairly**, and that the others get a ticket.
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Sell each seat once | Always. Two people on one seat is the worst case |
+| Hold while paying | 8 minutes, then free again |
+| Show the seat map | May be 2 s old |
+| Stay up at the start | Even with 2 million |
+| Be fair | First come, or drawn by lot. No advantage from pressing often |
+| Sell out | Seats that were given up must come back |
+
+## The numbers
+
+<Estimate ask={[["people", "People at the start", "2M"], ["within", "They come within … seconds", "60"], ["seats", "Seats", "50K"], ["each", "Seats for each booking", "2.5"], ["reload", "Requests for each person, a minute, without a waiting room", "20"], ["mins", "The sale should take … minutes", "15"]]} work={[["rps", "Requests a second, unprotected", "people * reload / within", "a second"], ["books", "Bookings in all", "seats / each"], ["need", "Bookings a second that are needed", "books / (mins * 60)", "a second"], ["enter", "People to let in a second, if half give up", "need * 2", "a second"]]} grow={false} />
+
+**What it tells us:** 670,000 requests a second are fighting over a job of **22 bookings a second**. The work itself is tiny! So don't build a gigantic booking system. Build a good door.
+
+## The API
+
+```http
+GET  /v1/events/77                            from the CDN
+POST /v1/events/77/queue                      { "ticket": "w-8841…", "place": 184220, "about_min": 11 }
+GET  /v1/events/77/queue/w-8841               every 10 s. In the end: { "pass": "eyJ…", "valid_min": 10 }
+
+GET  /v1/events/77/seats?block=C              only with a pass. A bitmap: free, held, sold
+POST /v1/events/77/holds    Idempotency-Key…  { "seats": ["C-14", "C-15"] }
+201  { "hold": "h5", "until": "10:19:30" }    409 { "taken": ["C-15"] }
+POST /v1/holds/h5/pay                         → payment → ticket
+```
+
+6 tickets for each account. The pass is [signed](/learn/system-design/oauth-and-jwt), so every server can check it without asking anywhere.
+
+## The data
+
+```mermaid
+erDiagram
+  EVENT ||--|{ SEAT : has
+  HOLD ||--|{ SEAT : keeps
+  HOLD ||--o| BOOKING : becomes
+  EVENT {
+    bigint id PK
+    text name
+    timestamptz sale_starts
+  }
+  SEAT {
+    bigint event_id PK
+    text place PK
+    text state
+    bigint hold_id FK
+    timestamptz held_until
+  }
+  HOLD {
+    bigint id PK
+    bigint user_id
+    timestamptz until
+  }
+  BOOKING {
+    bigint id PK
+    bigint hold_id FK
+    text payment
+    text code UK
+  }
+```
+
+PostgreSQL. One row for each seat and event, `PRIMARY KEY (event_id, place)`. That's 50,000 small rows for the final. Everything about an event is on **one** machine, so holding several seats is one ordinary transaction. Divided by event, large events get a machine of their own.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  U[2 million] --> Q[Waiting room]
+  Q -->|a few at a time| B[Booking]
+  B --> D[(Seats)]
+```
+
+```mermaid The coloured part must stand the storm. Behind it, it's quiet.
+flowchart TD
+  U[People] --> E[CDN: event page]
+  U --> Q[Waiting room]
+  Q --> R[(Line, Redis)]
+  Q -->|signed pass| G[Gateway checks the pass]
+  G --> M[Seat map]
+  G --> B[Booking service]
+  M --> C[(Copy, 1 s old)]
+  B --> D[(Seats, PostgreSQL)]
+  B --> P[Payment]
+  D -.-> C
+  D -.->|outbox| T[Tickets, mail]
+  class Q look
+  class D done
+```
+
+## Inside
+
+The whole core is one statement. A seat is free if nobody has it, **or if a hold has run out**:
+
+```sql
+UPDATE seat SET state = 'held', hold_id = 5, held_until = now() + interval '8 minutes'
+WHERE event_id = 77 AND place IN ('C-14', 'C-15')
+  AND (state = 'free' OR (state = 'held' AND held_until < now()));
+-- 2 rows? COMMIT. Fewer? ROLLBACK, and say which one is gone.
+```
+
+No cleaning job has to run on time. An expired hold is simply taken over. The same thing as a class to play with:
+
+```python
+class Seats:
+    def __init__(self, places):
+        self.seats = {p: ("free", None, 0) for p in places}      # state, hold, until
+
+    def hold(self, hold, places, now, minutes=8):
+        """All or none."""
+        def available(p):
+            state, _, until = self.seats[p]
+            return state == "free" or (state == "held" and until <= now)
+        taken = [p for p in places if not available(p)]
+        if not taken:
+            for p in places:
+                self.seats[p] = ("held", hold, now + minutes)
+        return taken
+
+    def buy(self, hold, now):
+        """After payment. Works if the seats are still ours, even a moment too late."""
+        mine = [p for p, (state, h, _) in self.seats.items() if h == hold and state == "held"]
+        for p in mine:
+            self.seats[p] = ("sold", hold, 0)
+        return mine
+
+class WaitingRoom:
+    """Everyone gets a number. Only as many are let in as leave."""
+    def __init__(self, room):
+        self.room, self.line, self.inside, self.next = room, {}, {}, 1
+    def join(self, person):
+        if person not in self.line:                              # pressing again changes nothing
+            self.line[person] = len(self.line) + 1
+        return self.line[person]
+    def tick(self, now, stay=10):
+        """Runs once a second. Returns who may enter now."""
+        self.inside = {p: until for p, until in self.inside.items() if until > now}
+        order = sorted((n, p) for p, n in self.line.items() if n >= self.next)
+        entering = [p for _, p in order[:self.room - len(self.inside)]]
+        self.next += len(entering)
+        self.inside.update({p: now + stay for p in entering})
+        return entering
+    def leave(self, person):
+        self.inside.pop(person, None)
+```
+
+## The hard parts
+
+### Database or Redis for the holds?
+
+A popular answer: `SET seat:C-14 user NX EX 480` in Redis. Quick, and expires by itself. But a hold in Redis and a sale in the database are **two** truths. After a failover, the hold may be gone, and two people pay for C-14.
+
+With the waiting room in front, there are 44 people a second coming in. PostgreSQL does that without effort. So: holds in the database, one truth. Redis is for the line and the seat map, where a mistake costs nothing.
+
+### The door
+
+Before the start, everybody comes into the same room. At 10:00, places in the line are **drawn by lot**. So nobody needs to press at exactly the right millisecond, programs have no advantage, and the rush spreads over the minutes before.
+
+Then a few come in every second. How many? As many as leave or finish. That's a [control by back-pressure](/learn/system-design/backpressure): if payment gets slow, people stay inside longer, and fewer are let in, without anyone doing anything.
+
+The waiting page itself is a static file from the CDN. It asks for its place every 10 seconds. If even that's too much, answer with "ask again in 60 seconds".
+
+### Seat map or best seats?
+
+With a seat map everybody taps the same good seats, sees "taken", taps the next. For the final: "3 together, category 2", and the system chooses. `SELECT … FOR UPDATE SKIP LOCKED` takes seats that nobody else is just taking, so nobody waits for anybody.
+
+### Payment comes at minute 8:01
+
+The hold has run out, the payment has gone through. If nobody else has taken the seats: they're his. `buy` above does precisely that. Otherwise refund at once. To make it rare, **the page** shows 8 minutes, and the database holds for 10.
+
+### Bots
+
+An account with a confirmed phone number, few tickets each, a lot instead of speed, tickets with names. Every one of these helps more than a [rate limiter](/learn/system-design/rate-limiter), because they take away the profit.
+
+## When it grows
+
+- **10 times** as many events: more machines, division by event.
+- **100 times** as many people at one start: the waiting room is cut into 100 parts. Each has its own line and lets in a hundredth. Seats don't become more.
+- **Several regions:** the event page and waiting room everywhere, the seats of an event in exactly **one** region. Half a second longer for people far away is better than selling seats twice.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Seat database | Sale stops | Synchronous standby, the line waits |
+| Redis with the line | Places are gone | Place is in the signed ticket, too. Rebuild |
+| Kafka or outbox | Mail comes late | The ticket is in the app anyway |
+| Booking service dies | A request fails | Hold is in the database, press again |
+| Payment is slow | People stay longer | Fewer are let in |
+| Network cut | A region can't book | Its people wait, rather than booking twice |
+| Everyone at 10:00 | | That's what the door is for |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Holds | Rows in the database | Locks in Redis | One truth | Needs the door in front |
+| Crowd | Waiting room | Build for 670,000 a second | 22 bookings a second are the real work | People wait, but know how long |
+| Order | Drawn by lot, then in line | First come | Fair, spreads the rush | Hard to explain to some |
+| Expiry | Compared when taking | A cleaning job | Can't be late | "Held" on the map may be out of date |
+| Seats | Best ones chosen by us, for big events | Free choice | Far fewer collisions | Less choice |
+
+## The final design
+
+```mermaid A wide door, a narrow gate, a small exact core.
+flowchart TD
+  U[2 million at 10:00] --> W[Waiting room at the CDN]
+  W -->|44 a second| B[Booking]
+  B --> D[(Seats: one row, one owner)]
+  B --> P[Payment]
+  D --> T[50,000 tickets]
+  class W look
+  class D done
+```
+
+It fits because it doesn't try to make the scarce thing (seats) scale. It scales the **waiting**, which is easy, and keeps the selling small and exact.
+
+<Note kind="trap" title="Common mistake: SELECT, then INSERT">
+"Is C-14 free? Yes. Then book." Between the two, someone else asks the same. Use a unique key on seat and event or a conditional update, and let the database say no.
+</Note>
+
+## Interview questions
+
+<Check q="How would you do it for hotel rooms, where nights overlap?">
+Same idea, other key. Either one row for each room and night (then it's exactly this design), or a range with an exclusion rule: PostgreSQL can forbid that two bookings for a room overlap (`EXCLUDE USING gist`).
+</Check>
+<Check q="How big should the room behind the door be?">
+[Little's law](/learn/system-design/latency-and-throughput): people a second × how long they stay. 44 a second × 5 minutes = about 13,000. Start lower, measure the load on the database and payments, and increase.
+</Check>
+<Check q="How does the entrance check tickets when the stadium has no network?">
+The code on the ticket is signed. The scanner only needs the public key and works offline. Against copies: each scanner remembers what it has seen, and they compare through the local network.
+</Check>
+
+## Try it yourself
+
+1. 300 people try random pairs of seats in `Seats`. Count the seats that are sold twice.
+2. Let nobody leave the `WaitingRoom` for a while. How many come in? What happens when `leave` is called more often?

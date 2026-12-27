@@ -88,7 +88,7 @@ def rounds_until_all_know(machines, tell=3, seed=1):
     return rounds
 ```
 
-For 1,000 machines it takes about 6 rounds, for 100,000 about 10. And each machine sends only a few messages a second, however large the cluster is. The price: for some seconds, machines have different opinions.
+For 1,000 machines it takes 7 rounds, for 100,000 only 13. And each machine sends only a few messages a second, however large the cluster is. The price: for some seconds, machines have different opinions.
 
 Another trick, from the SWIM method: if I can't reach you, I ask three others to try. Perhaps only **my** way to you is broken. This avoids many false alarms. HashiCorp's Consul works this way.
 

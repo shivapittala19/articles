@@ -1,0 +1,258 @@
+---
+title: Design a rate limiter
+summary: A guard who decides for every request within a millisecond, on a hundred servers, and mustn't become the problem himself.
+goals: ["Turn the algorithms into a service", "Choose between exact and fast when counting on many servers", "Say what happens when the limiter itself is down"]
+needs: [rate-limiting, redis-inside, api-gateways, distributed-cache]
+cover: { viz: load/bucket, step: 4 }
+checked: 2026-12-28
+takeaways: ["Count in one place with one atomic step, or count locally and be a bit off. Both are right, for different limits.", "If the limiter is down, let requests through. Except where it protects something expensive or a login.", "Always say when to come back: 429 with Retry-After."]
+related: [rate-limiting, api-security, ticket-booking, backpressure]
+sources: [["Stripe: Scaling your API with rate limiters", "https://stripe.com/blog/rate-limiters"], ["RFC 6585: 429 Too Many Requests", "https://www.rfc-editor.org/rfc/rfc6585"], ["Redis: Scripting with Lua", "https://redis.io/docs/latest/develop/programmability/eval-intro/"], ["Envoy: Global rate limiting", "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/other_features/global_rate_limiting"]]
+---
+The algorithms themselves are in [their own lesson](/learn/system-design/rate-limiting). Here we build the whole service around them.
+
+## What are we building?
+
+A part that sits in front of all our services and says for each request: go through, or "too many, come back in 12 seconds". **Key uses:** limits by customer, address and route; different ones by plan; change them without a new release; see who hits them.
+
+Three reasons for it, and they need different settings: **fairness** (one customer mustn't take everything), **protection** (nobody should break the system), **money** (the plan includes 1,000 a minute).
+
+## Requirements
+
+| It must | How well |
+|---|---|
+| Decide | 99% within 2 ms |
+| Be exact | ±5% is enough for fairness. Exact for money and logins |
+| Work over all servers | 100 gateways, one limit |
+| Never bring down the site itself | If it fails, business goes on |
+| Rules changeable | Active everywhere within 30 s |
+| Tell the client | How many are left, and when it goes on |
+
+## The numbers
+
+<Estimate ask={[["rps", "Requests a second", "1M"], ["rules", "Rules checked for each request", "2"], ["keys", "Customers and addresses active at the same time", "20M"], ["ksize", "Memory for each bucket in Redis", "120", "bytes"], ["node", "Scripts a second on one Redis node", "80K"]]} work={[["ops", "Checks a second", "rps * rules", "a second"], ["nodes", "Redis nodes, if each check goes there", "ops / node"], ["mem", "Memory", "keys * ksize", "bytes"], ["saved", "Nodes, if servers fetch 20 at a time", "nodes / 20"]]} />
+
+**What it tells us:** memory is no issue (2.4 GB). The **number** of checks is. 25 nodes only for counting is a lot. If each gateway fetches a small supply of 20 instead of asking every time, two are enough.
+
+## The API
+
+For the clients it's invisible, until it says no:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 12
+RateLimit-Policy: "minute";q=1000;w=60
+RateLimit: "minute";r=0;t=12
+
+{ "type": "https://docs.example/limits", "title": "1,000 requests a minute are included", "retry_after": 12 }
+```
+
+The gateways ask by [gRPC](/learn/system-design/graphql-and-grpc), and several rules at once:
+
+```proto
+rpc Check(CheckRequest) returns (CheckResponse);
+message CheckRequest  { repeated Key keys = 1; uint32 cost = 2; }      // customer:88, route:/export
+message CheckResponse { bool allowed = 1; uint32 retry_after_ms = 2; uint32 lease = 3; }
+```
+
+The rules are managed by a small interface for employees, with a history: who changed what, when.
+
+## The data
+
+```mermaid
+erDiagram
+  PLAN ||--|{ RULE : contains
+  PLAN ||--o{ CUSTOMER : "applies to"
+  CUSTOMER ||--o{ EXCEPTION : "may have"
+  PLAN {
+    text name PK
+  }
+  RULE {
+    bigint id PK
+    text plan FK
+    text route
+    text by
+    int rate
+    int burst
+    text if_down
+  }
+  CUSTOMER {
+    bigint id PK
+    text plan FK
+  }
+  EXCEPTION {
+    bigint customer_id FK
+    int rate
+    timestamptz until
+  }
+```
+
+Rules in PostgreSQL: few, important, rarely changed. Every gateway has **all** of them in its memory and fetches changes every 30 seconds. Counters in Redis: `rl:{88}:export`, a hash with `tokens` and `time`, which expires by itself. No replica needs to be exact: if a counter is lost, somebody gets a few requests more.
+
+## The big picture
+
+```mermaid
+flowchart TD
+  C[Client] --> G[Gateway]
+  G -->|allowed?| R[(Redis)]
+  G --> S[Services]
+```
+
+```mermaid Two stages: first in the server's own memory, only then across the network.
+flowchart TD
+  C[Client] --> E[Edge: block floods by address]
+  E --> G[Gateway]
+  G --> L[Local supply in memory]
+  L -->|used up| T[Limiter]
+  T --> R[(Redis Cluster)]
+  P[(Rules)] -.->|every 30 s| G
+  G -->|yes| S[Services]
+  G -->|no| X[429]
+  G -.-> K[Kafka: who hits limits?]
+  class L done
+  class T look
+```
+
+## Inside
+
+The bucket in Redis runs as a [Lua script](/learn/system-design/redis-inside): read, calculate and write in **one** step. In front of it, the local supply:
+
+```python
+class Central:
+    """Stands for Redis. In real life, take() is a Lua script, so nobody comes in between."""
+    def __init__(self, rate, burst):
+        self.rate, self.burst, self.buckets, self.calls = rate, burst, {}, 0
+
+    def take(self, key, want, now):
+        """Gives up to 'want' tokens. Returns how many, and the wait until the next one."""
+        self.calls += 1
+        tokens, last = self.buckets.get(key, (self.burst, now))
+        tokens = min(self.burst, tokens + max(0, now - last) * self.rate)
+        given = min(want, int(tokens))
+        self.buckets[key] = (tokens - given, max(now, last))
+        return given, 0 if given else (1 - tokens) / self.rate
+
+class Gateway:
+    """Fetches tokens in small supplies. Fewer questions, slightly less exact."""
+    def __init__(self, central, supply=20, keep=1.0, if_down="allow"):
+        self.central, self.supply, self.keep, self.if_down = central, supply, keep, if_down
+        self.local, self.blocked = {}, {}
+
+    def allow(self, key, now):
+        if now < self.blocked.get(key, 0):
+            return False                                       # known to be over the limit: ask nobody
+        left, until = self.local.get(key, (0, 0))
+        if left < 1 or now >= until:
+            try:
+                left, wait = self.central.take(key, self.supply, now)
+            except ConnectionError:
+                return self.if_down == "allow"
+            until = now + self.keep
+            if not left:
+                self.blocked[key] = now + max(wait, 0.1)     # meanwhile a new supply collects
+                return False
+        self.local[key] = (left - 1, until)
+        return True
+```
+
+The `blocked` line matters most in an attack: whoever is over the limit is turned away **from memory**. Otherwise every rejected request would cost a trip to Redis, and the attacker would hit exactly that. In our test with 100,000 requests, 1,807 of them reached the centre.
+
+## The hard parts
+
+### Exact or quick?
+
+| Way | Exact? | Time | For |
+|---|---|---|---|
+| Each server counts for itself, limit ÷ servers | Bad with uneven spread | 0 | Rough protection |
+| **Supplies from a central place** | Up to 20 per server are lost if unused | Mostly 0 | The normal case |
+| Ask centrally each time | Yes | 1 ms | Logins, paid quotas, expensive calls |
+
+With 100 gateways and a supply of 20, up to 2,000 tokens could lie around unused. For a customer with 100 a minute, that's nonsense: with small limits, the supply has to be **1**. A simple rule: supply = limit for a second ÷ number of gateways, at least 1.
+
+### If the limiter is down
+
+After 5 ms without an answer, we go on **without** it. An outage of the limiter mustn't be an outage of everything. Each rule states what should happen (`if_down`):
+
+- **Let through:** normal requests. The services still have their own limits.
+- **Refuse:** login attempts, SMS, everything that costs money. Here someone might be hoping for exactly this moment.
+
+Stripe [writes](https://stripe.com/blog/rate-limiters) that its limiters are built so that errors in them let requests through.
+
+### By what do you count?
+
+An IP address may stand for a whole university or a mobile network. Too strict, and 5,000 innocent people are blocked. So: count logged-in users by **account**, and by address only with a generous limit, plus a strict one for sensitive routes (5 failed logins per account and address).
+
+### Not all requests are equal
+
+An export costs a hundred times as much as a simple read. So requests have a **cost**: `take(key, 100)`. Or limit how many run **at the same time**. For slow things, that's the better protection: 5 parallel exports, no matter how many a minute.
+
+### Introducing it
+
+Never switch a new limit on right away. First it only records: "would have been refused". After a week you see who'd be hit, and that it's your largest customer.
+
+## When it grows
+
+- **10 times.** Larger supplies, more Redis shards. The key decides on the shard, all rules for a customer lie together thanks to `{88}`.
+- **100 times.** Reject at the edge, before the traffic comes in. Block lists go out to all places within seconds.
+- **Several regions.** One exact limit for the whole world would cost 200 ms. Instead, each region gets a **share**, by its traffic of the last minutes, redistributed every 10 seconds.
+
+## When things break
+
+| What fails | What happens | What saves us |
+|---|---|---|
+| Database of rules | No changes | All rules are in memory |
+| A Redis node | A share of the counters is gone | Start again full. Some get a bit more |
+| Whole Redis | | 5 ms, then `if_down` and local limits |
+| Kafka | No evaluation | Nothing else |
+| A gateway dies | Its supplies are lost | A few tokens |
+| Redis is slow | Every request waits | Time limit 5 ms, [breaker](/learn/system-design/circuit-breakers) |
+| Region cut off | | Works with its last share |
+| An attack | Millions of refusals | From memory, and at the edge |
+
+## The choices
+
+| Decision | We take | Instead of | Because | It costs |
+|---|---|---|---|---|
+| Algorithm | Token bucket | Sliding log | Two numbers for each key, allows short bursts | Not to be explained in one sentence |
+| Where | In the gateway | In each service | One place, before anything costs | Doesn't know the cost inside |
+| Counters | Redis, with local supply | Only Redis | 20 times fewer questions | Slightly inexact |
+| Down | Let through, with exceptions | Refuse | Availability | A short time without protection |
+| Refusing | 429 at once | Queue and delay | Honest, holds nothing | Clients have to deal with it |
+
+For one server or a small project: `limit_req` in nginx, five lines, done.
+
+## The final design
+
+```mermaid Most decisions fall in the first box.
+flowchart TD
+  C[Request] --> L{Local: supply or blocked?}
+  L -->|supply| S[Service]
+  L -->|blocked| X[429, come back in 12 s]
+  L -->|neither| R[(Redis: 20 more, please)]
+  R --> S
+  R -.->|no answer in 5 ms| D[Rule for 'down']
+  class L look
+```
+
+It fits because the guard himself hardly does any work. The most common answers come from memory, the central place only shares out, and if it's missing, things go on.
+
+<Note kind="trap" title="Common mistake: INCR and EXPIRE as two commands">
+If the program dies between the two, the counter never expires, and the customer is blocked **for ever**. Do both in one script, or `SET key 0 EX 60 NX` and then `INCR`.
+</Note>
+
+## Interview questions
+
+<Check q="A customer says he's being blocked at 900, not 1,000. How can that be?">
+Unused supplies on other gateways count as spent until they run out. So it's better to fetch smaller supplies for such customers, or to set the limit internally 5% higher than in the contract. Being generous costs less than the discussion.
+</Check>
+<Check q="Why do you give a Retry-After with a bit of chance?">
+If 10,000 clients all hear "12 seconds", they all come back in the same instant. A little randomness spreads them. See [retries](/learn/system-design/retries).
+</Check>
+<Check q="Limiter in the gateway, or as a library in each service?">
+The gateway for customers' limits: it knows the customer, and stops requests early. In the service, an additional limit for **its own** protection (how many at the same time), since only it knows what it can bear.
+</Check>
+
+## Try it yourself
+
+1. Send 100 requests a second for 20 seconds through 5 `Gateway`s with one `Central(200, 200)`. How many calls reach the centre? With a supply of 1 it's 2,000, with 20 it's 108. Then send 5,000 a second.
+2. Let `take` raise a `ConnectionError`. What does each `if_down` do?
