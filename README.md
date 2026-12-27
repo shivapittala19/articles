@@ -99,4 +99,6 @@ This runs every Python sample on every page along with its test in `tests/`, pla
 | Build command | `npm run build` |
 | Deploy command | `npx wrangler deploy` |
 
+If a push doesn't publish, check that Cloudflare can see this repo: on GitHub, open Settings, Applications, Cloudflare Workers and Pages, Configure, and add `articles` under Repository access.
+
 Fonts are Geist and Geist Mono, both under the SIL Open Font License.
