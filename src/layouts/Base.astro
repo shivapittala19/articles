@@ -30,6 +30,8 @@ const nav = await getNav();
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#0a0b0b" />
     <script is:inline>
+      // This site used to be called Articles. Its old address leads to the same page here.
+      if (location.hostname === "articles.shivapittala.com") location.replace("https://handbook.shivapittala.com" + location.pathname + location.search + location.hash);
       // Before the first paint, so the page never flashes in the wrong theme.
       // The choice is shared with shivapittala.com through a cookie.
       (function () { var t = (document.cookie.match(/(?:^|; )theme=(light|dark)/) || [])[1]; try { t = t || localStorage.theme } catch (e) {} t = document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"); if (t === "light") document.querySelector("[name=theme-color]").content = "#f6f8f7"; var c; try { c = localStorage.cloud } catch (e) {} document.documentElement.dataset.cloud = c === "azure" || c === "gcp" ? c : "aws" })();
