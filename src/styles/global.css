@@ -88,7 +88,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 /* Header and footer */
 .top { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 4px 20px; padding: 8px max(20px, calc((100% - 1400px) / 2)); background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: 8px; min-height: 44px; font-weight: 600; text-decoration: none; }
-.brand.name { margin-left: -8px; }
+.brand.name { margin-left: -4px; }
 .top nav { display: flex; gap: 2px; margin-left: auto; }
 .top nav a { display: grid; place-items: center; min-height: 44px; padding: 0 12px; color: var(--soft); text-decoration: none; border-radius: 8px; font-size: 1rem; }
 .top nav a:hover, .top nav [aria-current] { color: var(--ink); }
@@ -97,7 +97,7 @@ code { font-family: var(--mono); font-size: 0.9em; }
 .tools button { display: grid; place-items: center; width: 44px; height: 44px; color: var(--soft); border-radius: 8px; }
 .tools button:hover { color: var(--ink); }
 [data-theme="light"] .i-sun, :root:not([data-theme="light"]) .i-moon { display: none; }
-@media (max-width: 560px) { .top { gap: 0; padding-inline: 14px; } .brand.name { margin-left: 4px; font-size: 0.9375rem; } .top nav { margin-left: 4px; margin-right: auto; } .top nav a { padding: 0 9px; font-size: 0.9375rem; } .tools button { width: 42px; } }
+@media (max-width: 560px) { .top { gap: 0; padding-inline: 14px; } .brand.name { margin-left: 9px; font-size: 0.9375rem; } .top nav { margin-left: 4px; margin-right: auto; } .top nav a { padding: 0 9px; font-size: 0.9375rem; } .tools button { width: 42px; } }
 @media (max-width: 380px) { .brand.name { display: none; } }
 .bottom { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 32px; width: min(1160px, 100% - 40px); margin: 96px auto 0; padding: 28px 0 44px; border-top: 1px solid var(--line); color: var(--soft); }
 .bottom p:last-child { display: flex; gap: 24px; }
@@ -491,3 +491,9 @@ html:not([data-cloud]) .only { display: block; font-weight: 600; margin-top: 1em
 .jump ul { list-style: none; margin: 0; padding: 0; columns: 20rem 2; column-gap: 48px; }
 .jump li { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding-block: 6px; break-inside: avoid; }
 .jump li span { color: var(--soft); font-size: 0.875rem; white-space: nowrap; }
+
+/* The logo: three lines leave one start and end in different places. */
+.s-mark { display: block; overflow: visible; }
+.s-mark path:nth-of-type(1) { stroke: #4fdc9f; } .s-mark path:nth-of-type(2) { stroke: #f2c14e; } .s-mark path:nth-of-type(3) { stroke: #6db1ff; }
+.s-mark rect { fill: var(--bg); stroke: var(--ink); }
+[data-theme="light"] .s-mark path:nth-of-type(1) { stroke: #12a06c; } [data-theme="light"] .s-mark path:nth-of-type(2) { stroke: #eda80c; } [data-theme="light"] .s-mark path:nth-of-type(3) { stroke: #2f7de0; }
