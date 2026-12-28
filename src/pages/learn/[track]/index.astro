@@ -27,14 +27,20 @@ const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.l
       <div class="meter"><i></i></div>
       <p class="quiet-text" data-count>0 of {track.lessons.length} lessons finished</p>
     </header>
+    {track.lessons.length > 40 && (
+      <nav class="jump" aria-label="Parts of this course">
+        <h2>Jump to</h2>
+        <ul>{track.parts.map((p, i) => <li><a href={`#part-${i + 1}`}>{p.title}</a><span>{p.lessons.length} lessons</span></li>)}</ul>
+      </nav>
+    )}
     {viz > 0 && (
       <section class="legend-box">
         <h2>Colours mean the same thing in every picture</h2>
         <Legend />
       </section>
     )}
-    {track.parts.map((p) => (
-      <section class="part">
+    {track.parts.map((p, i) => (
+      <section class="part" id={`part-${i + 1}`}>
         <header><h2>{p.title}</h2><p>{p.summary}</p></header>
         <ol>
           {p.lessons.map((l) => (

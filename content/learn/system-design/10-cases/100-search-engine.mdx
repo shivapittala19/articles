@@ -101,12 +101,10 @@ flowchart TD
   P -->|new links| F
   P --> X[Index builders]
   X --> S[(Index files)]
-  S --> L1[Part 1, 3 copies]
-  S --> L2[Part 2, 3 copies]
+  S --> L[400 parts, 3 copies each]
   U[User] --> R[Root]
   R --> H[(Answers, cached)]
-  R --> L1
-  R --> L2
+  R --> L
   class F look
   class R look
 ```

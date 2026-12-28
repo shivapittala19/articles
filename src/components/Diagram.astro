@@ -10,3 +10,16 @@ const { svg, width } = diagram(text);
   <div class="scroll" role="img" aria-label={caption ?? "Diagram"} tabindex={width > 440 ? "0" : undefined} set:html={svg} />
   {caption && <figcaption set:html={rich(caption)} />}
 </figure>
+
+<script>
+  // A diagram wider than the phone starts in the middle and fades where there's more to see.
+  for (const box of document.querySelectorAll<HTMLElement>(".diagram .scroll")) {
+    const mark = () => {
+      const hidden = box.scrollWidth - box.clientWidth;
+      box.classList.toggle("more-l", hidden > 4 && box.scrollLeft > 4);
+      box.classList.toggle("more-r", hidden > 4 && box.scrollLeft < hidden - 4);
+    };
+    box.addEventListener("scroll", mark, { passive: true });
+    new ResizeObserver(() => { if (!box.scrollLeft) box.scrollLeft = (box.scrollWidth - box.clientWidth) / 2; mark(); }).observe(box);
+  }
+</script>

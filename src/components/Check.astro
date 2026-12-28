@@ -1,4 +1,5 @@
 ---
+import { rich } from "@/viz/draw.ts";
 interface Props { q: string }
 ---
-<details class="check"><summary>{Astro.props.q}</summary><div><slot /></div></details>
+<details class="check"><summary><span set:html={rich(Astro.props.q)} /></summary><div><slot /></div></details>

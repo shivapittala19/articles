@@ -28,7 +28,7 @@ You can also write on your phone: open the folder on GitHub, choose **Add file**
 | `content/cheatsheets` | Quick references | `/cheatsheets/...` |
 | `content/learn/dsa` | Data structures and algorithms | `/learn/dsa/...` |
 | `content/learn/cloud` | AWS, Azure and Google Cloud, side by side | `/learn/cloud/...` |
-| `content/learn/system-design` | System design, ready for its first lesson | `/learn/system-design/...` |
+| `content/learn/system-design` | System design in nine levels, then 20 complete designs | `/learn/system-design/...` |
 | `content/learn/hld` | High-level design, ready for its first lesson | `/learn/hld/...` |
 | `content/learn/lld` | Low-level design, ready for its first lesson | `/learn/lld/...` |
 
@@ -85,13 +85,42 @@ An animation is a small function in `src/viz/algos` that runs the algorithm and 
 
 For cloud lessons there are also `<Services>` (one row per idea, one column per platform), `<ByCloud>` (a different example for each platform) and `<Trade>` (what you gain, what you give up). An animation with `clouds: true` receives the chosen platform and uses its service names, which live in `src/viz/clouds.ts`. Prices and limits change, so set `checked: 2026-12-28` at the top of a lesson when you last confirmed them.
 
+### Diagrams and estimates
+
+A `mermaid` block becomes a drawing when the site is built, in the colours of the site. The words after `mermaid` are the caption. Colour a box with a tone from the table above.
+
+````md
+```mermaid A request passes the cache first.
+flowchart TD
+  U[User] --> C[(Cache)] -->|miss| D[(Database)]
+  class C look
+```
+````
+
+Flowcharts, sequence, class, state and entity diagrams work. `A--xB: text` draws a message that gets lost. Keep them narrow: `npm run check` complains above 600 units.
+
+`<Estimate>` is a calculator. Readers change the assumptions, and the sums follow:
+
+```mdx
+<Estimate ask={[["users", "People a day", "2M"], ["size", "A photo", "300 KB", "bytes"]]}
+          work={[["day", "New data a day", "users * size", "bytes"]]} />
+```
+
+`<Fit yes={["..."]} no={["..."]} />` says when to use something and when to leave it.
+
+At the top of a lesson you can also set `goals`, `takeaways`, `needs` and `related` (names of other lessons, or `cloud/queues` for another course) and `sources` (`["Name", "https://..."]`).
+
+### Code that runs
+
+A `python` block is run by `npm run check`, together with the file of the same name in `tests/`. A `py` block looks the same but isn't run, for code that needs a server.
+
 ## Check your work
 
 ```bash
 npm run check
 ```
 
-This runs every Python sample on every page along with its test in `tests/`, plays every animation, and makes sure links between pages lead somewhere.
+This runs every Python sample on every page along with its test in `tests/`, plays every animation, draws every diagram, and makes sure links between pages lead somewhere.
 
 ## How it's built
 

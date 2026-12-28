@@ -248,8 +248,7 @@ flowchart TD
   S[(Settings)] --> D
   D --> U[Urgent queue] --> P[Providers, two for each]
   D --> B[Bulk queue] --> P
-  D --> I[(Inbox in the app)]
-  P -.->|handed over, gone, failed| I
+  A --> I[(Inbox in the app)]
   class D look
   class U clash
 ```

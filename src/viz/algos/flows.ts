@@ -106,7 +106,7 @@ export const watermark: Viz = {
     const { frames, shot } = film();
     const events = ["10:00:12", "10:00:40", "10:01:05", "10:00:55", "10:01:30", "10:02:10", "10:00:20"];
     let a = 0, b = 0;
-    const scene = (i: number, w: string, t: any = {}) => [row(events.map((e, k) => (k <= i ? e.slice(3) : "")), { label: "events in the order they arrive (minute:second when they happened)", tones: { [i]: t.e ?? "look" } }), chips([["10:00", a], ["10:01", b]], { label: "clicks in each minute", tones: t.c }), chips([w], { label: "watermark: probably nothing older will come" })];
+    const scene = (i: number, w: string, t: any = {}) => [chips(events.slice(0, i + 1).map((e) => e.slice(3)), { label: "events in the order they arrive (minute:second when they happened)", tones: { [i]: t.e ?? "look" }, empty: "none yet" }), chips([["10:00", a], ["10:01", b]], { label: "clicks in each minute", tones: t.c }), chips([w], { label: "watermark: probably nothing older will come" })];
     shot("Count clicks for each minute. A phone in a tunnel sends its clicks late, so events don't arrive in the order in which they happened.", undefined, scene(-1, "–"));
     a = 1; shot("Click at 10:00:12. It counts for the minute 10:00.", undefined, scene(0, "09:59:42"));
     a = 2; shot("Another one, at 10:00:40.", undefined, scene(1, "10:00:10"));

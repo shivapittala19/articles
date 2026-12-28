@@ -90,7 +90,7 @@ flowchart TD
   G -->|at the end| D[(Result)]
 ```
 
-```mermaid Left: a normal web backend. Right: processes that live for 15 minutes.
+```mermaid An ordinary web backend, and beside it processes that live for 15 minutes.
 flowchart TD
   P[Player] -->|HTTP| A[API]
   A --> M[Matchmaker]
@@ -100,7 +100,6 @@ flowchart TD
   P <-->|UDP| S1
   S1 -->|result| K[Queue]
   K --> D[(Players, matches)]
-  A --> D
   class S1 look
 ```
 

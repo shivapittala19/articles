@@ -7,7 +7,7 @@ cover: { viz: flows/blocks, step: 3 }
 checked: 2026-12-28
 takeaways: ["Content and names are separate: blocks named by their hash, and a list that says which make up a file.", "Each account has a journal with rising numbers. A device only asks 'what's after 4,711?'", "In a conflict, keep both versions. Never decide in silence whose work is lost."]
 related: [object-storage-inside, eventual-consistency, realtime, pastebin]
-sources: [["Dropbox: Inside the Magic Pocket", "https://dropbox.tech/infrastructure/inside-the-magic-pocket"], ["Dropbox: Rewriting the heart of our sync engine", "https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine"], ["Tridgell and Mackerras: The rsync algorithm", "https://rsync.samba.org/tech_report/"], ["InfoQ: Magic Pocket, Dropbox's Exabyte-Scale Blob Storage", "https://www.infoq.com/articles/dropbox-magic-pocket-exabyte-storage"]]
+sources: [["Dropbox: Inside the Magic Pocket", "https://dropbox.tech/infrastructure/inside-the-magic-pocket"], ["Dropbox: Rewriting the heart of our sync engine", "https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine"], ["Dropbox: Testing sync at Dropbox", "https://dropbox.tech/infrastructure/-testing-our-new-sync-engine"], ["Tridgell and Mackerras: The rsync algorithm", "https://rsync.samba.org/tech_report/"], ["InfoQ: Magic Pocket, Dropbox's Exabyte-Scale Blob Storage", "https://www.infoq.com/articles/dropbox-magic-pocket-exabyte-storage"]]
 ---
 Our own design. What Dropbox has published has a link.
 
@@ -215,7 +215,7 @@ Asha and Ravi both change version 17. Asha is faster: 18. Ravi's commit says `ba
 
 Here most of the bugs live. Files are saved while you're reading them. Some programs save by writing a new file and renaming it. `Report.pdf` and `report.pdf` are the same on a Mac and two on Linux. Someone moves folder A into B while on the other device B is moved into A.
 
-Dropbox [has reported](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine) that it rewrote this heart in years of work. The basic idea: three states (what's on the server, what's here, what both last had in common), and from these you calculate the next step. In our small version, that's `known`.
+Dropbox [has reported](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine) that it rewrote this heart in years of work. The [basic idea](https://dropbox.tech/infrastructure/-testing-our-new-sync-engine): three states (what's on the server, what's here, what both last had in common), and from these you calculate the next step. In our small version, that's `known`.
 
 ### Removing doubles: a trap
 
@@ -257,14 +257,17 @@ A block may go when no version uses it any more. Counting references is delicate
 ## The final design
 
 ```mermaid Blocks without an order, names with a strict one.
-flowchart TD
-  A[Device] -->|1. missing blocks| B[(Blocks)]
-  A -->|2. commit on 17| N[(Names)]
-  N -.->|3. something new| C[Other device]
-  C -->|4. after 4711?| N
-  C -->|5. fetch blocks| B
-  class B done
-  class N look
+sequenceDiagram
+  participant L as Laptop
+  participant B as Blocks
+  participant N as Names
+  participant P as Phone
+  L->>B: the missing blocks
+  L->>N: commit, based on 17
+  Note over N: journal 4712
+  N-->>P: something new
+  P->>N: what's after 4711?
+  P->>B: fetch e8c1
 ```
 
 It fits because the enormous part (blocks) is so simple that it can be copied anywhere without thought, and the difficult part (order, names, conflicts) is so small that a good old transaction is enough.

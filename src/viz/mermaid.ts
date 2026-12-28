@@ -20,6 +20,17 @@ function bounds(svg: string): [number, number, number, number] {
   return [Math.min(...xs) - 6, Math.min(...ys) - 6, Math.max(...xs) + 6, Math.max(...ys) + 6];
 }
 
+/** "A--xB: text" is a message that gets lost. The library draws it as if it arrived, so end it on the way, with a cross. */
+function lose(svg: string, text: string): string {
+  const kinds = [...text.matchAll(/^\s*\w+\s*(<?--?(?:>>|>|x|\)))[+-]?\s*\w+\s*:/gm)].map((m) => m[1].endsWith("x"));
+  let i = 0;
+  return svg.replace(/(<g class="message"[^>]*>\s*)<line x1="([\d.]+)" y1="([\d.]+)" x2="([\d.]+)"([^>]*?) marker-end="[^"]*"([^>]*)>/g, (all, g, x1, y, x2, rest, end) => {
+    if (!kinds[i++]) return all;
+    const x = +x1 + (x2 - x1) * 0.7;
+    return `${g}<path d="M${x - 5} ${y - 5}l10 10m0 -10l-10 10" fill="none" style="stroke:var(--clash);stroke-width:2.2px"/><line x1="${x1}" y1="${y}" x2="${x}"${rest}${end}>`;
+  });
+}
+
 /** Turns Mermaid text into an SVG that follows the light and dark themes. Runs at build time only. */
 export function diagram(text: string): { svg: string; width: number } {
   if (/^\s*erDiagram/.test(text)) return er(text.trim());
@@ -27,7 +38,7 @@ export function diagram(text: string): { svg: string; width: number } {
   const raw = renderMermaidSVG(flow ? `${text.trimEnd()}\n${tones.join("\n")}` : text, { bg: "var(--surface)", fg: "var(--ink)", transparent: true, padding: 6, nodeSpacing: 20, layerSpacing: 32 });
   const [x, y, right, bottom] = bounds(raw.slice(raw.indexOf("</defs>")));
   const width = Math.ceil(right - x), height = Math.ceil(bottom - y);
-  const svg = raw
+  const svg = (flow ? raw : lose(raw, text))
     .replace(/<style>[\s\S]*?<\/style>/, "")
     .replace(/<svg [^>]*>/, `<svg viewBox="${Math.floor(x)} ${Math.floor(y)} ${width} ${height}" width="${width}" style="--w:${width}px" aria-hidden="true" focusable="false">`)
     .replace(/(<g class="(?:node|entity|class)[^>]*>\s*<rect[^>]*?) rx="0" ry="0"/g, '$1 rx="7" ry="7"')

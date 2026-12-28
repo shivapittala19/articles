@@ -26,9 +26,12 @@ body { color: var(--ink); font: 400 1.0625rem/1.7 var(--sans); -webkit-font-smoo
 /* Mermaid diagrams */
 :root { --t-look: color-mix(in srgb, var(--look) 34%, var(--surface)); --t-range: color-mix(in srgb, var(--range) var(--fill), var(--surface)); --t-done: color-mix(in srgb, var(--done) var(--fill), var(--surface)); --t-clash: color-mix(in srgb, var(--clash) var(--fill), var(--surface)); --t-extra: color-mix(in srgb, var(--extra) var(--fill), var(--surface)); --t-out: var(--surface);
   --s-look: var(--look); --s-range: var(--range); --s-done: var(--done); --s-clash: var(--clash); --s-extra: var(--extra); --s-out: var(--line); }
-.diagram .scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; }
+.diagram .scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--edge) transparent; --l: 0px; --r: 0px; }
+.diagram .more-l { --l: 28px; }
+.diagram .more-r { --r: 28px; }
+.diagram .more-l, .diagram .more-r { mask-image: linear-gradient(90deg, transparent, #000 var(--l), #000 calc(100% - var(--r)), transparent); }
 /* Shrinks a little to fit a phone, then scrolls instead of becoming too small to read. */
-.diagram svg { display: block; width: max(min(100%, var(--w)), var(--w) * 0.78); height: auto; margin-inline: auto;
+.diagram svg { display: block; width: max(min(100%, var(--w)), var(--w) * 0.7); height: auto; margin-inline: auto;
   --bg: var(--surface); --_text: var(--ink); --_text-sec: var(--soft); --_text-muted: var(--soft); --_text-faint: var(--soft); --_line: color-mix(in srgb, var(--edge) 75%, var(--ink)); --_arrow: color-mix(in srgb, var(--edge) 75%, var(--ink)); --_node-fill: var(--raised); --_node-stroke: var(--edge); --_group-fill: transparent; --_group-hdr: transparent; --_inner-stroke: var(--line); --_key-badge: var(--line); }
 .diagram text { font-family: var(--sans); }
 .diagram text[font-size="11"], .diagram text[font-size="10"] { font-size: 12px; }
@@ -479,3 +482,10 @@ html:not([data-cloud]) .only { display: block; font-weight: 600; margin-top: 1em
   .prose h2 { margin-top: 1.4em; break-after: avoid; }
   .prose table, .prose pre { break-inside: avoid; font-size: 9pt; }
 }
+
+/* Links to the parts of a long course */
+.jump { margin-block: 40px; padding-top: 32px; border-top: 1px solid var(--line); }
+.jump h2 { font-size: 1.0625rem; margin: 0 0 8px; }
+.jump ul { list-style: none; margin: 0; padding: 0; columns: 20rem 2; column-gap: 48px; }
+.jump li { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding-block: 6px; break-inside: avoid; }
+.jump li span { color: var(--soft); font-size: 0.875rem; white-space: nowrap; }

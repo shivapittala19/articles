@@ -1,0 +1,94 @@
+---
+title: System design on one page
+summary: The order of steps, the numbers to know, and which tool for which problem.
+updated: 2026-12-28
+tags: [system design]
+---
+## The order in an interview
+
+| Do | Say out loud |
+|---|---|
+| [Requirements](/learn/system-design/requirements), 5 min | What are the three most important uses? What may be slow, what may be old? |
+| [Estimate](/learn/system-design/estimation), 5 min | Requests a second, storage a year, traffic. Then: what does that tell us? |
+| API and data, 5 min | Addresses, tables, keys. What's asked most often? |
+| Simple design, 10 min | One server, one database. Does it already do the job? |
+| The hard part, 15 min | The one thing that makes this system special |
+| What breaks, 5 min | Database, cache, queue, a slow neighbour, a crowd |
+
+## Numbers to calculate with
+
+| | |
+|---|---|
+| Seconds in a day | 86,400, so take 100,000 |
+| 1 million a day | about 10 a second |
+| Peak | 3 to 10 times the average |
+| Read from memory | 100 ns |
+| Read from an SSD | 100 µs |
+| Within a data centre and back | 0.5 ms |
+| Across an ocean and back | 100 to 200 ms |
+| One app server | 1,000 requests a second |
+| One PostgreSQL | 10,000 simple reads, a few thousand writes a second |
+| One Redis | 100,000 operations a second |
+
+Rough values. Measure your own before you buy anything.
+
+| Available | Down in a month | Down in a year |
+|---|---|---|
+| 99% | 7.3 hours | 3.7 days |
+| 99.9% | 44 minutes | 8.8 hours |
+| 99.99% | 4.4 minutes | 53 minutes |
+| 99.999% | 26 seconds | 5 minutes |
+
+## Which problem, which tool?
+
+| Problem | First try | Then |
+|---|---|---|
+| Too many reads | [Index](/learn/system-design/indexes), [cache](/learn/system-design/cache-patterns) | [Read replicas](/learn/system-design/replication), [CDN](/learn/system-design/http-and-cdn-caching) |
+| Too many writes | Bundle them, [queue](/learn/system-design/queues-or-streams) | [Shards](/learn/system-design/sharding) |
+| One key is hot | Copy in each server's memory | [Split the key](/learn/system-design/hot-partitions) |
+| Slow step in a request | [Do it afterwards](/learn/system-design/sync-and-async) | Workers of its own |
+| Neighbour is slow or down | [Time limit, retry with a pause](/learn/system-design/retries) | [Breaker, bulkhead](/learn/system-design/circuit-breakers) |
+| The same request twice | [Idempotency key](/learn/system-design/idempotency) | Unique index |
+| Two change the same row | Condition in the `UPDATE` | [Transaction, right isolation](/learn/system-design/transactions) |
+| Only one may do it | Unique index | [Lease with a number](/learn/system-design/locks-and-leases) |
+| Change here **and** send an event | [Outbox](/learn/system-design/outbox-and-cdc) | Change data capture |
+| One process over several services | [Saga](/learn/system-design/distributed-transactions) | Conductor with a state machine |
+| More arrives than you can do | [Limit the queue, refuse early](/learn/system-design/backpressure) | Waiting room |
+| Tell the browser something | Ask every few seconds | [SSE, then WebSocket](/learn/system-design/realtime) |
+
+## Which database?
+
+| You need | Take |
+|---|---|
+| Rules, relations, money, or you don't know yet | PostgreSQL |
+| Enormous amounts, always asked by one key | Wide-column: Cassandra, DynamoDB |
+| Words, typing errors, relevance | [Search index](/learn/system-design/search-indexes) |
+| Measurements over time | [Time-series database](/learn/system-design/time-series) |
+| Sums over billions of rows | Column store: ClickHouse, BigQuery |
+| Milliseconds, may be lost | [Redis](/learn/system-design/redis-inside) |
+| Files | [Object storage](/learn/system-design/object-storage-inside) |
+
+## Queue or stream?
+
+| | Queue (RabbitMQ, SQS) | Stream (Kafka) |
+|---|---|---|
+| Message is | a job, gone when done | a fact that stays |
+| Read by | one worker | every group, again if needed |
+| Order | hardly | within a partition |
+| Good for | mails, pictures, retries | events, analysis, copies of data |
+
+## Always the same trade-offs
+
+- **Fast or fresh.** Every copy may be out of date.
+- **Right or available.** If the line is cut, you can only have one. Money: right. Likes: available.
+- **Work when writing or when reading.** Do it where it's rarer.
+- **Simple now or ready for later.** Simple, until a number says otherwise.
+
+## Questions that always lead somewhere
+
+1. What if this comes twice?
+2. What if this never comes?
+3. What if this takes 30 seconds?
+4. What if ten times as many come, all at the same second?
+5. How do you notice that it's broken?
+6. How do you get back to yesterday?

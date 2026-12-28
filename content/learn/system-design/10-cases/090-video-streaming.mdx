@@ -91,7 +91,7 @@ flowchart TD
   V --> W[Viewer]
 ```
 
-```mermaid Upload on the left, watching on the right. They only meet at the storage.
+```mermaid Uploading above, watching below. They only meet at the storage.
 flowchart TD
   C[Creator] -->|parts| U[Upload service]
   U --> S[(Originals)]
@@ -107,7 +107,6 @@ flowchart TD
   W -->|beats| B[Kafka] --> N[View counter]
   A[Video API] --> D[(Facts)]
   W --> A
-  P --> D
   class P look
   class E done
 ```

@@ -3,7 +3,7 @@ title: Rate limiting
 summary: How many is too many, who decides, and how a hundred servers count together.
 goals: ["Compare the four usual algorithms", "Count across servers with Redis, in one atomic step", "Say what to do when the counter itself is down"]
 needs: [redis-inside, api-gateways]
-cover: { viz: load/bucket, step: 2 }
+cover: { viz: load/bucket, step: 4 }
 checked: 2026-12-28
 takeaways: ["A limit protects everybody else from the one who asks too much.", "Token bucket is the friendly default: a steady rate, plus short bursts.", "Count and decide in one atomic step, or two servers will both let the last one in."]
 related: [rate-limiter, backpressure, api-security, api-gateways]

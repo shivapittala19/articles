@@ -66,7 +66,7 @@ function graph(b: Graph) {
     .join("");
   const nodes = b.nodes
     .map((n) => {
-      const shape = n.box ? `<rect x="-17" y="-15" width="34" height="30" rx="6"/>` : `<circle r="${R}"/>`;
+      const shape = n.box ? ((w) => `<rect x="${-w}" y="-15" width="${2 * w}" height="30" rx="6"/>`)(String(n.text).length > 4 ? 26 : 17) : `<circle r="${R}"/>`;
       return `<g class="node${cls(n.tone)}" data-k="n${esc(n.id)}" style="transform:translate(${f(n.x)}px,${f(n.y)}px)">${shape}<text>${esc(n.text ?? n.id)}</text>${n.note !== undefined && n.note !== "" ? `<text class="note" x="${f(n.nx ?? 0)}" y="${f(n.ny ?? 29)}">${esc(n.note)}</text>` : ""}</g>`;
     })
     .join("");
