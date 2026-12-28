@@ -31,16 +31,17 @@ const nav = await getNav();
     <meta name="theme-color" content="#0a0b0b" />
     <script is:inline>
       // Before the first paint, so the page never flashes in the wrong theme.
-      (function () { var t; try { t = localStorage.theme } catch (e) {} t = document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"); if (t === "light") document.querySelector("[name=theme-color]").content = "#f6f8f7"; var c; try { c = localStorage.cloud } catch (e) {} document.documentElement.dataset.cloud = c === "azure" || c === "gcp" ? c : "aws" })();
+      // The choice is shared with shivapittala.com through a cookie.
+      (function () { var t = (document.cookie.match(/(?:^|; )theme=(light|dark)/) || [])[1]; try { t = t || localStorage.theme } catch (e) {} t = document.documentElement.dataset.theme = t || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"); if (t === "light") document.querySelector("[name=theme-color]").content = "#f6f8f7"; var c; try { c = localStorage.cloud } catch (e) {} document.documentElement.dataset.cloud = c === "azure" || c === "gcp" ? c : "aws" })();
     </script>
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <header class="top">
-      <a class="brand" href="/" aria-label={`${site.title}, home`}>
+      <a class="brand mark" href={site.home} aria-label="shivapittala.com, the starting page">
         <svg viewBox="0 0 64 64" width="34" height="34" fill="none" stroke="currentColor" stroke-width="5" aria-hidden="true"><path d="M30 14H16a8 8 0 0 0 0 17h7a8 8 0 0 1 0 17H8" /><path d="M38 56V14h9a10 10 0 0 1 0 20h-9" /></svg>
-        <span>{site.title}</span>
       </a>
+      <a class="brand name" href="/">{site.title}</a>
       <nav aria-label="Main">
         {nav.map((n) => <a href={n.href} aria-current={path.startsWith(n.href) ? "page" : undefined}>{n.label}</a>)}
       </nav>
@@ -53,7 +54,7 @@ const nav = await getNav();
     <main id="main"><slot /></main>
     <footer class="bottom">
       <p>Written by <a href={site.home}>{site.name}</a></p>
-      <p><a href={site.home}>Portfolio</a><a href={site.github}>GitHub</a><a href="/rss.xml">RSS</a></p>
+      <p><a href={site.home}>Start</a><a href={site.portfolio}>Portfolio</a><a href={site.github}>GitHub</a><a href="/rss.xml">RSS</a></p>
     </footer>
     <Search />
     <script>
@@ -62,7 +63,7 @@ const nav = await getNav();
         const d = document.documentElement.dataset;
         d.theme = d.theme === "light" ? "dark" : "light";
         document.querySelector<HTMLMetaElement>("[name=theme-color]")!.content = d.theme === "light" ? "#f6f8f7" : "#0a0b0b";
-        try { localStorage.theme = d.theme; } catch {}
+        document.cookie = `theme=${d.theme}; path=/; max-age=31536000; samesite=lax${location.hostname.endsWith("shivapittala.com") ? "; domain=shivapittala.com" : ""}`;
       });
       for (const pre of document.querySelectorAll<HTMLElement>(".prose pre:not(.v-code pre)")) {
         const wrap = document.createElement("div"), b = document.createElement("button");

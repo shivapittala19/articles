@@ -1,6 +1,8 @@
-# Articles
+# Handbook
 
-My notes, lessons and cheatsheets on software engineering, published at [articles.shivapittala.com](https://articles.shivapittala.com).
+My courses, posts and cheatsheets on software engineering, published at [handbook.shivapittala.com](https://handbook.shivapittala.com). It started out as "Articles", so the repo and the Cloudflare project still have that name, and the old address leads here.
+
+The page at [shivapittala.com](https://shivapittala.com) links to it, and its search reads the list in `src/pages/index.json.ts`, so everything published here can be found there too.
 
 Everything I write is a file in `content/`. Push to `main` and it goes live by itself.
 

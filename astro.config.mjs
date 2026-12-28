@@ -10,7 +10,7 @@ const mermaid = {
 };
 
 export default defineConfig({
-  site: "https://articles.shivapittala.com",
+  site: "https://handbook.shivapittala.com",
   trailingSlash: "never",
   build: { format: "file" },
   integrations: [mdx(), sitemap()],
