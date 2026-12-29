@@ -4,6 +4,7 @@ import Thumb from "@/components/Thumb.astro";
 import Legend from "@/components/Legend.astro";
 import Clouds from "@/components/Clouds.astro";
 import Icon from "@/components/Icon.astro";
+import Pic from "@/components/Pic.astro";
 import { icon } from "@/viz/draw.ts";
 import { findLessons, getTracks, type Track } from "@/content";
 export const getStaticPaths = async () => (await getTracks()).map((track) => ({ params: { track: track.id }, props: { track } }));
@@ -29,7 +30,7 @@ const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.l
       <nav class="jump" aria-label={g.title}>
         <h2>{g.title}</h2>
         {g.summary && <p>{g.summary}</p>}
-        <ul class={track.groups.length ? "tiles" : undefined}>{g.parts.map((p) => <li><a href={`#${anchor(p.id)}`}>{track.groups.length > 0 && <span class="pic" aria-hidden="true" set:html={icon(p.icon ?? "db")} />}{p.title}</a></li>)}</ul>
+        <ul class={track.groups.length ? "tiles" : undefined}>{g.parts.map((p) => <li><a href={`#${anchor(p.id)}`}>{track.groups.length > 0 && <Pic icon={p.icon} code={p.code} tone={p.tone} />}{p.title}</a></li>)}</ul>
       </nav>
     ))}
     {viz > 0 && (

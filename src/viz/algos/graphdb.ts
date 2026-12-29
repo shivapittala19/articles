@@ -341,13 +341,13 @@ export const chainWalk: Viz = {
   code: "",
   run() {
     const { frames, shot } = film(), nodes = [["7", "Asha", "r3"], ["8", "Ravi", "r3"], ["9", "Sara", "r5"]], rels = [["r3", "7 → 8", "r5", "–"], ["r4", "…", "", ""], ["r5", "7 → 9", "–", "–"]];
-    const s = (a: Tones, b: Tones) => [grid(nodes, { label: "nodes, all records of the same size", top: ["id", "", "first arrow"], tones: a }), grid(rels, { label: "relationships", top: ["id", "from → to", "next of 'from'", "next of 'to'"], tones: b })];
+    const s = (a: Tones, b: Tones) => [grid(nodes, { label: "nodes, all records of the same size", top: ["id", "", "first arrow"], tones: a }), grid(rels, { label: "relationships", top: ["id", "arrow", "next left", "next right"], tones: b })];
     shot("Neo4j's classic format has one file for nodes and one for relationships. Every record has the **same size**. So record 7 is at 7 × 15 bytes. No search, only a multiplication.", undefined, s({}, {}));
     shot("Asha's record doesn't contain her friends. It says where her **first arrow** is: r3.", undefined, s(wholeRow(0, 3, "look"), {}));
     shot("Jump to r3. It knows both ends, 7 and 8. That's Ravi. And it says where the **next** arrow of Asha is: r5.", undefined, s({ "0,2": "range" }, wholeRow(0, 4, "look")));
     shot("Jump to r5: Sara. No further arrow. Done.", undefined, s({}, { ...wholeRow(0, 4, "done"), ...wholeRow(2, 4, "look") }));
     shot("Each friend costs one jump, whatever the size of the file. This is called **index-free adjacency**. The price: the records lie scattered, so they should be in memory.", undefined, s(wholeRow(0, 3, "done"), { ...wholeRow(0, 4, "done"), ...wholeRow(2, 4, "done") }));
-    shot("The newer **block format**, standard in the Enterprise Edition, keeps a node together with its properties and nearby arrows in one block. The same idea, with far fewer jumps.", undefined, [grid([["Asha", "name, joined", "→ Ravi, → Sara"], ["Ravi", "name, joined", "→ Meera"]], { label: "blocks", tones: wholeRow(0, 3, "done") })]);
+    shot("The newer **block format**, standard in the Enterprise Edition, keeps a node together with its properties and nearby arrows in one block. The same idea, with far fewer jumps.", undefined, [grid([["Asha", "name…", "→ Ravi, Sara"], ["Ravi", "name…", "→ Meera"]], { label: "blocks", tones: wholeRow(0, 3, "done") })]);
     return frames;
   },
 };

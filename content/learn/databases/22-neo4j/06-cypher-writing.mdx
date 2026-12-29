@@ -1,0 +1,164 @@
+---
+title: "Cypher: writing and importing"
+summary: "MERGE without surprises, constraints that keep a graph clean, and three ways to load a million rows."
+needs: [cypher-queries]
+goals: ["Use MERGE so that running it twice does no harm", "Protect the graph with constraints", "Load data in batches"]
+cover: { viz: graphdb/mergeTrap, step: 2 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["First a unique constraint, then `MERGE` on that property alone, then the relationship.", "Send lists, not single rows: `UNWIND $rows AS row`.", "For the very first, huge load: `neo4j-admin database import`."]
+related: [mysql-queries, neo4j-indexes, neo4j-operations, postgresql-backup]
+sources: [["Cypher Manual: MERGE", "https://neo4j.com/docs/cypher-manual/current/clauses/merge/"], ["Cypher Manual: Constraints", "https://neo4j.com/docs/cypher-manual/current/schema/constraints/"], ["Cypher Manual: LOAD CSV", "https://neo4j.com/docs/cypher-manual/current/clauses/load-csv/"], ["Operations Manual: Import", "https://neo4j.com/docs/operations-manual/current/import/"]]
+---
+## Find it, or create it
+
+`CREATE` creates every time. `MERGE` looks first. Sounds simple, and is the clause with the most accidents.
+
+<Viz name="graphdb/mergeTrap" />
+
+I ran the wrong way, on a graph where Asha and Kochi exist but aren't connected:
+
+```cypher run
+MERGE (:Customer {name: 'Asha'})-[:LIVES_IN]->(:City {name: 'Kochi'});
+MATCH (c:Customer {name: 'Asha'}) RETURN count(c) AS ashas;
+```
+```text out
+ ashas
+-------
+ 2
+(1 row)
+```
+
+**Two Ashas.** Clean up, and do it right:
+
+```cypher run
+MATCH (c:Customer {name: 'Asha'})-[:LIVES_IN]->(k:City {name: 'Kochi'}) DETACH DELETE c, k;
+MATCH (t:City {name: 'Bengaluru'})
+MERGE (c:Customer {name: 'Asha'})
+MERGE (c)-[:LIVES_IN]->(t);
+MATCH (c:Customer {name: 'Asha'}) RETURN count(c) AS ashas;
+```
+```text out
+ ashas
+-------
+ 1
+(1 row)
+```
+
+Three rules:
+
+1. **Merge a node by its key alone.** `MERGE (c:Customer {id: 7, name: 'Lena'})` looks for both together. If the name has changed, you get a second customer 7.
+2. **Set the rest afterwards**, with `ON CREATE SET` and `ON MATCH SET`.
+3. **Merge a relationship between two nodes that are already found.**
+
+```cypher run
+MERGE (c:Customer {id: 7})
+  ON CREATE SET c.name = 'Lena', c.visits = 1
+  ON MATCH SET c.visits = c.visits + 1
+RETURN c.name, c.visits;
+MERGE (c:Customer {id: 7})
+  ON CREATE SET c.name = 'Lena', c.visits = 1
+  ON MATCH SET c.visits = c.visits + 1
+RETURN c.name, c.visits;
+```
+```text out
+ c.name | c.visits
+--------+----------
+ Lena   | 2
+(1 row)
+```
+
+## Constraints
+
+Without a rule, two programs that `MERGE` at the same moment can both find nothing, and both create. Only a **constraint** prevents that. It also brings an index along, so `MERGE` becomes quick.
+
+```cypher
+CREATE CONSTRAINT customer_id IF NOT EXISTS
+FOR (c:Customer) REQUIRE c.id IS UNIQUE
+```
+
+| Rule | How | Edition |
+|---|---|---|
+| Unique | `REQUIRE c.id IS UNIQUE` | All |
+| Unique in combination | `REQUIRE (c.country, c.taxId) IS UNIQUE` | All |
+| Must be there | `REQUIRE c.name IS NOT NULL` | Enterprise |
+| Right type | `REQUIRE c.joined IS :: DATE` | Enterprise |
+| Key: there and unique | `REQUIRE c.id IS NODE KEY` | Enterprise |
+| The same for relationships | `FOR ()-[r:PLACED]-() REQUIRE r.at IS NOT NULL` | Enterprise |
+
+`SHOW CONSTRAINTS` lists them, `DROP CONSTRAINT customer_id` removes one. If the data already breaks the rule, creating it fails and says where. So make them **first**, before there's any data.
+
+## A million rows
+
+<Viz name="graphdb/loading" />
+
+**From your program**, and for everything that goes on day by day:
+
+```cypher
+UNWIND $rows AS row
+MERGE (c:Customer {id: row.id})
+SET c.name = row.name, c.joined = date(row.joined)
+```
+
+`$rows` is a list with 1,000 to 10,000 entries.
+
+**From a CSV file**, with the database fetching it itself:
+
+```cypher
+LOAD CSV WITH HEADERS FROM 'file:///orders.csv' AS row
+CALL (row) {
+  MATCH (c:Customer {id: toInteger(row.customer_id)})
+  MERGE (o:Order {id: toInteger(row.id)})
+  SET o.status = row.status, o.orderedOn = date(row.ordered_on)
+  MERGE (c)-[:PLACED]->(o)
+} IN TRANSACTIONS OF 5000 ROWS
+```
+
+Everything in a CSV is **text**. So `toInteger`, `toFloat`, `date`. And an empty field is NULL here, and merging on NULL is an error.
+
+`IN TRANSACTIONS` commits every 5,000 rows, so the memory doesn't fill up. Add `IN 4 CONCURRENT TRANSACTIONS` for more speed, but only for **nodes**. Two transactions that attach relationships to the same node would block each other. And `ON ERROR CONTINUE REPORT STATUS AS s` skips bad batches and tells you which.
+
+**For the first, big load**, into an empty database that isn't running:
+
+```bash
+neo4j-admin database import full shop \
+  --nodes=Customer=customers.csv \
+  --nodes=Order=orders.csv \
+  --relationships=PLACED=placed.csv
+```
+
+The header lines say what's what: `id:ID(Customer),name,joined:date`, and for relationships `:START_ID(Customer),:END_ID(Order)`. Enterprise can also add to an existing database, with `import incremental`.
+
+### The order of things
+
+1. Constraints.
+2. All nodes, one kind after the other.
+3. All relationships.
+4. Other indexes.
+5. Count, and compare with the source.
+
+## From a relational database
+
+Export each table as CSV, and go by the [list of translations](/learn/databases/graph-modelling). To keep both in step later, send the changes over: with [events](/learn/system-design/event-driven), or with the Kafka connector and [change data capture](/learn/system-design/search-indexes).
+
+## Interview questions
+
+<Check q="How can MERGE create duplicates?">
+In two ways. If you merge a whole pattern and part of it is missing, everything is created anew. And without a unique constraint, two transactions at the same moment both find nothing and both create.
+</Check>
+<Check q="What does ON CREATE SET do?">
+It runs only if `MERGE` created the node. `ON MATCH SET` runs only if it was found. A plain `SET` after it runs always.
+</Check>
+<Check q="How do you load 50 million orders?">
+Into a new database, with `neo4j-admin database import`. Into a running one: constraint first, then `LOAD CSV` or `UNWIND` in batches of some thousands, nodes before relationships.
+</Check>
+<Check q="Why send lists instead of single rows?">
+One trip over the network, one plan and one commit for thousands of rows, instead of one each. Usually ten to a hundred times faster.
+</Check>
+
+## Try it yourself
+
+1. Write a `MERGE` that notes `lastSeen` for a customer on every visit, and `firstSeen` only once.
+2. Write a CSV with three products, one of them with a comma in its name, and load it.
+3. Without a constraint, run the same `UNWIND … MERGE` from two windows at the same time. Then count.

@@ -1,0 +1,232 @@
+---
+title: "Cypher: your first patterns"
+summary: "Create, find, change and delete. Cypher draws what you're looking for, and after this page you can read and write most of it."
+needs: [graph-databases]
+goals: ["Write a pattern with nodes, relationships and conditions", "Create, change and delete", "Avoid the four mistakes everybody makes on the first day"]
+cover: { viz: graphdb/ascii, step: 5 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["`(node)-[:RELATIONSHIP]->(node)`. The query looks like the drawing.", "`MATCH` gives one row for each way the pattern fits.", "A node with relationships can only be deleted with `DETACH DELETE`."]
+related: [cypher-queries, cypher-writing, neo4j-commands, first-database]
+sources: [["Cypher Manual: Basic queries", "https://neo4j.com/docs/cypher-manual/current/queries/basic/"], ["Cypher Manual: MATCH", "https://neo4j.com/docs/cypher-manual/current/clauses/match/"], ["Cypher Manual: Patterns", "https://neo4j.com/docs/cypher-manual/current/patterns/"]]
+---
+SQL describes a result. Cypher draws a **picture** of what you're looking for, with the signs that are on every keyboard.
+
+## Reading a pattern
+
+<Viz name="graphdb/ascii" />
+
+## Find
+
+```cypher run
+MATCH (c:Customer)
+RETURN c.name, c.joined
+ORDER BY c.joined
+LIMIT 3;
+```
+```text out
+ c.name | c.joined
+--------+------------
+ Asha   | 2025-01-14
+ Ravi   | 2025-03-02
+ Meera  | 2025-06-21
+(3 rows)
+```
+
+`MATCH` finds, `RETURN` says what you want to see. `c` is a name you make up. It holds only for this query.
+
+With a condition. The short form for "is equal", and `WHERE` for all the rest:
+
+```cypher run
+MATCH (p:Product)
+WHERE p.price >= 150 AND p.price < 1000 AND p.name CONTAINS 'e'
+RETURN p.name, p.price ORDER BY p.price;
+```
+```text out
+ p.name         | p.price
+----------------+---------
+ Steel tumbler  | 150
+ Masala tea     | 180
+ Filter coffee  | 420
+ Cotton blanket | 890
+(4 rows)
+```
+
+| In `WHERE` | Example |
+|---|---|
+| Compare | `=`, `<>`, `<`, `<=`, `>`, `>=` |
+| Combine | `AND`, `OR`, `NOT`, `XOR` |
+| Text | `STARTS WITH`, `ENDS WITH`, `CONTAINS`, `=~ '(?i)asha.*'` |
+| One of several | `p.id IN [1, 2, 3]` |
+| Missing | `p.stock IS NULL`, `IS NOT NULL` |
+| Has a label | `n:Customer`, `n:Customer|Employee` |
+
+`<>` is "not equal". There's no `!=`. And text is compared with upper and lower case.
+
+## Follow
+
+Now what it's all about. *What did Asha buy?*
+
+```cypher run
+MATCH (:Customer {name: 'Asha'})-[:PLACED]->(o:Order)-[c:CONTAINS]->(p:Product)
+RETURN o.id, o.status, p.name, c.quantity
+ORDER BY o.id, p.name;
+```
+```text out
+ o.id | o.status | p.name        | c.quantity
+------+----------+---------------+------------
+ 101  | shipped  | Filter coffee | 2
+ 101  | shipped  | Steel tumbler | 4
+ 103  | paid     | Masala tea    | 3
+ 103  | paid     | Notebook      | 10
+ 106  | shipped  | Desk lamp     | 2
+ 106  | shipped  | Filter coffee | 1
+(6 rows)
+```
+
+A relationship can have a name as well, here `c`, and then you can read its properties. What you don't need stays without a name.
+
+<Viz name="graphdb/matching" />
+
+**Backwards** is as easy, and costs the same: *who bought coffee?*
+
+```cypher run
+MATCH (p:Product {name: 'Filter coffee'})<-[:CONTAINS]-(o)<-[:PLACED]-(c)
+RETURN c.name, o.id ORDER BY o.id;
+```
+```text out
+ c.name | o.id
+--------+------
+ Asha   | 101
+ Sara   | 105
+ Asha   | 106
+(3 rows)
+```
+
+**In either direction**, without the tip: `(a)-[:KNOWS]-(b)`. **Several types**: `-[:KNOWS|REPORTS_TO]->`.
+
+## Create
+
+```cypher run
+CREATE (c:Customer {id: 7, name: 'Lena', joined: date('2026-12-30')})
+RETURN c;
+```
+```text out
+ c
+-------------------------------------------------------
+ (:Customer {name: "Lena", id: 7, joined: 2026-12-30})
+(1 row)
+```
+
+To connect her with somebody who's there already, find the other one **first**:
+
+```cypher run
+MATCH (l:Customer {name: 'Lena'}), (a:Customer {name: 'Asha'})
+CREATE (l)-[k:KNOWS {since: 2026}]->(a)
+RETURN l.name, k.since, a.name;
+```
+```text out
+ l.name | k.since | a.name
+--------+---------+--------
+ Lena   | 2026    | Asha
+(1 row)
+```
+
+`CREATE` always creates, even if the same thing exists. For "find or create" there's [`MERGE`](/learn/databases/cypher-writing).
+
+## Change
+
+```cypher run
+MATCH (l:Customer {name: 'Lena'})
+SET l.city = 'Berlin', l.vip = true
+REMOVE l.joined
+RETURN l;
+```
+```text out
+ l
+--------------------------------------------------------------
+ (:Customer {name: "Lena", id: 7, city: "Berlin", vip: true})
+(1 row)
+```
+
+`SET l += {city: 'Bonn'}` changes some properties and keeps the rest. `SET l = {name: 'Lena'}` **replaces all of them**. One character, a big difference. `SET l:Blocked` adds a label, `REMOVE l:Blocked` takes it away.
+
+A property can't be empty. `SET l.city = NULL` is the same as removing it.
+
+## Delete
+
+```cypher
+MATCH (l:Customer {name: 'Lena'})
+DELETE l
+```
+
+In Neo4j, a node that still has relationships can't be deleted with a plain `DELETE`. You get *"Cannot delete node, because it still has relationships"*. An arrow into nowhere doesn't exist. `DETACH DELETE` removes the arrows as well:
+
+```cypher run
+MATCH (l:Customer {name: 'Lena'})
+DETACH DELETE l;
+```
+```text out
+Nodes deleted: 1, Relationships deleted: 1
+```
+
+<Note kind="trap" title="Everything is gone">
+`MATCH (n) DETACH DELETE n` empties the database. There's no "are you sure?". Get used to writing `RETURN count(n)` first, look at the number, and only then replace it with `DELETE`.
+</Note>
+
+## Four mistakes of the first day
+
+**1. A typing error in a label.** Labels and types distinguish upper and lower case, and there's no error for an unknown one. You simply get nothing:
+
+```cypher run
+MATCH (c:customer) RETURN count(c) AS found;
+```
+```text out
+ found
+-------
+ 0
+(1 row)
+```
+
+Neo4j Browser shows a yellow warning. Read it.
+
+**2. Two patterns that don't touch.** Every one is combined with every other:
+
+```cypher run
+MATCH (c:Customer), (p:Product)
+RETURN count(*) AS rows_;
+```
+```text out
+ rows_
+-------
+ 42
+(1 row)
+```
+
+6 × 7. With a million of each, the server is busy for the rest of the day. Unless you want it, all parts of a pattern should hang together.
+
+**3. The arrow the wrong way round.** `(o:Order)-[:PLACED]->(c:Customer)` finds nothing. If you're not sure, leave out the tip.
+
+**4. Values glued into the text.** Always use parameters: `MATCH (c:Customer {name: $name})`. It's safe against [injection](/learn/databases/neo4j-security), and quicker, since the plan is used again.
+
+## Interview questions
+
+<Check q="What do round, square and curly brackets mean in Cypher?">
+Round: a node. Square: a relationship, within the arrow. Curly: properties.
+</Check>
+<Check q="What's the difference between = and += after SET?">
+`SET n = {…}` replaces all properties. `SET n += {…}` changes or adds the given ones, and leaves the rest alone.
+</Check>
+<Check q="Why does a query with two separate patterns become slow?">
+It's a cartesian product: every match of the one with every match of the other. Connect the patterns, or split the query with `WITH`.
+</Check>
+<Check q="What happens if you misspell a label?">
+No error, only an empty result (and a warning from the server). That's why it's good to test a new query piece by piece, or to look at the plan.
+</Check>
+
+## Try it yourself
+
+1. Find all products that Sara has bought, each only once. (`RETURN DISTINCT`)
+2. Create yourself as a customer, living in Kochi. Watch out that you don't create a second Kochi.
+3. Which customers have never placed an order? (`WHERE NOT (c)-[:PLACED]->()`)

@@ -1,0 +1,139 @@
+---
+title: Graph databases
+summary: "Data where the connections matter most: what a graph database stores, why it's quick where joins get slow, and when you don't need one."
+needs: [kinds-of-databases]
+goals: ["Explain nodes, relationships and properties", "Say why a graph doesn't slow down as it grows", "Decide whether your problem is a graph problem"]
+cover: { viz: graphdb/hops, step: 2 }
+graph: shop
+tested: ["FalkorDB (for the Cypher)", "PostgreSQL 19.0"]
+takeaways: ["A graph database stores the connections themselves. Following one is a jump, not a search.", "It's strong when you don't know beforehand how many steps the answer is away.", "It's weak at adding up millions of rows. Many companies use it next to a relational database."]
+related: [kinds-of-databases, join-algorithms, dsa/graph-traversal, system-design/sql-or-nosql]
+sources: [["Neo4j: What is a graph database?", "https://neo4j.com/docs/getting-started/graph-database/"], ["ISO/IEC 39075:2024, Database language GQL", "https://www.iso.org/standard/76120.html"]]
+---
+Someone at the shop asks: *"How is Asha connected with Vikram?"* Not whether. **How.** Perhaps they're friends, perhaps a friend of a friend, perhaps over four people. In SQL you'd write one join for each step, and you don't know how many steps.
+
+That's a question about **connections**. There are databases built for exactly that.
+
+## Three things, and that's all
+
+| | What it is | Example |
+|---|---|---|
+| **Node** | A thing. It has one or more **labels** that say what kind | A person, an order, a city |
+| **Relationship** | A connection between two nodes. It has exactly one **type** and a direction | `KNOWS`, `PLACED`, `LIVES_IN` |
+| **Property** | A name and a value. Both nodes and relationships can have them | `name: 'Asha'`, `since: 2019` |
+
+This is called the **property graph model**. In maths, nodes are vertices and relationships are edges. You'll meet both words.
+
+Here is Asha's corner of our shop, asked in **Cypher**, the best-known graph language. The pattern in the query looks like the thing it finds: round brackets for a node, an arrow for a relationship.
+
+```cypher run
+MATCH (a:Customer {name: 'Asha'})-[k:KNOWS]->(friend)
+RETURN a.name, k.since, friend.name;
+```
+```text out
+ a.name | k.since | friend.name
+--------+---------+-------------
+ Asha   | 2019    | Ravi
+ Asha   | 2022    | Sara
+(2 rows)
+```
+
+## Why not just use joins?
+
+You can. For one or two steps, a relational database with good [indexes](/learn/databases/b-trees) does it well. The difference shows when the way gets longer.
+
+<Viz name="graphdb/hops" />
+
+A join **searches**: "which rows have customer 1?" The index is a tree over the whole table, so the bigger the table, the deeper the search. A graph database stores with each node **where its relationships are**. Following one is like following a pointer. The jargon is **index-free adjacency**.
+
+So the work depends on how much of the graph you **touch**, not on how large it is. That's the one sentence to remember.
+
+And then there's the text of the question. "Everyone within four steps of Asha, in any direction":
+
+```cypher run
+MATCH (:Customer {name: 'Asha'})-[:KNOWS*1..4]-(x:Customer)
+WHERE x.name <> 'Asha'
+RETURN DISTINCT x.name ORDER BY x.name;
+```
+```text out
+ x.name
+--------
+ John
+ Meera
+ Ravi
+ Sara
+ Vikram
+(5 rows)
+```
+
+The same in SQL is a [recursive query](/learn/databases/schema-patterns). It works, but nobody reads it at a glance:
+
+```sql pg
+CREATE TABLE knows (a text, b text);
+INSERT INTO knows VALUES ('Asha','Ravi'), ('Ravi','Meera'), ('Meera','John'), ('Asha','Sara'), ('Sara','Vikram'), ('John','Vikram');
+
+WITH RECURSIVE both_ways AS (
+  SELECT a, b FROM knows UNION ALL SELECT b, a FROM knows
+), reach AS (
+  SELECT b AS name, 1 AS steps FROM both_ways WHERE a = 'Asha'
+  UNION
+  SELECT w.b, r.steps + 1 FROM reach r JOIN both_ways w ON w.a = r.name WHERE r.steps < 4
+)
+SELECT DISTINCT name FROM reach WHERE name <> 'Asha' ORDER BY name;
+```
+```text out
+CREATE TABLE
+INSERT 0 6
+  name
+--------
+ John
+ Meera
+ Ravi
+ Sara
+ Vikram
+(5 rows)
+```
+
+## Is mine a graph problem?
+
+<Fit yes={["You don't know how many steps the answer is away: \"is there any connection between…\"", "The connections change more often than the things, and new kinds keep appearing", "The question is about a shape: a ring, a hub, a shortest way, a group that sticks together", "Permissions, recommendations, fraud, networks, supply chains, knowledge"]} no={["You mostly add up: turnover for each month, averages over all rows", "You fetch one thing by its key", "Your questions have one or two fixed joins, and they're quick", "The data has hardly any connections, such as logs or measurements"]} />
+
+Don't choose it because "everything is connected". Everything is also a table, if you like. Choose it if your **questions** are about the way from one thing to another.
+
+## Good at, bad at
+
+| Good | Bad |
+|---|---|
+| Long and unknown paths | Sums over everything |
+| New kinds of connections, without a migration | Strict structure, unless you add constraints |
+| Queries that look like the drawing | Fewer people know it, fewer tools |
+| Explaining a result: here's the path | Splitting it over many machines. Wherever you cut, connections cross the cut |
+
+That last point is the deep one. A table of orders can be [sharded](/learn/system-design/sharding) by customer. A social network has no line along which nobody knows anybody.
+
+## Usually next to something else
+
+<Trade gain={["Connections, answered in milliseconds", "Questions become possible that nobody dared to ask in SQL"]} cost={["A second database to run and to keep in step", "The orders stay in PostgreSQL. The graph gets a copy, by [events](/learn/system-design/event-driven) or every night", "The copy is a little behind"]} />
+
+A small shop doesn't need this. A bank that looks for fraud rings does.
+
+## Interview questions
+
+<Check q="What's index-free adjacency?">
+Each node knows directly where its relationships are stored. Going to a neighbour is a jump to an address instead of a search in an index over the whole table. So the cost depends on the number of relationships you follow, not on the size of the graph.
+</Check>
+<Check q="When is a relational database better?">
+When you add up many rows, when the structure is fixed and must be guarded strictly, when the questions need only one or two joins, or when the team knows SQL and has no real question about paths.
+</Check>
+<Check q="Does a graph database need indexes at all?">
+Yes, for the **entrance**. To begin with the customer called Asha, you have to find her. From there on, no index is needed.
+</Check>
+<Check q="Why is it hard to shard a graph?">
+Because paths cross every border you draw. Each step to another machine costs a trip over the network, a thousand times slower than a jump in memory. You look for groups with few connections between them, or give every machine a copy.
+</Check>
+
+## Try it yourself
+
+1. In the animation, count the places looked at for a table and for a graph. Now imagine a million people with 50 friends each. Which number changes?
+2. Take an app you use. Write down five questions about it. Which ones contain "how" or "through whom"?
+3. In the SQL query above, take away `r.steps < 4`. Why does it still end? (Look at `UNION` without `ALL`, and at what changes in each round.)

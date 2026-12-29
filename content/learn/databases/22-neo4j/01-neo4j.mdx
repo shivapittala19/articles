@@ -1,0 +1,92 @@
+---
+title: "Neo4j: what it is and how it works"
+summary: "The database that made graphs popular: its story, its editions, what happens inside when you ask or change something, and an honest list of strengths and weaknesses."
+needs: [graph-databases]
+goals: ["Explain what Neo4j is made of", "Choose between Community, Enterprise and Aura", "Follow a change from your program to the disk"]
+cover: { viz: servers/commitNeo, step: 3 }
+checked: 2026-12-30
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Neo4j is a server written in Java and Scala. You speak Cypher over a protocol called Bolt.", "Community is one server without roles and online backups. Clusters need Enterprise or Aura.", "A commit is safe once it's in the transaction log. The store files follow later."]
+related: [graph-kinds, neo4j-setup, neo4j-inside, write-ahead-log]
+sources: [["Neo4j Operations Manual: Introduction", "https://neo4j.com/docs/operations-manual/current/introduction/"], ["Neo4j release notes", "https://neo4j.com/release-notes/"], ["Neo4j v5 long-term support and versioning", "https://neo4j.com/blog/developer/neo4j-v5-lts-evolution/"]]
+---
+Around 2000, three Swedes were building a system for managing media files. Files belonged to groups, groups to other groups, people had rights on all of them, and every page needed a dozen joins. So they wrote a small library that stored **the network itself**. The rest of the system is long forgotten. The library is Neo4j.
+
+## Its story
+
+- **2007**: Emil Eifrem, Johan Svensson and Peter Neubauer found a company around it.
+- **2010**: version 1.0. A library for Java programs, without a query language.
+- **2011**: **Cypher** appears, and with it people who aren't Java programmers.
+- **2015**: openCypher. Other databases may use the language too.
+- **2020**: version 4: several databases in one server, finer rights.
+- **2022**: version 5: a cluster in which each database has its own arrangement.
+- **2024**: Cypher's idea becomes the ISO standard **GQL**.
+- **2025**: versions are now called after the year and month. After 5.26 came 2025.01.
+
+As of December 2026, 2026.11 is the newest. **5.26 LTS** gets corrections until June 2028, and the next long-term version was announced for the turn of the year. For production, take an LTS, unless you need something new.
+
+## What it's made of
+
+<Viz name="servers/commitNeo" />
+
+| Part | Its job |
+|---|---|
+| **Bolt server** | Speaks with the drivers, port 7687 |
+| **Cypher** | Parser, planner and runtime. Plans are kept, so the next query of the same form is quicker |
+| **Page cache** | Pages of the store files in memory, outside of Java's heap |
+| **Heap** | Java's memory: plans, rows on their way, open transactions |
+| **Transaction log** | Every change, written before the commit is confirmed |
+| **Store files** | Nodes, relationships, properties, indexes |
+
+The most important number for the speed is how much of the graph fits into the **page cache**. Following a relationship is a jump to some address. In memory that takes a hundred nanoseconds or so, from an SSD perhaps a hundred microseconds. A thousand times.
+
+One server can hold several databases. Each has its own files and its own transactions. A special one, called `system`, knows about users, roles and the other databases.
+
+## Which edition?
+
+| | Community | Enterprise | Aura |
+|---|---|---|---|
+| Price | Free, licence GPLv3 | Paid. Free for development | Free tier, then by size and hour |
+| Servers | One | Cluster | Run for you, on AWS, Azure and Google Cloud |
+| Databases | One, plus `system` | Many | Depends on the plan |
+| Backup | Stop the database, then dump | While running | Done for you |
+| Roles and fine rights | No, every user may do everything | Yes | Depends on the plan |
+| Constraints | Unique only | Also existence, type and key | All |
+| Runtime | Slotted | Pipelined and parallel, quicker for big queries | Pipelined |
+
+<Note kind="trap" title="Read this table before the project, not after">
+Many teams begin with Community, build for a year, and then find out that a second server, roles and a backup without a pause all need Enterprise. That can be fine. It should only be a decision, not a surprise.
+</Note>
+
+## Good at, bad at
+
+<Fit yes={["Paths of unknown length, patterns, and \"how are these connected?\"", "A model that changes every month", "Transactions: full [ACID](/learn/databases/acid-and-base), also over many nodes", "Seeing: Browser and Bloom draw your data", "Documentation, courses, drivers for every important language"]} no={["Sums over all rows. A [column store](/learn/databases/oltp-and-olap) is many times quicker", "More writes than one server can take. All writes of a database go through one leader", "A graph far larger than the memory", "Being cheap to run: it wants memory, and the cluster costs money"]} />
+
+## Three real shapes
+
+**Panama Papers, 2016.** Journalists had 11.5 million documents on shell companies. They put people, companies and addresses into Neo4j, and reporters who had never programmed could click from a politician to a company to an address.
+
+**A bank's fraud desk.** Every new account is checked: does it share a phone, device or address with a blocked one, over at most four steps? [How that's done](/learn/databases/neo4j-projects).
+
+**Look out below.** A telephone company keeps its network as a graph: masts, cables, routers, customers. When a cable is cut, one query says who's without a phone, and who to call first.
+
+## Interview questions
+
+<Check q="What is Neo4j?">
+A transactional database for property graphs. It stores nodes and relationships directly, is queried with Cypher over the Bolt protocol, and is strongest when a question is about paths and patterns.
+</Check>
+<Check q="Is it ACID?">
+Yes. A change is written to the transaction log before the commit is confirmed, and locks protect what's being changed. The usual isolation level is read committed, so a query run twice in a transaction may see different data.
+</Check>
+<Check q="Community or Enterprise?">
+Community for learning, internal tools and anything that may be down for some minutes. Enterprise or Aura for high availability, backup while running, roles and constraints on existence and type.
+</Check>
+<Check q="How does it scale?">
+Reads: by secondaries, as many as you like. Writes: one leader for each database, so upwards with a bigger machine, or by splitting into several databases. Since the end of 2025 there's also Infinigraph, a separate offer that spreads the properties over shards while the connections stay together.
+</Check>
+
+## Try it yourself
+
+1. Which of the three real shapes is closest to your work? Draw five nodes of it.
+2. A shop has one server and closes at night. Which edition is enough, and what must happen every night?
+3. In the animation: the power fails between "written to the log" and "written to the file". What happens at the next start?

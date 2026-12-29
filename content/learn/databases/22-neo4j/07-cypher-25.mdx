@@ -1,0 +1,149 @@
+---
+title: "Cypher 5, Cypher 25 and GQL"
+summary: "Neo4j now speaks two versions of its language. What's new in Cypher 25, how to choose, and how to move your queries over."
+needs: [cypher-queries]
+goals: ["Know which version your query runs in", "Use FILTER, LET, NEXT and WHEN", "Move from Cypher 5 without a shock"]
+cover: { viz: graphdb/next25, step: 3 }
+checked: 2026-12-30
+untested: "Checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Cypher 5 is frozen: only repairs. New things come to Cypher 25.", "One word in front chooses: `CYPHER 25 MATCH …`. The database has a default.", "Test your old queries with the new version before you change the default."]
+related: [cypher-queries, neo4j-operations, graph-kinds]
+sources: [["Cypher Manual: Select Cypher version", "https://neo4j.com/docs/cypher-manual/current/queries/select-version/"], ["Cypher Manual: Additions, deprecations, removals and compatibility", "https://neo4j.com/docs/cypher-manual/current/deprecations-additions-removals-compatibility/"], ["Neo4j: Cypher versioning", "https://neo4j.com/blog/developer/cypher-versioning/"]]
+---
+For years, every big version of Neo4j broke a few old queries. Since version 2025.06, the language and the server are two separate things. The server speaks **two versions of Cypher at the same time**:
+
+| | Cypher 5 | Cypher 25 |
+|---|---|---|
+| State | Frozen: only repairs | Grows with every release |
+| For | Queries that work and should go on working | Everything new |
+
+## Which one is running?
+
+In this order:
+
+1. A word at the beginning of the query: `CYPHER 25 MATCH (n) …`
+2. The default of the database.
+3. For new databases, the setting `db.query.default_language`. The settings file that comes with new versions says Cypher 25. Databases that were upgraded stay with 5.
+
+```cypher
+SHOW DATABASES YIELD name, defaultLanguage;
+ALTER DATABASE shop SET DEFAULT LANGUAGE CYPHER 25;
+```
+
+## From top to bottom
+
+<Viz name="graphdb/next25" />
+
+**FILTER** is a `WHERE` that can stand anywhere:
+
+```cypher
+MATCH (c:Customer)-[:PLACED]->(o)
+WITH c, count(o) AS orders
+FILTER orders > 1
+RETURN c.name, orders
+```
+
+**LET** adds a variable, and keeps all the others. With `WITH`, forgetting one was the most frequent error:
+
+```cypher
+MATCH (p:Product)
+LET tax = p.price * 0.18
+LET total = p.price + tax
+FILTER total > 1000
+RETURN p.name, tax, total
+```
+
+**NEXT** hands the result of one whole query to the next:
+
+```cypher
+MATCH (c:Customer)-[:PLACED]->(o)
+RETURN c, count(o) AS orders
+
+NEXT
+
+MATCH (c)-[:LIVES_IN]->(t)
+RETURN t.name AS city, sum(orders) AS orders
+```
+
+**WHEN** chooses between queries:
+
+```cypher
+MATCH (c:Customer {id: $id})
+RETURN c
+
+NEXT
+
+WHEN c.blocked = true THEN
+  RETURN c.name AS name, 'blocked' AS result
+ELSE
+  RETURN c.name AS name, 'welcome' AS result
+```
+
+## More that's new
+
+**Searching belongs to the language.** For [vector and full-text indexes](/learn/databases/neo4j-indexes) there's a clause, `SEARCH`, in place of procedures:
+
+```cypher
+MATCH (p:Product)
+  SEARCH p IN (
+    VECTOR INDEX product_meaning
+    FOR $question
+    LIMIT 5
+  ) SCORE AS score
+RETURN p.name, score
+```
+
+**Walks** that may use an arrow again: `MATCH REPEATABLE ELEMENTS p = (a)-[:ROAD]->{1,5}(b)`.
+
+**A graph type**: a description of which labels, properties and relationships are allowed, all in one place instead of twenty constraints (Enterprise):
+
+```cypher
+ALTER CURRENT GRAPH TYPE SET {
+  (c:Customer => {id :: INTEGER NOT NULL, name :: STRING NOT NULL}),
+  (o:Order => {id :: INTEGER NOT NULL}),
+  (:Customer)-[:PLACED =>]->(:Order)
+}
+```
+
+**Dynamic labels**: `MATCH (n:$($label))`. Before, people glued text together or needed the library APOC.
+
+**Text with gaps**, since 2026.08: `RETURN s"Hello, {name}!"`.
+
+## What's gone
+
+Some things from Cypher 5 are errors in 25. The ones you're most likely to meet:
+
+- `id(n)` has long been discouraged. Use a key of your own, or `elementId(n)`. Neither should be stored outside, since a number may be given out again after a node is deleted.
+- `CREATE INDEX … OPTIONS {indexProvider: …}`: the provider can't be chosen any more.
+- Some old procedures for creating indexes, for which there are commands now.
+- `db.index.vector.queryNodes` and `db.index.fulltext.queryNodes` still work, but are on the list to go. `SEARCH` replaces them.
+
+## Moving over
+
+1. **Collect** your queries. The query log has them all.
+2. Put `CYPHER 25 EXPLAIN` in front of each, and run it. `EXPLAIN` doesn't carry anything out, it only complains.
+3. Correct what complains. Anything left can keep its `CYPHER 5`.
+4. Change the default of a **copy** of the database, and run your tests.
+5. Then change the real one. It's one command, and one command back.
+
+## And GQL?
+
+The [ISO standard](/learn/databases/graph-kinds) and Cypher share a grandfather, so most of what you've learned is in both. Neo4j adds the standard's words step by step: `FILTER`, `LET`, `NEXT`, `INSERT` (for `CREATE`), `OFFSET` (for `SKIP`), `{1,3}`, `SHORTEST`. If you learn a new spelling, take the one of GQL. It will still be right in ten years, and in other databases.
+
+## Interview questions
+
+<Check q="Why does Neo4j have two versions of Cypher at once?">
+So that a server can be upgraded without breaking old queries. Cypher 5 stays as it is, Cypher 25 may change. Each query or database chooses.
+</Check>
+<Check q="WITH or LET?">
+`LET` to add a variable: all others stay. `WITH` to aggregate, to sort and cut in the middle, or to drop variables on purpose.
+</Check>
+<Check q="How do you check whether old queries work in Cypher 25?">
+Put `CYPHER 25 EXPLAIN` in front. That parses and plans the query without running it. Do it automatically for all queries of the log or the source code.
+</Check>
+
+## Try it yourself
+
+1. Rewrite a query of yours that has three `WITH` using `LET` and `FILTER`. Which one reads better?
+2. Which version does your database use? Find out in two ways.
+3. Write a query with `WHEN` that gives new customers another greeting.

@@ -1,0 +1,137 @@
+---
+title: What people build with graphs
+summary: "Recommendations, fraud rings, permissions, supply chains and knowledge graphs. For each one: the question, the drawing, the query, and where it gets difficult."
+needs: [graph-modelling]
+goals: ["Write a recommendation in three lines", "Find rings of people who share something", "See the same shape behind very different problems"]
+cover: { viz: graphdb/ring, step: 3 }
+graph: shop
+tested: ["FalkorDB"]
+takeaways: ["Recommendation: walk to similar people and back to things. Fraud: look for a way back to the start. Permission: is there a path?", "A graph can always show why. Use that.", "Shared things that everybody has (a call centre's phone, a public Wi-Fi) must be filtered out first."]
+related: [graph-algorithms, neo4j-projects, neo4j-graphrag, system-design/multi-tenancy]
+sources: [["Neo4j: Use cases", "https://neo4j.com/use-cases/"], ["Zanzibar: Google's authorization system (2019)", "https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/"]]
+---
+Five problems that have nothing to do with each other, and five times the same trick: draw it, and the answer is a **path**.
+
+## 1. "Others also bought"
+
+<Viz name="graphdb/recommend" />
+
+```cypher run
+MATCH (me:Customer {name: 'Asha'})-[:PLACED]->()-[:CONTAINS]->(mine:Product)
+WITH me, collect(DISTINCT mine) AS had
+UNWIND had AS thing
+MATCH (thing)<-[:CONTAINS]-()<-[:PLACED]-(other:Customer)
+MATCH (other)-[:PLACED]->()-[:CONTAINS]->(idea:Product)
+WHERE other <> me AND NOT idea IN had
+RETURN idea.name, count(*) AS paths, collect(DISTINCT other.name) AS because_of
+ORDER BY paths DESC, idea.name;
+```
+```text out
+ idea.name       | paths | because_of
+-----------------+-------+------------
+ Pressure cooker | 3     | ["Sara"]
+ Cotton blanket  | 1     | ["John"]
+(2 rows)
+```
+
+The last column is the best thing about it. A trained model says "cooker, 0.83". This says **why**.
+
+**Where it gets hard.** Bestsellers win every time, since everyone has them. So divide by how popular a thing is anyway. And a new customer has no history. Start with what's popular in their city.
+
+## 2. Rings of fraud
+
+<Viz name="graphdb/ring" />
+
+```cypher run
+CREATE (:Person {name: 'Anu'}), (:Person {name: 'Bala'}), (:Person {name: 'Chitra'}), (:Person {name: 'Dev'}),
+       (:Phone {nr: '77'}), (:Phone {nr: '31'}), (:Card {nr: '12'}), (:Flat {nr: '9'});
+UNWIND [['Anu', '77'], ['Bala', '77'], ['Bala', '12'], ['Chitra', '12'], ['Chitra', '9'], ['Anu', '9'], ['Dev', '31']] AS u
+MATCH (p:Person {name: u[0]}) MATCH (x {nr: u[1]})
+CREATE (p)-[:USES]->(x);
+
+MATCH path = (p:Person)-[:USES*4..8]-(p)
+WITH [n IN nodes(path) WHERE n:Person | n.name] AS names, length(path) AS steps
+RETURN names, steps ORDER BY names LIMIT 3;
+```
+```text out
+ names                             | steps
+-----------------------------------+-------
+ ["Anu", "Bala", "Chitra", "Anu"]  | 6
+ ["Anu", "Chitra", "Bala", "Anu"]  | 6
+ ["Bala", "Anu", "Chitra", "Bala"] | 6
+(3 rows)
+```
+
+`(p)-[…]-(p)`: a way that ends where it began. Dev doesn't show up. The same ring comes back once for each person and each direction, so in practice you keep only one of them.
+
+**Where it gets hard.** Families share flats, and students share Wi-Fi. A shared thing is a **hint**. Give points: a shared card weighs more than a shared street. And leave out things that hundreds use.
+
+## 3. "May she?"
+
+<Viz name="graphdb/access" />
+
+Groups in groups, folders in folders. In code this becomes a loop with many small queries. As a graph it's one question: is there a path? Google's system for this, Zanzibar, stores billions of such small relations, and open-source projects such as OpenFGA and SpiceDB follow its idea.
+
+**Where it gets hard.** Every click in the app asks. So the answer must come in a few milliseconds, and be **right**: a permission that was taken away a second ago must not work any more.
+
+## 4. "What stops if this stops?"
+
+A factory lacks a chip. Which products can't be built? Or: this server goes down, which services are affected? Follow the arrows **backwards**, any number of steps.
+
+```cypher run
+UNWIND [['chip', 'board'], ['board', 'radio'], ['board', 'drone'], ['screw', 'drone'], ['radio', 'car'], ['screw', 'car']] AS x
+MERGE (a:Part {name: x[0]}) MERGE (b:Part {name: x[1]}) MERGE (a)-[:PART_OF]->(b);
+
+MATCH p = (:Part {name: 'chip'})-[:PART_OF*]->(x)
+WITH x, min(length(p)) AS steps
+RETURN x.name AS affected, steps ORDER BY steps, affected;
+```
+```text out
+ affected | steps
+----------+-------
+ board    | 1
+ drone    | 2
+ radio    | 2
+ car      | 3
+(4 rows)
+```
+
+**Where it gets hard.** Keeping it up to date. A graph of your servers that's half a year old is worse than none. Fill it automatically.
+
+## 5. What do we know?
+
+A **knowledge graph** connects what lies in many systems: a product, its supplier, the contract, the complaint, the person who dealt with it. It becomes useful again and again in unexpected ways, and lately because a language model that can look something up there invents less. That has [a lesson of its own](/learn/databases/neo4j-graphrag).
+
+**Where it gets hard.** "Pump X", "pump-x" and "PX-200" are the same thing. Finding that out, **entity resolution**, is most of the work.
+
+## The same shape
+
+| Problem | Start | Walk | Answer |
+|---|---|---|---|
+| Recommendation | A person | To things, to people, to things | Things with the most paths |
+| Fraud | A person | Over shared things | A way back to the start |
+| Permission | A person | Over groups and folders | Is there a path? |
+| Supply chain | A part | In one direction, any length | Everything you reach |
+| Knowledge | A text or a thing | One or two steps around it | What else belongs to it |
+
+## When it isn't worth it
+
+<Trade gain={["A new question is a new pattern, not a new table", "Results that explain themselves"]} cost={["One more system, one more language", "For \"others also bought\" on a small shop, one SQL query every night does it", "For permissions with two fixed levels, two joins do it"]} />
+
+## Interview questions
+
+<Check q="How would you recommend products with a graph?">
+From the customer to their products, to other customers with the same products, to their other products. Count the paths, leave out what the customer has, and correct for popularity. Then test against a simple list of bestsellers. It isn't easy to beat.
+</Check>
+<Check q="How do you find a fraud ring?">
+Make shared attributes nodes: phone, card, device, address. Then look for cycles or connected components of suspicious size. Remove attributes shared by very many, weigh the rest, and let a person look at the best hits.
+</Check>
+<Check q="Why is a graph good for explaining?">
+Because the result **is** a path, and a path can be shown and read out. A score from a model can't.
+</Check>
+
+## Try it yourself
+
+1. Change the recommendation so that it only counts orders that were shipped.
+2. In the ring, add a fifth person who shares Dev's phone. Is that a ring?
+3. Which services would stop if your company's login stopped? Draw it, and check your drawing with a colleague.

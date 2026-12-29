@@ -1,0 +1,208 @@
+---
+title: "Two projects with Neo4j"
+summary: "A recommendation service and a fraud check, from the question to the running query: model, data, Cypher, API, speed, and what to do next."
+needs: [cypher-paths, graph-use-cases]
+goals: ["Build a recommendation that can explain itself", "Give every new account a risk with reasons", "Know what's missing before it goes live"]
+cover: { viz: graphdb/recommend, step: 3 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Start with a result by hand, then write the query.", "Return the reason together with the result.", "Correct for things that everybody has."]
+related: [graph-use-cases, graph-modelling, neo4j-apps, postgresql-project]
+sources: [["Neo4j: Getting started, recommendations", "https://neo4j.com/docs/getting-started/appendix/tutorials/guide-build-a-recommendation-engine/"], ["Neo4j: Fraud detection", "https://neo4j.com/use-cases/fraud-detection/"]]
+---
+## Project 1: what might Asha like?
+
+**The task.** An online shop wants "You might like" with a reason. An answer in under 50 ms, new orders count at once, and nothing that she has already.
+
+### By hand first
+
+<Viz name="graphdb/recommend" />
+
+Take the [sample shop](/data/shop.cypher). Asha has bought coffee, tumblers, tea, notebooks and a lamp. Sara shares three of them. So whatever Sara has besides that should win. Remember that, to check the query.
+
+### The first version
+
+```cypher run
+MATCH (me:Customer {name: 'Asha'})-[:PLACED]->()-[:CONTAINS]->(p:Product)
+WITH me, collect(DISTINCT p) AS mine
+UNWIND mine AS shared
+MATCH (shared)<-[:CONTAINS]-()<-[:PLACED]-(other:Customer)
+WHERE other <> me
+WITH mine, other, count(DISTINCT shared) AS common
+MATCH (other)-[:PLACED]->()-[:CONTAINS]->(idea:Product)
+WHERE NOT idea IN mine
+RETURN idea.name AS idea, sum(common) AS score, collect(DISTINCT other.name) AS because
+ORDER BY score DESC;
+```
+```text out
+ idea            | score | because
+-----------------+-------+----------
+ Pressure cooker | 3.0   | ["Sara"]
+ Cotton blanket  | 1.0   | ["John"]
+(2 rows)
+```
+
+As expected: Sara's cooker, since she's the closest.
+
+### Better: who's really alike?
+
+Someone who has bought **everything** shares a lot with everybody. So divide by what both have together, [Jaccard](/learn/databases/graph-algorithms) again. And a thing that everybody buys says little:
+
+```cypher run
+MATCH (me:Customer {name: 'Asha'})-[:PLACED]->()-[:CONTAINS]->(p:Product)
+WITH me, collect(DISTINCT p) AS mine
+MATCH (other:Customer)-[:PLACED]->(o)-[:CONTAINS]->(q:Product)
+WHERE other <> me AND o.status <> 'cancelled'
+WITH mine, other, collect(DISTINCT q) AS theirs
+WITH mine, other, theirs, size([x IN theirs WHERE x IN mine]) AS common
+WHERE common > 0
+WITH mine, other, theirs, 1.0 * common / (size(mine) + size(theirs) - common) AS alike
+UNWIND theirs AS idea
+WITH mine, other, alike, idea WHERE NOT idea IN mine
+MATCH (idea)<-[:CONTAINS]-()<-[:PLACED]-(buyer)
+WITH idea, alike, other, count(DISTINCT buyer) AS buyers
+RETURN idea.name AS idea, round(1000 * sum(alike / buyers)) / 1000 AS score, collect(other.name + ' (' + toString(round(100 * alike)) + '% alike)') AS because
+ORDER BY score DESC;
+```
+```text out
+ idea            | score | because
+-----------------+-------+------------------------
+ Pressure cooker | 0.25  | ["Sara (50.0% alike)"]
+ Cotton blanket  | 0.167 | ["John (17.0% alike)"]
+(2 rows)
+```
+
+Now it also says how much alike they are. Meera isn't asked any more, because her only order was cancelled.
+
+### If there's nothing in common
+
+A new customer has no history. Don't leave the box empty: take what's popular in the same city, then what's popular at all.
+
+```cypher run
+MATCH (me:Customer {name: 'Vikram'})-[:KNOWS]-(friend)-[:PLACED]->()-[:CONTAINS]->(p:Product)
+RETURN p.name AS idea, count(DISTINCT friend) AS friends, collect(DISTINCT friend.name) AS because
+ORDER BY friends DESC, idea LIMIT 3;
+```
+```text out
+ idea           | friends | because
+----------------+---------+----------
+ Cotton blanket | 1       | ["John"]
+ Filter coffee  | 1       | ["Sara"]
+ Masala tea     | 1       | ["John"]
+(3 rows)
+```
+
+Friends are even better. That's what a graph is for: the same data, another way through it.
+
+### The service
+
+```py
+@app.get("/customers/{id}/recommendations")
+def recommendations(id: int):
+    for query in (BY_TASTE, BY_FRIENDS, BY_CITY, BESTSELLERS):       # until there are enough
+        records, _, _ = driver.execute_query(query, id=id, database_="shop", routing_=RoutingControl.READ)
+        if len(records) >= 3:
+            return [r.data() for r in records]
+    return []
+```
+
+**Speed.** A constraint on `Customer.id` for the entrance. Then look at `PROFILE`: the product that everybody has is a [crowded node](/learn/databases/neo4j-performance). Leave out products with more than, say, 5,000 buyers, since they don't distinguish anyone.
+
+**Is it any good?** Hide each customer's last order, let the service guess, count the hits. Compare with "simply the bestsellers". And then a test with real visitors.
+
+## Project 2: does this account belong to a ring?
+
+**The task.** Every new account gets a risk from 0 to 100 within 200 ms, with **reasons** that a person can check.
+
+### The data
+
+<Viz name="graphdb/ring" />
+
+```cypher run
+UNWIND [
+  {id: 1, name: 'Anu',    phone: '77', card: '11', device: 'd1', blocked: false},
+  {id: 2, name: 'Bala',   phone: '77', card: '12', device: 'd2', blocked: true},
+  {id: 3, name: 'Chitra', phone: '78', card: '12', device: 'd3', blocked: false},
+  {id: 4, name: 'Dev',    phone: '31', card: '40', device: 'wifi', blocked: false},
+  {id: 5, name: 'Esha',   phone: '32', card: '41', device: 'wifi', blocked: true},
+  {id: 6, name: 'New',    phone: '78', card: '99', device: 'wifi', blocked: false}
+] AS r
+CREATE (a:Account {id: r.id, name: r.name, blocked: r.blocked})
+MERGE (p:Phone {nr: r.phone}) MERGE (c:Card {nr: r.card}) MERGE (d:Device {nr: r.device})
+CREATE (a)-[:USES]->(p), (a)-[:USES]->(c), (a)-[:USES]->(d);
+```
+```text out
+Nodes created: 19, Relationships created: 18, Properties set: 31, Labels added: 4
+```
+
+The new account has the phone of Chitra, whose card belongs to Bala, who is blocked. And it uses the Wi-Fi of a café, as Esha does, who's blocked too. Which one is worse?
+
+### How far to the next blocked one?
+
+```cypher run
+MATCH path = (n:Account {name: 'New'})-[:USES*2..4]-(bad:Account {blocked: true})
+RETURN bad.name AS blocked, length(path) / 2 AS steps,
+       [x IN nodes(path) | coalesce(x.name, labels(x)[0] + ' ' + x.nr)] AS way
+ORDER BY steps;
+```
+```text out
+ blocked | steps | way
+---------+-------+--------------------------------------------------
+ Esha    | 1     | ["New", "Device wifi", "Esha"]
+ Bala    | 2     | ["New", "Phone 78", "Chitra", "Card 12", "Bala"]
+(2 rows)
+```
+
+### Points
+
+A shared card weighs more than a shared phone, and a device that **many** use weighs nearly nothing. So divide by the number of its users:
+
+```cypher run
+MATCH path = (n:Account {name: 'New'})-[:USES*2..4]-(bad:Account {blocked: true})
+WITH bad, path, [x IN nodes(path) WHERE NOT x:Account] AS shared
+UNWIND shared AS s
+MATCH (s)<-[:USES]-(u)
+WITH bad, path, s, count(u) AS users
+WITH bad, path, collect(CASE WHEN s:Card THEN 0.9 WHEN s:Phone THEN 0.7 ELSE 0.3 END * 2.0 / users) AS weights
+WITH bad, reduce(w = 1.0, x IN weights | w * x) AS risk
+RETURN bad.name AS blocked, round(100 * risk) AS points ORDER BY points DESC;
+```
+```text out
+ blocked | points
+---------+--------
+ Bala    | 63.0
+ Esha    | 20.0
+(2 rows)
+```
+
+The way over phone and card, although longer, counts much more than the café. That's what we wanted.
+
+### In real life
+
+1. **Clean first.** `+91 98…`, `098…`: the same number, written in two ways. Bring it into one form before it becomes a node.
+2. **A list of harmless things**: call centres, big companies' networks, the test card.
+3. **Never block automatically** at a middling score. Ask for another proof, or show it to a person, with the path as a picture.
+4. **Learn from the results.** Was it really fraud? Write that back, and adjust the weights.
+5. **Rights.** This graph says a lot about people. Only a few may see it, and data goes when it's no longer needed.
+
+## What next?
+
+- The recommendation: [communities](/learn/databases/neo4j-data-science) computed every night.
+- The fraud check: rings with `(a)-[:USES*4..8]-(a)`, as in [the examples](/learn/databases/graph-use-cases).
+- Both: a test with a graph as large as the real one. Six customers are always quick.
+
+## Interview questions
+
+<Check q="How do you stop bestsellers from winning every recommendation?">
+Divide by how many people bought a product, or leave out the most popular ones. Something that everybody has says nothing about a person's taste.
+</Check>
+<Check q="Why show the path with the risk?">
+So that a person can judge it and the customer can object. "They share a card with a blocked account" can be checked. "Risk 0.87" can't.
+</Check>
+
+## Try it yourself
+
+1. Give orders of the last 30 days double weight in the recommendation.
+2. Add 50 accounts to the Wi-Fi. What happens to the points?
+3. Write the query for "customers in the same city" for the case that there are no friends either.

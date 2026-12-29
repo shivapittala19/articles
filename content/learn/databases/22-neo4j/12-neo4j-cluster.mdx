@@ -1,0 +1,117 @@
+---
+title: "Neo4j: cluster and scaling"
+summary: "Several servers for the same graph: who may write, what happens when one dies, how you read what you've just written, and how far it goes."
+needs: [neo4j-transactions]
+goals: ["Explain primaries, secondaries and majority", "Use bookmarks", "Say where Neo4j's limits are"]
+cover: { viz: graphdb/bookmark, step: 4 }
+checked: 2026-12-30
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Three primaries survive the loss of one. Five survive two.", "Secondaries add reading power, not writing power.", "A bookmark says: not older than this. Drivers send it by themselves within a session."]
+related: [postgresql-replication, mysql-replication, system-design/raft, system-design/replication, system-design/sharding]
+sources: [["Neo4j Operations Manual: Clustering", "https://neo4j.com/docs/operations-manual/current/clustering/introduction/"], ["Neo4j Operations Manual: Leadership, routing and load balancing", "https://neo4j.com/docs/operations-manual/current/clustering/internals/"], ["Neo4j Operations Manual: Causal consistency", "https://neo4j.com/docs/operations-manual/current/clustering/introduction/"]]
+---
+One server is enough for surprisingly much. A cluster is for two other reasons: it goes on when a machine dies, and it answers more readers. It needs the Enterprise Edition or Aura.
+
+## Two kinds of copies
+
+| | Primary | Secondary |
+|---|---|---|
+| Votes on writes | Yes | No |
+| May become the leader | Yes | No |
+| How it's kept up to date | Before the commit counts | A moment later |
+| How many | 1, 3 or 5 | As many as you need |
+
+It's decided **for each database**. A server can hold a primary of one and a secondary of another.
+
+```cypher
+CREATE DATABASE shop TOPOLOGY 3 PRIMARIES 2 SECONDARIES;
+SHOW DATABASE shop YIELD name, address, role, writer, currentStatus;
+ALTER DATABASE shop SET TOPOLOGY 3 PRIMARIES 4 SECONDARIES;
+```
+
+## A write needs a majority
+
+One of the primaries is the **leader**, elected with the [Raft](/learn/system-design/raft) method. Every write goes to it. It counts as soon as more than half of the primaries have it in their log.
+
+To survive F failures you need 2F + 1 primaries:
+
+| Primaries | Majority | May fail |
+|---|---|---|
+| 1 | 1 | 0 |
+| 3 | 2 | 1 |
+| 5 | 3 | 2 |
+
+Two or four are no better than one or three, only slower. And if the majority is gone, the database becomes **read-only**. That's on purpose: otherwise two halves could go on with two truths.
+
+<Viz name="servers/group" />
+
+(The picture shows MySQL's cluster. The voting is the same.)
+
+## Reading what you've written
+
+<Viz name="graphdb/bookmark" />
+
+This is called **causal consistency**: nobody sees an effect before its cause. Within one session the driver does it for you. Between two programs, hand the bookmark on, for example in the message that one sends to the other:
+
+```py
+with driver.session() as a:
+    a.execute_write(add_friend, 1, 2)
+    marks = a.last_bookmarks()
+
+with driver.session(bookmarks=marks) as b:      # perhaps in another program
+    friends = b.execute_read(get_friends, 1)
+```
+
+## The driver finds the way
+
+<Viz name="graphdb/routing" />
+
+`neo4j://` asks for the way, `bolt://` speaks with exactly this one server. In a cluster, always use the first.
+
+## When a server dies
+
+1. The others notice that the leader is silent. After some seconds, they elect a new one.
+2. Drivers get an error for open transactions, fetch the new routes and repeat.
+3. You repair the server or put a new one in: `ENABLE SERVER`, then `REALLOCATE DATABASES`.
+4. To take one out properly: `DEALLOCATE DATABASES FROM SERVER 'name'`, wait, then `DROP SERVER 'name'`.
+
+If more servers are lost than you planned for, it needs a person: restore from a backup, or recreate the database from the copy that's furthest ahead. Practise that **before**.
+
+Put the three primaries into three [zones](/learn/cloud/regions-and-zones) of **one** region. If they're spread over continents, every write waits for the slowest line. For other regions, use secondaries.
+
+## How far does it go?
+
+| You lack | Do |
+|---|---|
+| Speed for one query | [Look at the plan](/learn/databases/neo4j-performance). Then more memory |
+| Readers | Secondaries |
+| Writers | A larger leader. Batches instead of single writes. Several databases |
+| Room for relationships | A larger machine. Store less on the arrows |
+| Room for properties | **Infinigraph**, an offer of its own since the end of 2025: the connections stay together on each server, the properties are spread over shards |
+
+**Composite databases** ask several databases in one query: `USE graph.byName('eu') MATCH …`. There are no relationships between them, only common keys. Good for "one graph per region" or "per year".
+
+<Note kind="trap" title="Splitting a graph">
+Customers in one database, products in another? Then every purchase crosses the border. Split where hardly any path crosses: by customer company, by country, by year.
+</Note>
+
+## Interview questions
+
+<Check q="How many primaries do you take, and why?">
+Three for most cases: one may fail. Five if one must be able to fail **during** maintenance on another. More primaries make each write slower.
+</Check>
+<Check q="What's a bookmark?">
+A mark for the last transaction you've seen. A server that gets it waits until it has caught up to that point, and only then answers. So you can read your own writes even from a secondary.
+</Check>
+<Check q="Does a cluster make writing faster?">
+No, a bit slower, since a majority has to confirm. All writes of a database go through one leader.
+</Check>
+<Check q="Why is it difficult to shard a graph?">
+Since there's nearly always a path across the border, and each crossing costs a trip over the network. Neo4j's way out is to keep the structure whole and spread only the properties.
+</Check>
+
+## Try it yourself
+
+1. Five primaries, two fail, then a third. What still works?
+2. Where in your app does somebody read directly after writing? Would it need a bookmark?
+3. Draw a cluster over three zones, with one more region for readers.

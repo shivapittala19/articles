@@ -2,8 +2,13 @@
 title: "{{title}}"
 summary: "One sentence that says what the reader will be able to do."
 draft: true
+goals: ["What the reader can do afterwards"]
+cover: { viz: search/binary, step: 3 }      # the animation of this lesson
+takeaways: ["The one thing to remember"]
 # needs: [slug-of-a-lesson-to-read-first]
-# cover: { viz: search/binary, step: 3 }
+# related: [another-lesson, system-design/cache-patterns]
+# sources: [["Official documentation", "https://..."]]
+# tested: ["PostgreSQL 19.0"]
 # problems:
 #   - title: "Two Sum"
 #     url: https://leetcode.com/problems/two-sum/
@@ -14,23 +19,29 @@ Open with the problem this idea solves, in everyday words.
 
 ## How it works
 
-Explain it. Then show it.
+Every lesson needs an animation of its main idea. `npm run check` insists on it.
+
+<Viz name="search/binary" />
 
 ```python
 def example():
     return "code gets a Copy button by itself"
 ```
 
-<Note kind="trap">
+<Note kind="trap" title="What goes wrong">
 The mistake people usually make.
 </Note>
 
-## When to reach for it
+## When to use it, and when not
 
-- The clue in the question that points here.
+<Fit yes={["The clue that points here"]} no={["When something simpler is enough"]} />
 
-## Check yourself
+## Interview questions
 
 <Check q="A question to answer before opening it.">
 The answer.
 </Check>
+
+## Try it yourself
+
+1. Something small to do.

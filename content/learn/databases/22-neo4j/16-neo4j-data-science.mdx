@@ -1,0 +1,133 @@
+---
+title: "Neo4j Graph Data Science"
+summary: "Run PageRank, communities and similarity on your own graph: copy a part into memory, compute, write back. With the four modes and what it costs."
+needs: [graph-algorithms, neo4j-performance]
+goals: ["Make a projection and run an algorithm on it", "Choose between stream, stats, mutate and write", "Estimate the memory before you start"]
+cover: { viz: graphdb/projection, step: 2 }
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Project, run, write, drop.", "Ask for the estimate first. The copy lives in the heap.", "The question decides which nodes and arrows go in. That's most of the work."]
+related: [graph-algorithms, graph-use-cases, neo4j-graphrag, dsa/shortest-paths]
+sources: [["Neo4j Graph Data Science manual", "https://neo4j.com/docs/graph-data-science/current/"], ["GDS: Graph projection", "https://neo4j.com/docs/graph-data-science/current/management-ops/graph-creation/graph-project/"], ["GDS: Python client", "https://neo4j.com/docs/graph-data-science-client/current/"]]
+---
+[Graph algorithms](/learn/databases/graph-algorithms) look at the whole graph many times over. In Cypher that would take hours. The library **Graph Data Science**, GDS for short, does it in memory, in parallel.
+
+## Four steps
+
+<Viz name="graphdb/projection" />
+
+**0. Install.** With Docker: `NEO4J_PLUGINS='["graph-data-science"]'`. The free version uses at most 4 processor cores. For Aura there's a separate offer with sessions of its own.
+
+**1. Project** what you need:
+
+```cypher
+MATCH (a:Customer)-[k:KNOWS]->(b:Customer)
+RETURN gds.graph.project('friends', a, b,
+  {relationshipProperties: k {.since}},
+  {undirectedRelationshipTypes: ['*']}) AS g
+```
+
+This is Cypher, so the arrows needn't exist in the database. *Customers who bought the same thing*, with the number of things in common as a weight:
+
+```cypher
+MATCH (a:Customer)-[:PLACED]->()-[:CONTAINS]->(p:Product)
+MATCH (p)<-[:CONTAINS]-()<-[:PLACED]-(b:Customer)
+WHERE a.id < b.id
+WITH a, b, count(DISTINCT p) AS common
+RETURN gds.graph.project('alike', a, b, {relationshipProperties: {common: common}}, {undirectedRelationshipTypes: ['*']}) AS g
+```
+
+**2. How much memory?** Before each large run:
+
+```cypher
+CALL gds.pageRank.write.estimate('friends', {writeProperty: 'rank'})
+YIELD requiredMemory, nodeCount, relationshipCount
+```
+
+**3. Run it.** Every algorithm has the same four modes:
+
+| Mode | What happens with the result | For |
+|---|---|---|
+| `stream` | You get rows | Looking, small results |
+| `stats` | Only a summary | "How many groups are there?" |
+| `mutate` | Stored in the copy | The input for the next algorithm |
+| `write` | Stored in the database | Using it in queries |
+
+```cypher
+CALL gds.pageRank.stream('friends')
+YIELD nodeId, score
+RETURN gds.util.asNode(nodeId).name AS name, round(score, 3) AS score
+ORDER BY score DESC LIMIT 10
+```
+
+```cypher
+CALL gds.leiden.write('friends', {writeProperty: 'community'})
+YIELD communityCount, modularity
+```
+
+**4. Drop** the copy: `CALL gds.graph.drop('friends')`. `gds.graph.list()` shows what's still there.
+
+## Which procedure?
+
+| The question | Procedure |
+|---|---|
+| Who's important? | `gds.pageRank`, `gds.degree`, `gds.betweenness` |
+| Which islands are there? | `gds.wcc` |
+| Which groups? | `gds.leiden`, `gds.louvain`, `gds.labelPropagation` |
+| Who's alike? | `gds.nodeSimilarity`, `gds.knn` |
+| The cheapest way? | `gds.shortestPath.dijkstra`, `gds.shortestPath.astar` |
+| The three cheapest ways? | `gds.shortestPath.yens` |
+| Connect all as cheaply as possible | `gds.spanningTree` |
+| Numbers for a machine-learning model | `gds.fastRP`, `gds.node2vec` |
+
+## An example from start to end
+
+*Which customers belong together, and what does each group like?*
+
+1. Project `alike`, as above.
+2. `gds.wcc.stats` first. One big island and some small ones? Fine. A thousand tiny ones? Then there isn't enough in common, and a group means nothing.
+3. `gds.leiden.write` with `relationshipWeightProperty: 'common'`.
+4. Ask in normal Cypher:
+
+```cypher
+MATCH (c:Customer)-[:PLACED]->()-[:CONTAINS]->(p)
+WHERE c.community IS NOT NULL
+WITH c.community AS community, p.name AS product, count(DISTINCT c) AS buyers
+ORDER BY buyers DESC
+RETURN community, collect(product)[..3] AS favourites, max(buyers) AS size
+ORDER BY size DESC
+```
+
+5. **Look at the groups.** Do they make sense to somebody who knows the customers? If not, change what goes in, not the algorithm.
+
+## Embeddings
+
+`fastRP` gives every node a list of numbers that describes its **surroundings**. Nodes in similar places get similar numbers. With that you can feed a normal model: "will this customer leave?", "is this account a fake?" The graph becomes a column in a table.
+
+## Traps
+
+<Note kind="trap" title="The copy is a photo">
+New friendships after the projection don't exist for the algorithm. For results every night: project, compute, write, drop, in one job.
+</Note>
+
+- **On the live server.** The copy lives in the heap, and the computing takes all cores. Better a secondary, or a server just for that.
+- **The direction.** PageRank wants a direction, communities usually don't. Wrong direction, nonsense result, no error.
+- **Everything projected.** Customers, products and cities together in one PageRank: what would the number mean?
+- **`write` with ten million nodes** is a big change in the database. Do it when it's quiet.
+
+## Interview questions
+
+<Check q="Why does GDS copy the graph first?">
+An algorithm goes over all nodes many times. In a compact form in memory, only with what's needed, that's many times faster, and it doesn't disturb the running transactions.
+</Check>
+<Check q="What's the difference between mutate and write?">
+`mutate` stores the result in the copy in memory, for a following algorithm. `write` stores it in the database.
+</Check>
+<Check q="How do you check whether communities are any good?">
+Look at the modularity and at the sizes, and above all show some groups to someone who knows the data. And repeat with slightly different settings: if the groups change completely, they weren't real.
+</Check>
+
+## Try it yourself
+
+1. Project the friends and run `gds.betweenness.stream`. Whom would you miss most?
+2. Estimate the memory for a graph of 50 million nodes and 500 million relationships: `gds.graph.project.estimate('*', '*', {nodeCount: 50000000, relationshipCount: 500000000})`.
+3. What would you have to project to find products that are bought together?

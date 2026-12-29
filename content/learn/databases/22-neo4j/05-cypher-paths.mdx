@@ -1,0 +1,214 @@
+---
+title: "Cypher: paths"
+summary: "Any number of steps, the shortest way, the cheapest way, and patterns that repeat. This is what a graph database is for."
+needs: [cypher-queries]
+goals: ["Search over any number of steps, with a limit", "Find the shortest way, and all shortest ways", "Write conditions for every step of a path"]
+cover: { viz: graphdb/farther, step: 3 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["`-[:KNOWS]-{1,3}` repeats a step. Always give an upper limit.", "Within one `MATCH`, no relationship is walked twice.", "`SHORTEST 1` finds one shortest path, `ALL SHORTEST` all of the same length."]
+related: [graph-algorithms, neo4j-performance, dsa/shortest-paths, dsa/graph-traversal]
+sources: [["Cypher Manual: Variable-length patterns", "https://neo4j.com/docs/cypher-manual/current/patterns/variable-length-patterns/"], ["Cypher Manual: Shortest paths", "https://neo4j.com/docs/cypher-manual/current/patterns/shortest-paths/"], ["Cypher Manual: Match modes", "https://neo4j.com/docs/cypher-manual/current/patterns/match-modes/"]]
+---
+Until now every pattern had a fixed length. The interesting questions don't: *is there **any** way from here to there?*
+
+## Any number of steps
+
+<Viz name="graphdb/farther" />
+
+The same thing in two ways of writing. The new one follows the GQL standard, the old one is what you'll find in most examples on the web.
+
+| | New | Old |
+|---|---|---|
+| 1 to 3 steps | `-[:KNOWS]-{1,3}` | `-[:KNOWS*1..3]-` |
+| Exactly 2 | `-[:KNOWS]-{2}` | `-[:KNOWS*2]-` |
+| 1 or more | `-[:KNOWS]-+` | `-[:KNOWS*]-` |
+| 0 or more | `-[:KNOWS]-*` | `-[:KNOWS*0..]-` |
+
+```cypher run
+MATCH p = (:Customer {name: 'Asha'})-[:KNOWS*1..2]-(x)
+RETURN x.name, length(p) AS steps, [n IN nodes(p) | n.name] AS way
+ORDER BY steps, x.name;
+```
+```text out
+ x.name | steps | way
+--------+-------+----------------------------
+ Ravi   | 1     | ["Asha", "Ravi"]
+ Sara   | 1     | ["Asha", "Sara"]
+ Meera  | 2     | ["Asha", "Ravi", "Meera"]
+ Vikram | 2     | ["Asha", "Sara", "Vikram"]
+(4 rows)
+```
+
+The path itself has a name here, `p`. `length(p)` are its steps, `nodes(p)` and `relationships(p)` its parts.
+
+"Zero or more" is more useful than it looks. *Everything in this folder, and the folder itself*: `(f:Folder {id: 1})<-[:IN]-*(x)`.
+
+<Note kind="trap" title="Without an upper limit">
+`-[:KNOWS]-+` on a social network with 50 friends each: 50, 2,500, 125,000, 6 million… It never comes back. Write `{1,4}`. If you truly don't know the length, you probably want the **shortest** path.
+</Note>
+
+## No relationship twice
+
+An important rule, and a surprise for many. *Who lives in the same city as Asha?*
+
+```cypher run unique
+MATCH (a:Customer {name: 'Asha'})-[:LIVES_IN]->(t)<-[:LIVES_IN]-(other)
+WHERE other <> a
+RETURN other.name;
+```
+```text out
+ other.name
+------------
+ Sara
+(1 row)
+```
+
+In Neo4j, `WHERE other <> a` isn't even needed. **Within one `MATCH`, a relationship is used at most once**, so the way can't go back over the same arrow. That's also why paths of any length end at some point: the arrows run out.
+
+It can hide results, though. *Who bought something together with coffee, in any order, including the same one?* If the pattern has to pass the same `PLACED` twice, Neo4j won't find it. Split it into two `MATCH`, because the rule holds for each one separately:
+
+```cypher run
+MATCH (:Product {name: 'Filter coffee'})<-[:CONTAINS]-()<-[:PLACED]-(c:Customer)
+MATCH (c)-[:PLACED]->()-[:CONTAINS]->(p:Product)
+WHERE p.name <> 'Filter coffee'
+RETURN p.name, count(DISTINCT c) AS customers ORDER BY customers DESC, p.name;
+```
+```text out
+ p.name          | customers
+-----------------+-----------
+ Notebook        | 2
+ Steel tumbler   | 2
+ Desk lamp       | 1
+ Masala tea      | 1
+ Pressure cooker | 1
+(5 rows)
+```
+
+Since Cypher 25 you can also switch the rule off: `MATCH REPEATABLE ELEMENTS …`. Then you must give an upper limit.
+
+## The shortest way
+
+<Viz name="graphdb/meet" />
+
+```cypher
+MATCH p = SHORTEST 1 (a:Customer {name: 'Asha'})-[:KNOWS]-+(b:Customer {name: 'John'})
+RETURN [n IN nodes(p) | n.name] AS way, length(p) AS steps
+```
+
+| | You get |
+|---|---|
+| `SHORTEST 1` | One of the shortest |
+| `ALL SHORTEST` | All that are equally short |
+| `SHORTEST 3` | The three shortest, also longer ones |
+| `SHORTEST 2 GROUPS` | All of the shortest and all of the second shortest length |
+| `ANY` | Some path. "Is there one at all?" |
+
+The older function, which I could run:
+
+```cypher run 5
+MATCH (a:Customer {name: 'Asha'}), (b:Customer {name: 'John'})
+WITH shortestPath((a)-[:KNOWS*..10]->(b)) AS p
+RETURN [n IN nodes(p) | n.name] AS way, length(p) AS steps;
+```
+```text out
+ way                               | steps
+-----------------------------------+-------
+ ["Asha", "Ravi", "Meera", "John"] | 3
+(1 row)
+```
+
+Both ends should be **one** node each, found by an index. "The shortest path between any two" is a job for an [algorithm](/learn/databases/graph-algorithms).
+
+## Conditions for every step
+
+What if only certain arrows count? *From Asha to anyone, but only over friendships since 2020:*
+
+```cypher run
+MATCH p = (:Customer {name: 'Asha'})-[:KNOWS*1..4]-(x)
+WHERE all(k IN relationships(p) WHERE k.since >= 2020)
+RETURN x.name, [k IN relationships(p) | k.since] AS years ORDER BY length(p), x.name;
+```
+```text out
+ x.name | years
+--------+--------------------------
+ Sara   | [2022]
+ Vikram | [2022, 2024]
+ John   | [2022, 2024, 2023]
+ Meera  | [2022, 2024, 2023, 2020]
+(4 rows)
+```
+
+This finds all paths first and filters them afterwards. In the new form the condition stands **inside** the repeated part, so a wrong branch is cut off at once:
+
+```cypher
+MATCH (:Customer {name: 'Asha'}) (()-[k:KNOWS WHERE k.since >= 2020]-()){1,4} (x)
+RETURN x.name, [r IN k | r.since] AS years
+```
+
+The round brackets around a whole piece mean: **repeat all of this**. So you can repeat more than one arrow. *Customers who are connected through things they both bought, over up to three persons:*
+
+```cypher
+MATCH (a:Customer {name: 'Asha'})
+      ((:Customer)-[:PLACED]->()-[:CONTAINS]->(p:Product)<-[:CONTAINS]-()<-[:PLACED]-(:Customer)){1,3}
+      (b:Customer)
+RETURN DISTINCT b.name, [x IN p | x.name] AS through LIMIT 10
+```
+
+Within the repeated piece, a name like `k` or `p` stands for a **list** afterwards: one entry for each round.
+
+## The cheapest way
+
+The shortest way has the fewest steps. With roads you want the fewest **kilometres**. For a small graph, add them up:
+
+```cypher run
+UNWIND [['Kochi', 'Madurai', 270], ['Madurai', 'Chennai', 460], ['Kochi', 'Bengaluru', 550], ['Bengaluru', 'Chennai', 350], ['Kochi', 'Coimbatore', 190], ['Coimbatore', 'Bengaluru', 360]] AS r
+MERGE (a:Town {name: r[0]}) MERGE (b:Town {name: r[1]}) MERGE (a)-[:ROAD {km: r[2]}]->(b);
+
+MATCH p = (:Town {name: 'Kochi'})-[:ROAD*1..5]->(:Town {name: 'Chennai'})
+RETURN [n IN nodes(p) | n.name] AS way, length(p) AS steps, reduce(km = 0, r IN relationships(p) | km + r.km) AS km
+ORDER BY km;
+```
+```text out
+ way                                             | steps | km
+-------------------------------------------------+-------+-----
+ ["Kochi", "Madurai", "Chennai"]                 | 2     | 730
+ ["Kochi", "Bengaluru", "Chennai"]               | 2     | 900
+ ["Kochi", "Coimbatore", "Bengaluru", "Chennai"] | 3     | 900
+(3 rows)
+```
+
+Two ways have two steps, and the one with the fewest kilometres wins. This tries **every** path, so only for small graphs. For real maps, use [Dijkstra](/learn/dsa/shortest-paths) or A* from the [algorithms library](/learn/databases/neo4j-data-science): `gds.shortestPath.dijkstra.stream(…)`.
+
+## Which one do I need?
+
+| The question | Use |
+|---|---|
+| Fixed steps | A normal pattern |
+| Up to n steps | `{1,n}` with `DISTINCT` |
+| Is there any connection? | `ANY` or `SHORTEST 1` |
+| How exactly are they connected? | `ALL SHORTEST` |
+| Cheapest by weight | Dijkstra in GDS |
+| Everything that's reachable, in a huge graph | Components in GDS |
+
+## Interview questions
+
+<Check q="What does -[:KNOWS]-{1,3} mean?">
+One to three `KNOWS` relationships in a row, in any direction. The older way of writing it is `-[:KNOWS*1..3]-`.
+</Check>
+<Check q="Why doesn't Neo4j walk in circles for ever?">
+Because within one `MATCH`, a relationship may be used only once. A path can come back to a node, but not over the same arrow. Still, the number of paths grows exponentially, so give a limit.
+</Check>
+<Check q="Shortest path or Dijkstra?">
+Shortest path counts steps. Dijkstra adds up weights, such as kilometres or costs. If all weights are the same, it's the same thing.
+</Check>
+<Check q="Why is a condition within the pattern faster than afterwards?">
+Within, a branch that doesn't fit is given up at once. Afterwards, all of its continuations have already been computed. With each step that's many times more.
+</Check>
+
+## Try it yourself
+
+1. All ways from Asha to Vikram. How many are there, and why?
+2. Tom's boss's boss: once with a fixed pattern, once with `*2`.
+3. Add a road from Madurai to Bengaluru with 435 km. Guess first whether the best way changes.

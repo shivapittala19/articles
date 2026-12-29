@@ -1,0 +1,113 @@
+---
+title: "Property graphs, RDF, and the databases to choose from"
+summary: "Two families of graphs, the languages Cypher, GQL, Gremlin and SPARQL side by side, and an honest look at Neo4j, Neptune, Memgraph, JanusGraph and the rest."
+needs: [graph-databases]
+goals: ["Tell a property graph from RDF", "Read one question in five languages", "Make a short list of databases for your case"]
+cover: { viz: graphdb/twoModels, step: 2 }
+tested: ["PostgreSQL 19.0"]
+untested: "Gremlin, SPARQL and SQL/PGQ are shown to compare, and weren't run"
+checked: 2026-12-30
+takeaways: ["Property graphs are for applications. RDF is for knowledge that many organisations share.", "GQL, the ISO standard since 2024, grew out of Cypher. Learn Cypher, and you know most of it.", "Try what you already have first: PostgreSQL goes a long way."]
+related: [kinds-of-databases, postgresql]
+sources: [["ISO/IEC 39075:2024, GQL", "https://www.iso.org/standard/76120.html"], ["W3C: RDF 1.2 Concepts", "https://www.w3.org/TR/rdf12-concepts/"], ["W3C: SPARQL 1.1", "https://www.w3.org/TR/sparql11-query/"], ["Apache TinkerPop: Gremlin", "https://tinkerpop.apache.org/docs/current/reference/"], ["Neo4j: GQL conformance", "https://neo4j.com/docs/cypher-manual/current/appendix/gql-conformance/"]]
+---
+"Graph database" means two rather different things. If you know which one somebody is talking about, half of the confusion is gone.
+
+## Two families
+
+<Viz name="graphdb/twoModels" />
+
+| | Property graph | RDF |
+|---|---|---|
+| Smallest piece | Node or relationship, with properties | A triple: subject, predicate, object |
+| Names | Whatever you like | Web addresses, the same for everybody |
+| Structure | Labels, optional constraints | Vocabularies and ontologies (RDFS, OWL, SHACL) |
+| New knowledge by logic | No | Yes: "a cat is an animal, Tom is a cat, so…" |
+| Language | Cypher, GQL, Gremlin | SPARQL |
+| Home | Apps: recommendations, fraud, permissions | Knowledge that's shared: medicine, libraries, Wikidata |
+
+For an app, take a property graph. If you exchange facts with others, or want conclusions drawn by rules, look at RDF.
+
+## One question, five languages
+
+*"Friends of Asha's friends who live in Bengaluru."*
+
+**Cypher** draws it:
+
+```cypher
+MATCH (:Person {name: 'Asha'})-[:KNOWS]->()-[:KNOWS]->(f)-[:LIVES_IN]->(:City {name: 'Bengaluru'})
+RETURN DISTINCT f.name
+```
+
+**GQL** is the ISO standard, published in 2024, the first new database language from ISO since SQL. It took its look from Cypher, so the query above is almost the same in GQL. Neo4j moves closer to it with each version.
+
+**Gremlin** walks, step by step, like a chain of method calls:
+
+```text
+g.V().has('Person','name','Asha').out('KNOWS').out('KNOWS')
+ .where(out('LIVES_IN').has('name','Bengaluru')).dedup().values('name')
+```
+
+**SPARQL** lists triples with gaps in them:
+
+```text
+SELECT DISTINCT ?name WHERE {
+  ?a ex:name "Asha" ; ex:knows/ex:knows ?f .
+  ?f ex:livesIn ex:Bengaluru ; ex:name ?name .
+}
+```
+
+**SQL/PGQ** is a part of the SQL standard since 2023. It puts a graph **view** over ordinary tables, and patterns into `FROM`:
+
+```text
+SELECT * FROM GRAPH_TABLE (shop
+  MATCH (a IS person WHERE a.name = 'Asha')-[IS knows]->()-[IS knows]->(f IS person)
+  COLUMNS (f.name))
+```
+
+Oracle and DuckDB (as an extension) can do this. PostgreSQL can't yet. I tried it on version 19:
+
+```sql pg error
+CREATE PROPERTY GRAPH shop VERTEX TABLES (person);
+```
+```text out
+ERROR:  syntax error at or near "PROPERTY"
+LINE 1: CREATE PROPERTY GRAPH shop VERTEX TABLES (person);
+               ^
+```
+
+## Which database?
+
+<Fit yes={["**Neo4j**: the most mature, the best tools and documentation, everything in this course applies", "**Memgraph**: in memory, speaks Cypher, good for streams of events", "**Amazon Neptune**: managed on AWS, speaks openCypher, Gremlin and SPARQL", "**JanusGraph**: open source, Gremlin, spreads over Cassandra or HBase, for really huge graphs", "**FalkorDB**: small and fast, on top of Redis, Cypher. The examples on these pages ran on it"]} no={["**ArangoDB, SurrealDB**: documents and graph in one. Practical if you need both, and not the deepest at either", "**TigerGraph**: heavy analysis over many machines, its own language GSQL", "**Kuzu and its successors**: embedded, like SQLite for graphs. The original project was archived in 2025", "**GraphDB, Stardog, Virtuoso, Oxigraph**: for RDF", "**Apache AGE**: Cypher inside PostgreSQL, as an extension"]} />
+
+Questions that decide it, in this order:
+
+1. **Does it fit on one machine?** A few hundred million nodes do. Then nearly everything on the list works, and you can go by taste and price.
+2. **Who runs it?** If nobody wants to, take a managed one: Neo4j Aura, Neptune, Memgraph Cloud.
+3. **Which licence?** Neo4j Community is GPL, a single server without clustering. Clusters, roles and online backups belong to the paid Enterprise Edition. This surprises many people late in a project.
+4. **What does the team know?** Cypher is learned in a day.
+
+<Note kind="trap" title="Try PostgreSQL first">
+If the graph is a small part of your app, say a tree of categories or groups inside groups, a table with two columns and a [recursive query](/learn/databases/schema-patterns) is enough. You save a whole system.
+</Note>
+
+## Interview questions
+
+<Check q="What's the difference between RDF and a property graph?">
+RDF knows only triples, and identifies everything by a web address. A property graph has nodes and relationships that carry properties themselves. RDF is made for sharing and reasoning, property graphs for applications.
+</Check>
+<Check q="What is GQL?">
+The ISO standard for a graph query language, ISO/IEC 39075 of 2024. It has nothing to do with GraphQL, which is a language for APIs. Cypher was its most important model.
+</Check>
+<Check q="Is GraphQL a graph database language?">
+No. It asks an API for exactly the fields a client needs. What's behind it can be any database.
+</Check>
+<Check q="Your company has PostgreSQL and needs groups inside groups. What do you do?">
+Stay with PostgreSQL, one table for "is member of" and a recursive query, perhaps with the result stored. I'd think about a graph database when paths become long, when there are many kinds of connections, or when the questions keep changing.
+</Check>
+
+## Try it yourself
+
+1. Write "John bought a lamp on 19 November" as a property graph, and as triples. How many triples do you need?
+2. Read the Gremlin query aloud. Which step filters, and which step walks?
+3. Look up the licence of the database you'd choose. May you offer it to others as a service?

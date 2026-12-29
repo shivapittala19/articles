@@ -1,0 +1,138 @@
+---
+title: "Neo4j: making queries fast"
+summary: "Read a plan, find the step where the rows explode, and cure it. With the operators that matter and the seven usual reasons."
+needs: [neo4j-indexes, cypher-paths]
+goals: ["Read a plan from bottom to top", "Find the expensive step", "Know seven causes and their cures"]
+cover: { viz: graphdb/whichEnd, step: 2 }
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["`PROFILE` shows rows and database hits for every step. Look for the jump.", "Few rows early: filter, aggregate and limit before you walk on.", "Dense nodes: go towards them, not through them."]
+related: [query-planner, postgresql-performance, neo4j-indexes, neo4j-inside]
+sources: [["Cypher Manual: Execution plans", "https://neo4j.com/docs/cypher-manual/current/planning-and-tuning/execution-plans/"], ["Cypher Manual: Operators", "https://neo4j.com/docs/cypher-manual/current/planning-and-tuning/operators/"], ["Cypher Manual: Query tuning", "https://neo4j.com/docs/cypher-manual/current/planning-and-tuning/"]]
+---
+A query takes nine seconds. The server isn't too small. Nearly always, the query **touches** much more than it needs.
+
+## Look first
+
+| In front of the query | |
+|---|---|
+| `EXPLAIN` | Shows the plan, runs nothing |
+| `PROFILE` | Runs it, and counts |
+
+```cypher
+PROFILE
+MATCH (c:Customer {name: 'Asha'})-[:PLACED]->(o:Order)-[:CONTAINS]->(p:Product)
+RETURN p.name, count(*) AS times
+```
+
+A plan is read **from the bottom to the top**, like the ones in [SQL](/learn/databases/postgresql-performance). Two numbers matter at each step:
+
+- **Rows**: how many go on to the next step.
+- **DB hits**: how often the store was asked for something. The unit of work.
+
+Find the step where they suddenly become large. There's your problem, and everything above it only suffers from it.
+
+## The operators you'll meet
+
+| Operator | Means | |
+|---|---|---|
+| `NodeUniqueIndexSeek`, `NodeIndexSeek` | Straight to the node | Good start |
+| `NodeByLabelScan` | All nodes with this label | Fine for small labels. Otherwise an index is missing |
+| `AllNodesScan` | **Everything** | You forgot a label |
+| `Expand(All)` | Follow relationships | The normal work |
+| `Expand(Into)` | Is there one between these two? | Good |
+| `VarLengthExpand` | Any number of steps | Watch the rows |
+| `Filter` | Throw away | The earlier the better |
+| `CartesianProduct` | Everything with everything | Nearly always a mistake |
+| `Eager` | Collects **all** rows before going on | Eats memory with large changes |
+| `Sort`, `Top` | Sort all, or keep only the best | `Top` with a `LIMIT` is cheap |
+
+## Where to begin
+
+<Viz name="graphdb/whichEnd" />
+
+The planner decides that with counts it keeps up to date: how many nodes for each label, how many relationships of each type. It's good, but not when your data is lopsided. Then you can help:
+
+```cypher
+MATCH (p:Product {name: 'Desk lamp'})<-[:CONTAINS]-(o)<-[:PLACED]-(c:Customer)
+USING INDEX p:Product(name)
+RETURN c.name
+```
+
+Hints are the last resort. The next version might have known better.
+
+## Seven causes
+
+**1. No index for the start.** `NodeByLabelScan` with a million rows, then a `Filter` that leaves one.
+
+**2. Rows multiply.** Two `OPTIONAL MATCH` in a row, or a path that reaches the same node in many ways. Aggregate in between:
+
+```cypher
+MATCH (c:Customer {id: $id})
+OPTIONAL MATCH (c)-[:PLACED]->(o)
+WITH c, count(o) AS orders
+OPTIONAL MATCH (c)-[:KNOWS]-(f)
+RETURN c.name, orders, count(f) AS friends
+```
+
+**3. Too late with the limit.** First cut, then fetch the details:
+
+```cypher
+MATCH (o:Order)
+WITH o ORDER BY o.orderedOn DESC LIMIT 20
+MATCH (o)<-[:PLACED]-(c), (o)-[:CONTAINS]->(p)
+RETURN o.id, c.name, collect(p.name) AS products
+```
+
+**4. No upper limit for a path.** `-[:KNOWS]-+`. See [Paths](/learn/databases/cypher-paths).
+
+**5. A node that everybody knows.**
+
+<Viz name="graphdb/crowded" />
+
+**6. Values glued into the text.** `{id: 7}`, then `{id: 8}`: each is a new query for the server, which has to plan it again. With `$id`, one plan serves all.
+
+**7. The graph isn't in memory.** The first run is slow, the second one quick? Then it was the disk. More [page cache](/learn/databases/neo4j-inside), or touch less.
+
+## Only counting
+
+`MATCH (c:Customer) RETURN count(c)` doesn't count at all. Neo4j keeps this number and reads it off, in no time. The same for `MATCH ()-[r:PLACED]->() RETURN count(r)`. With any condition added, it has to look.
+
+And for "how many has she?", `COUNT { (c)-[:PLACED]->() }` reads the number from the node (`getDegree` in the plan) without going to a single order.
+
+## Large changes
+
+One transaction with ten million changes needs all of them in memory. In pieces:
+
+```cypher
+MATCH (o:Order) WHERE o.orderedOn < date('2020-01-01')
+CALL (o) { DETACH DELETE o } IN TRANSACTIONS OF 10000 ROWS
+```
+
+## A routine
+
+1. The query log: which queries take the most time **in total**? Not the slowest single one.
+2. `PROFILE` with real values, on data as large as the real one.
+3. The step with the jump. Which of the seven is it?
+4. Change **one** thing. Measure again, twice, because of the cache.
+5. Compare the DB hits, not only the seconds. They don't depend on what else the server is doing.
+
+## Interview questions
+
+<Check q="EXPLAIN or PROFILE?">
+`EXPLAIN` shows the plan without running it, for example for a query that would delete something. `PROFILE` runs it and gives the real rows and database hits.
+</Check>
+<Check q="What are DB hits?">
+Requests to the store: read a node, a property, a relationship. A measure of the work that doesn't depend on the machine.
+</Check>
+<Check q="What's a supernode, and what do you do?">
+A node with a very large number of relationships. Don't walk through it, begin at the other end, use more precise types, split it (by year, for example), or turn it into a property.
+</Check>
+<Check q="What does Eager mean in a plan?">
+The step collects all rows before the next one starts, so that reading and writing don't disturb each other. With large amounts it needs much memory. Often it goes away if you split nodes and relationships into two queries.
+</Check>
+
+## Try it yourself
+
+1. Profile a query of yours. Which step has the most DB hits?
+2. Rewrite a query with two `OPTIONAL MATCH` using `COUNT { … }`. Compare the hits.
+3. Find the five nodes with the most relationships in your graph. Are they in your important queries?

@@ -1,0 +1,116 @@
+---
+title: "Neo4j: security"
+summary: "Who may come in, who may see which part of the graph, and how a careless query opens the door."
+needs: [neo4j-setup]
+goals: ["Create users and roles with as few rights as possible", "Hide parts of a graph", "Close injection for good"]
+cover: { viz: graphdb/hidden, step: 2, block: 0 }
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Parameters, always. Labels and types can't be parameters in old Cypher, so check them against a list.", "Rights on labels, relationships and properties need Enterprise.", "Without roles, every user of Community may do everything. Protect it by the network and in your app."]
+related: [postgresql-security, mysql-security, system-design/api-security]
+sources: [["Neo4j Operations Manual: Authentication and authorization", "https://neo4j.com/docs/operations-manual/current/authentication-authorization/"], ["Neo4j Operations Manual: Security checklist", "https://neo4j.com/docs/operations-manual/current/security/checklist/"], ["Neo4j: Protecting against Cypher injection", "https://neo4j.com/developer/kb/protecting-against-cypher-injection/"]]
+---
+## 1. Reach
+
+- Only your own network reaches port 7687. Port 7474, the browser, not at all from outside.
+- `server.bolt.tls_level=REQUIRED`, with a real certificate. Then connect with `neo4j+s://`.
+- `neo4j+ssc://` accepts any certificate. Only for trying out.
+
+Open graph databases without a password are found by robots within hours. Neo4j has asked for a password from the start for years, but `NEO4J_AUTH=none` is in many examples on the web. Never copy that.
+
+## 2. Users and roles
+
+```cypher
+CREATE USER shop_app SET PASSWORD $password CHANGE NOT REQUIRED;
+CREATE ROLE shop_reader IF NOT EXISTS;
+GRANT ACCESS ON DATABASE shop TO shop_reader;
+GRANT MATCH {*} ON GRAPH shop TO shop_reader;
+GRANT ROLE shop_reader TO shop_app;
+SHOW ROLE shop_reader PRIVILEGES AS COMMANDS;
+```
+
+Ready-made roles, from few rights to many: `reader`, `editor` (changes data, but no new kinds of things), `publisher`, `architect` (indexes and constraints), `admin`.
+
+**Community has users, but no roles.** Everyone who's logged in may do everything. So there, your app is the guard.
+
+In companies, let people log in with the account they have: LDAP or single sign-on (OIDC), both in Enterprise.
+
+## 3. Parts of the graph
+
+<Viz name="graphdb/hidden" />
+
+| Right | Means |
+|---|---|
+| `TRAVERSE` | May know that it exists, and walk over it |
+| `READ {name}` | May see this property |
+| `MATCH {*}` | Both |
+| `CREATE`, `DELETE`, `SET PROPERTY`, `SET LABEL` | Change |
+| `WRITE` | All changes |
+
+```cypher
+GRANT TRAVERSE ON GRAPH shop NODES * TO support;
+GRANT READ {name, city} ON GRAPH shop NODES Customer TO support;
+DENY READ {email} ON GRAPH shop NODES Customer TO support;
+DENY TRAVERSE ON GRAPH shop RELATIONSHIPS SALARY TO support;
+```
+
+`DENY` always wins against `GRANT`. Rules can also depend on a value: `FOR (n:Note) WHERE n.secret = false`.
+
+<Note kind="trap" title="Hidden isn't gone">
+What a role may not see changes the **result** of its queries. "How many paths are there?" gives another number for each role. Think of that when a report doesn't match.
+</Note>
+
+## 4. Cypher injection
+
+The same old hole as in [SQL](/learn/databases/postgresql-security), and as easy to close.
+
+<Viz name="tables/injection" />
+
+```py
+# Wrong. Somebody types:  x'}) DETACH DELETE c //
+driver.execute_query(f"MATCH (c:Customer {{name: '{name}'}}) RETURN c")
+
+# Right
+driver.execute_query("MATCH (c:Customer {name: $name}) RETURN c", name=name)
+```
+
+What can't be a parameter in Cypher 5: **labels, types and property names**. If they come from outside, compare them with a list of allowed ones, never paste them in. In Cypher 25 there's a clean way:
+
+```cypher
+MATCH (n:$($label)) WHERE n.id = $id RETURN n
+```
+
+Even then, check the list, or somebody asks for labels that aren't meant for them.
+
+Two more doors: **`LOAD CSV`** fetches any address that the server can reach, also internal ones. Restrict it with `GRANT LOAD ON CIDR …`, or switch off files with `dbms.security.allow_csv_import_from_file_urls=false`. And **procedures** such as APOC can read files. Allow only what you use, in `dbms.security.procedures.allowlist`.
+
+## 5. Who did what?
+
+`security.log` has logins and changes of rights, `query.log` the queries. Set `db.logs.query.parameter_logging_enabled=false` if the values are personal data.
+
+## Checklist
+
+- [ ] 7687 only from the own network, encrypted
+- [ ] The user `neo4j` has a long password, and no app uses it
+- [ ] One user for each app, with the smallest role
+- [ ] Only parameters
+- [ ] Procedures on a list
+- [ ] Backups encrypted, and stored somewhere else
+- [ ] Updates within a week if they close a hole
+
+## Interview questions
+
+<Check q="How do you prevent Cypher injection?">
+Values always as parameters. Labels, types and property names, which can't be parameters in Cypher 5, only from a fixed list. And an account that isn't allowed to delete anything it needn't.
+</Check>
+<Check q="What's the difference between TRAVERSE and READ?">
+With `TRAVERSE`, a query may walk over a node, for example to count paths, but sees none of its properties. `READ` allows certain properties. `MATCH` is both.
+</Check>
+<Check q="You have the Community Edition and several customers in one graph. What do you do?">
+The database can't separate them, so the app must: every query goes through one layer that adds the customer. Safer: one database server for each customer, or Enterprise.
+</Check>
+
+## Try it yourself
+
+1. Which rights does your app really need? Write them down as `GRANT` commands.
+2. Try the wrong version of the query above on a copy, with the text from the comment.
+3. Look at `SHOW PROCEDURES`. Which of them can read files?

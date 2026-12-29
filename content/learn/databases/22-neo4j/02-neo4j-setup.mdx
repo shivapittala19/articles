@@ -1,0 +1,147 @@
+---
+title: "Neo4j: set it up"
+summary: "Running in two minutes with Docker, or in the cloud without installing anything. The browser, the shell, ten settings, and what to do when it doesn't connect."
+needs: [neo4j]
+goals: ["Start Neo4j and load the sample graph", "Know the ten settings that matter", "Repair the usual connection problems"]
+cover: { viz: graphdb/ports, step: 1 }
+checked: 2026-12-30
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Two ports: 7474 for the web page, 7687 for the queries.", "Data belongs in a volume, or it's gone with the container.", "Heap and page cache are the two settings that decide the speed."]
+related: [neo4j, cypher-basics, neo4j-apps, neo4j-operations]
+sources: [["Neo4j Operations Manual: Docker", "https://neo4j.com/docs/operations-manual/current/docker/"], ["Neo4j Operations Manual: Installation", "https://neo4j.com/docs/operations-manual/current/installation/"], ["Neo4j Operations Manual: Memory configuration", "https://neo4j.com/docs/operations-manual/current/performance/memory-configuration/"], ["Neo4j: Cypher Shell", "https://neo4j.com/docs/operations-manual/current/cypher-shell/"]]
+---
+## Three ways in
+
+**Without installing anything.** [Neo4j Aura](https://neo4j.com/product/auradb/) has a free tier: a small database in the cloud, with the browser included. Good for learning. A free one is paused if you don't use it for some days.
+
+**With Docker.** One command:
+
+```bash
+docker run -d --name neo4j \
+  -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/choose-a-long-password \
+  -v neo4j_data:/data -v neo4j_logs:/logs \
+  -v "$PWD/import:/var/lib/neo4j/import" \
+  neo4j:2026.11.0
+```
+
+The password needs at least 8 characters. Write the exact version, not `latest`, or one day a restart becomes an upgrade.
+
+**As a program.** Neo4j Desktop for Windows, Mac and Linux, with a window to click in. Or the packages for a server. From 2025.01 on, Neo4j needs **Java 21**. The packages for Debian and Red Hat bring it along.
+
+```bash
+# Debian and Ubuntu, after adding Neo4j's package source as described in the manual
+sudo apt install neo4j
+sudo neo4j-admin dbms set-initial-password 'choose-a-long-password'   # before the first start
+sudo systemctl enable --now neo4j
+```
+
+## Two doors
+
+<Viz name="graphdb/ports" />
+
+Open `http://localhost:7474`, connect to `neo4j://localhost:7687` with the user `neo4j` and your password, and type:
+
+```cypher
+RETURN 'It works' AS message
+```
+
+## Load the sample graph
+
+The lessons use a small shop as a graph, the same one as in the [SQL lessons](/learn/databases/first-database). [Download it](/data/shop.cypher), then:
+
+```bash
+docker exec -i neo4j cypher-shell -u neo4j -p choose-a-long-password < shop.cypher
+```
+
+Or paste it into the browser. Then look at it:
+
+```cypher
+MATCH (n) RETURN n LIMIT 50
+```
+
+Drag the circles, click on one, look at its properties. Ten minutes of playing here is worth more than an hour of reading.
+
+To see what kinds of things there are in a graph you don't know:
+
+```cypher
+CALL db.schema.visualization();
+CALL db.labels();
+CALL db.relationshipTypes();
+```
+
+## The shell
+
+`cypher-shell` is there on every server, also where no browser is.
+
+| Command | What it does |
+|---|---|
+| `:help` | All commands |
+| `:use shop` | Change the database |
+| `:param {name: 'Asha'}` | Set a parameter, then use `$name` |
+| `:begin`, `:commit`, `:rollback` | A transaction by hand |
+| `:source file.cypher` | Run a file |
+| `:exit` | Leave |
+
+Queries end with a semicolon here. In the browser, a single one doesn't need it.
+
+## Ten settings
+
+They're in `neo4j.conf`. With Docker, write them as variables: every dot becomes an underscore, every underscore two, with `NEO4J_` in front. So `server.memory.pagecache.size` becomes `NEO4J_server_memory_pagecache_size`.
+
+| Setting | What for | A good start |
+|---|---|---|
+| `server.memory.heap.initial_size` and `.max_size` | Java's memory | Both the same. 4 to 16 GB, not more than about 31 GB |
+| `server.memory.pagecache.size` | The graph in memory | The size of the store files plus 20%, or what's left |
+| `db.memory.transaction.max` | One query can't eat everything | 1 GB, say |
+| `db.transaction.timeout` | Ends what runs too long | `60s` for apps |
+| `db.lock.acquisition.timeout` | Don't wait for ever | `10s` |
+| `server.default_listen_address` | Who can reach it | `0.0.0.0` only behind a firewall |
+| `server.bolt.tls_level` | Encryption | `REQUIRED` in production |
+| `db.logs.query.enabled` | Writes down slow queries | `INFO` with a threshold |
+| `db.logs.query.threshold` | What counts as slow | `500ms` |
+| `db.tx_log.rotation.retention_policy` | How long old logs are kept | `2 days 2G` |
+
+You don't have to guess the memory. Ask:
+
+```bash
+neo4j-admin server memory-recommendation --memory=32g
+```
+
+To see what's really set, on the running server:
+
+```cypher
+SHOW SETTINGS YIELD name, value WHERE name CONTAINS 'memory' RETURN name, value
+```
+
+## When it doesn't work
+
+**The page loads, but "ServiceUnavailable".** Port 7687 isn't open. With Docker, `-p 7687:7687` is missing.
+
+**"The client is unauthorized due to authentication failure."** Wrong password, or the volume is older than your `NEO4J_AUTH`. That variable only counts at the **very first** start. After three wrong tries you're locked out for five seconds.
+
+**It worked yesterday, today it's empty.** No volume for `/data`, and the container was made anew.
+
+**The container stops at once.** `docker logs neo4j`. Usually a setting that's spelled wrongly (Neo4j is strict and refuses to start), or too little memory: heap and page cache together must fit into what Docker gives.
+
+**"Couldn't load the external resource" with LOAD CSV.** Files must be in the folder `import`, and the address is `file:///name.csv` with three slashes.
+
+**From another container it can't be reached.** Use the name of the service, `neo4j://neo4j:7687`, not `localhost`.
+
+## Interview questions
+
+<Check q="What are the ports 7474 and 7687 for?">
+7474 is HTTP: the browser page. 7687 is Bolt, the protocol that all queries go through, those of the browser too. An app needs only 7687.
+</Check>
+<Check q="How do you divide 64 GB of memory?">
+A few GB for the operating system, 16 or so for the heap, the rest for the page cache. Then look whether the store files fit into it. If they do, that's the best situation.
+</Check>
+<Check q="Why not give Java 60 GB of heap?">
+The graph isn't in the heap, it's in the page cache. And above about 32 GB, Java can no longer use its short addresses, and cleaning up takes longer.
+</Check>
+
+## Try it yourself
+
+1. Start it with Docker, load the sample, and find Asha by clicking.
+2. Stop and remove the container, then start it again with the same volume. Is the data still there?
+3. Set `db.transaction.timeout` to one second, and write a query that takes longer.

@@ -124,6 +124,45 @@ Microsoft's database, and the language T-SQL.
 - [Indexes, locks and tuning in SQL Server](16-sql-server/03-sql-server-tuning.mdx)
 - [Running SQL Server: availability, backup, security, Azure](16-sql-server/04-sql-server-operations.mdx)
 
+## Graph databases
+
+When the connections matter more than the things.
+
+### [Thinking in graphs](21-graph-databases/README.md)
+
+What a graph database is, how to model one, the algorithms, and what people build with them.
+
+- [Graph databases](21-graph-databases/01-graph-databases.mdx)
+- [Modelling a graph](21-graph-databases/02-graph-modelling.mdx)
+- [Property graphs, RDF, and the databases to choose from](21-graph-databases/03-graph-kinds.mdx)
+- [Graph algorithms](21-graph-databases/04-graph-algorithms.mdx)
+- [What people build with graphs](21-graph-databases/05-graph-use-cases.mdx)
+
+### [Neo4j](22-neo4j/README.md)
+
+The best-known graph database and its language Cypher, from the first pattern to a cluster.
+
+- [Neo4j: what it is and how it works](22-neo4j/01-neo4j.mdx)
+- [Neo4j: set it up](22-neo4j/02-neo4j-setup.mdx)
+- [Cypher: your first patterns](22-neo4j/03-cypher-basics.mdx)
+- [Cypher: asking more](22-neo4j/04-cypher-queries.mdx)
+- [Cypher: paths](22-neo4j/05-cypher-paths.mdx)
+- [Cypher: writing and importing](22-neo4j/06-cypher-writing.mdx)
+- [Cypher 5, Cypher 25 and GQL](22-neo4j/07-cypher-25.mdx)
+- [Neo4j: indexes and searching](22-neo4j/08-neo4j-indexes.mdx)
+- [Neo4j: making queries fast](22-neo4j/09-neo4j-performance.mdx)
+- [Neo4j: transactions and locks](22-neo4j/10-neo4j-transactions.mdx)
+- [Neo4j on the inside](22-neo4j/11-neo4j-inside.mdx)
+- [Neo4j: cluster and scaling](22-neo4j/12-neo4j-cluster.mdx)
+- [Neo4j: security](22-neo4j/13-neo4j-security.mdx)
+- [Neo4j: running it](22-neo4j/14-neo4j-operations.mdx)
+- [Neo4j from your code](22-neo4j/15-neo4j-apps.mdx)
+- [Neo4j Graph Data Science](22-neo4j/16-neo4j-data-science.mdx)
+- [Knowledge graphs and GraphRAG](22-neo4j/17-neo4j-graphrag.mdx)
+- [Cypher and Neo4j: all commands](22-neo4j/18-neo4j-commands.mdx)
+- [Two projects with Neo4j](22-neo4j/19-neo4j-projects.mdx)
+- [Neo4j: interview preparation](22-neo4j/20-neo4j-interview.mdx)
+
 ## What's done, and what comes next
 
 | Phase | Content | State |
@@ -131,12 +170,14 @@ Microsoft's database, and the language T-SQL.
 | 1 | Structure, course pages, tool that runs the examples | Done |
 | 2 | Fundamentals, design, inside the engine | Done |
 | 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
-| 4 | NoSQL: MongoDB, Cassandra, Redis, DynamoDB, CouchDB, Neo4j, Firestore | Next |
+| 4 | NoSQL: graph databases and Neo4j | Done |
+| 4 | NoSQL: MongoDB, Redis, Cassandra, DynamoDB, CouchDB, Firestore | Next |
 | 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
 | 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
 | 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |
 | 8 | Comparisons, projects, interview preparation, twelve learning paths | Open |
-| 9 | Glossary, cheatsheets, checklists | Open |
+| 9 | [Cheatsheets](https://handbook.shivapittala.com/cheatsheets) for what is there | Done |
+| 9 | Glossary, checklists | Open |
 | 10 | Final review of everything | Open |
 
 Every lesson explains its main idea with at least one animation that you can step through, and `npm run check` insists on it.

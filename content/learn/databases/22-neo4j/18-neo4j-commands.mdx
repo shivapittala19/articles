@@ -1,0 +1,172 @@
+---
+title: "Cypher and Neo4j: all commands"
+summary: "A reference to look things up: clauses, functions, structure, administration and the command line, each with an example, a mistake to avoid, and what it's like in SQL."
+needs: [cypher-basics]
+goals: ["Find the right command quickly", "See the counterpart in SQL"]
+cover: { viz: graphdb/next25, step: 2 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Reading: MATCH, WHERE, WITH, RETURN. Writing: CREATE, MERGE, SET, DELETE.", "SHOW lists everything there is: databases, indexes, constraints, transactions, settings, users."]
+related: [cypher-queries, cypher-25, postgresql-commands]
+sources: [["Cypher Manual: Clauses", "https://neo4j.com/docs/cypher-manual/current/clauses/"], ["Cypher Manual: Functions", "https://neo4j.com/docs/cypher-manual/current/functions/"], ["Neo4j Operations Manual: Neo4j Admin", "https://neo4j.com/docs/operations-manual/current/neo4j-admin-neo4j-cli/"]]
+---
+For a single page to print, take the [cheatsheet](/cheatsheets/cypher). Here is the longer version, with the mistakes.
+
+<Viz name="graphdb/withRows" />
+
+## Reading
+
+| Clause | Does | Mistake | In SQL |
+|---|---|---|---|
+| `MATCH pattern` | Finds. One row for each fit | Two patterns that don't touch | `FROM … JOIN` |
+| `OPTIONAL MATCH` | The same, with NULL if nothing fits | Two in a row multiply | `LEFT JOIN` |
+| `WHERE` | Filters | `= NULL` instead of `IS NULL` | `WHERE` |
+| `WITH` | Ends a step, hands on names | Forgetting a name | `WITH`, `HAVING` |
+| `RETURN [DISTINCT]` | The result | Returning whole nodes when two properties would do | `SELECT` |
+| `ORDER BY`, `SKIP`, `LIMIT` | Sort, leave out, cut | Large `SKIP` | the same |
+| `UNWIND list AS x` | List to rows | An **empty** list gives no rows at all | `unnest` |
+| `UNION [ALL]` | Results under each other | Different column names | `UNION` |
+| `CALL (x) { … }` | A query for each row | Forgetting to hand in `x` | `LATERAL` |
+| `CALL name(…) YIELD …` | A procedure | | function in `FROM` |
+| `USE db` | In which database | | `USE` |
+| `FILTER`, `LET`, `NEXT`, `WHEN` | [Cypher 25](/learn/databases/cypher-25) | | |
+
+## Writing
+
+| Clause | Does | Mistake | In SQL |
+|---|---|---|---|
+| `CREATE` | Always something new | Creating a second Asha | `INSERT` |
+| `MERGE` | Finds or creates | Merging a whole pattern | `INSERT … ON CONFLICT` |
+| `ON CREATE SET`, `ON MATCH SET` | Only in one of the cases | | `DO UPDATE` |
+| `SET n.x = 1` | One property | | `UPDATE` |
+| `SET n += {…}` | Several | `=` instead of `+=` deletes the rest | `UPDATE` |
+| `SET n:Label`, `REMOVE n:Label` | Labels | | |
+| `REMOVE n.x` | A property | | `SET x = NULL` |
+| `DELETE`, `DETACH DELETE` | Node, node with its arrows | Without `WHERE` | `DELETE` |
+| `FOREACH (x IN list \| SET …)` | A change for each item | You can't read in it. Use `UNWIND` | |
+| `LOAD CSV [WITH HEADERS] FROM … AS row` | Reads a file | Everything is text | `COPY` |
+
+## Patterns
+
+| | |
+|---|---|
+| `()`, `(n)`, `(:L)`, `(n:L {p: 1})` | Nodes |
+| `(n:A&B)`, `(n:A\|B)`, `(n:!A)`, `(n:%)` | Both labels, one of them, not this one, any |
+| `-->`, `<--`, `--` | With direction, without |
+| `-[r:T]->`, `-[:A\|B]->`, `-[r:T {p: 1}]->` | Relationships |
+| `-[:T]->{1,3}`, `+`, `*` | Repeated |
+| `((a)-[:T]->(b)){2}` | A whole piece repeated |
+| `(n WHERE n.age > 18)` | Condition inside |
+| `p = …` | A name for the path |
+| `SHORTEST 1`, `ALL SHORTEST`, `ANY` | [Shortest paths](/learn/databases/cypher-paths) |
+
+## Functions
+
+| Group | Functions |
+|---|---|
+| Rows together | `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `percentileCont` |
+| About nodes and arrows | `labels(n)`, `type(r)`, `properties(n)`, `keys(n)`, `elementId(n)`, `startNode(r)`, `endNode(r)` |
+| Paths | `nodes(p)`, `relationships(p)`, `length(p)` |
+| Lists | `size`, `head`, `last`, `tail`, `range`, `reverse`, `reduce`, `all`, `any`, `none`, `single` |
+| Text | `toLower`, `toUpper`, `trim`, `split`, `replace`, `substring`, `left`, `right`, `toString` |
+| Numbers | `abs`, `round(x, 2)`, `ceil`, `floor`, `rand`, `sqrt`, `toInteger`, `toFloat` |
+| If it's missing | `coalesce(a, b)`, `nullIf(a, b)` |
+| Others | `randomUUID()`, `timestamp()`, `exists`, `valueType(x)` |
+
+Run on the shop, a few at once:
+
+```cypher run
+MATCH (c:Customer {name: 'Asha'})
+RETURN labels(c) AS labels, keys(c) AS properties, toUpper(left(c.name, 2)) AS short, coalesce(c.city, 'none') AS city,
+       split('a,b,c', ',') AS parts, round(10 / 4.0 * 100) / 100 AS number;
+```
+```text out
+ labels       | properties               | short | city | parts           | number
+--------------+--------------------------+-------+------+-----------------+--------
+ ["Customer"] | ["name", "id", "joined"] | AS    | none | ["a", "b", "c"] | 2.5
+(1 row)
+```
+
+### Date and time
+
+| | |
+|---|---|
+| `date()`, `datetime()`, `time()` | Now |
+| `date('2026-12-30')`, `datetime('2026-12-30T22:00+05:30')` | From text |
+| `d.year`, `d.month`, `d.dayOfWeek` | Parts |
+| `d + duration('P7D')`, `duration({hours: 3})` | Compute |
+| `duration.between(a, b)`, `duration.inDays(a, b).days` | Between two |
+| `date.truncate('month', d)` | First of the month |
+
+### Places
+
+`point({latitude: 12.97, longitude: 77.59})`, and `point.distance(a, b)` in metres.
+
+## Structure
+
+```cypher
+CREATE CONSTRAINT order_id IF NOT EXISTS FOR (o:Order) REQUIRE o.id IS UNIQUE;
+CREATE INDEX order_status IF NOT EXISTS FOR (o:Order) ON (o.status, o.orderedOn);
+SHOW CONSTRAINTS;
+SHOW INDEXES;
+DROP INDEX order_status IF EXISTS;
+DROP CONSTRAINT order_id IF EXISTS
+```
+
+All kinds are in [Indexes](/learn/databases/neo4j-indexes) and [Writing](/learn/databases/cypher-writing).
+
+## Administration
+
+| | |
+|---|---|
+| `SHOW DATABASES`, `CREATE DATABASE x`, `DROP DATABASE x`, `STOP DATABASE x`, `START DATABASE x` | Databases. More than one needs Enterprise |
+| `SHOW USERS`, `CREATE USER`, `ALTER USER x SET PASSWORD`, `DROP USER` | Users |
+| `SHOW ROLES`, `GRANT`, `DENY`, `REVOKE` | [Rights](/learn/databases/neo4j-security) |
+| `SHOW TRANSACTIONS`, `TERMINATE TRANSACTIONS` | What's running |
+| `SHOW SETTINGS`, `CALL dbms.setConfigValue('…', '…')` | Settings |
+| `SHOW FUNCTIONS`, `SHOW PROCEDURES` | What's there |
+| `SHOW SERVERS`, `ENABLE SERVER`, `DEALLOCATE DATABASES FROM SERVER` | [Cluster](/learn/databases/neo4j-cluster) |
+
+## On the command line
+
+| | |
+|---|---|
+| `neo4j start`, `stop`, `restart`, `status`, `console` | The server |
+| `neo4j-admin dbms set-initial-password` | Before the first start |
+| `neo4j-admin server memory-recommendation` | Memory |
+| `neo4j-admin server validate-config` | Are the settings right? |
+| `neo4j-admin database dump`, `load` | Backup, stopped |
+| `neo4j-admin database backup`, `restore`, `check`, `copy` | Enterprise: while running |
+| `neo4j-admin database import full`, `incremental` | Mass import |
+| `neo4j-admin database migrate` | After an upgrade |
+| `neo4j-admin server report` | Collects everything for support |
+| `cypher-shell -d shop -f file.cypher -P 'id => 7'` | Run a file with a parameter |
+
+## Error messages
+
+| Message | Usually |
+|---|---|
+| `Variable 'x' not defined` | It got lost in a `WITH` |
+| `Cannot delete node… still has relationships` | `DETACH DELETE` |
+| `already exists with label … and property` | A constraint did its job. `MERGE`? |
+| `Cannot merge node using null property value` | An empty field in the data |
+| `Type mismatch: expected … but was …` | Text instead of a number |
+| `MemoryPoolOutOfMemoryError` | Too much at once. Batches |
+| `DeadlockDetected` | Repeat |
+| `Transaction … has been terminated` | Time limit, or someone ended it |
+| `No longer possible to write to server` | The leader has changed. Use `neo4j://` and `execute_write` |
+
+## Interview questions
+
+<Check q="What does UNWIND do with an empty list?">
+It produces no rows, so the rest of the query doesn't run either. If the row should stay, write `UNWIND CASE WHEN size(l) = 0 THEN [null] ELSE l END AS x`.
+</Check>
+<Check q="FOREACH or UNWIND?">
+`UNWIND` makes rows that you can go on working with. `FOREACH` can only change things, and its variables are gone afterwards. `UNWIND` is nearly always what you want.
+</Check>
+
+## Try it yourself
+
+1. Translate a query of yours from SQL to Cypher with these tables.
+2. Which function tells you the type of a value? Try it with `1`, `1.0` and `'1'`.

@@ -1,0 +1,193 @@
+---
+title: "Neo4j from your code"
+summary: "The official drivers in Python, JavaScript, Java, Go and .NET, with pools, retries and results. Then GraphQL, Docker Compose, Kubernetes and the cloud."
+needs: [neo4j-transactions]
+goals: ["Connect properly, once for the whole app", "Read and write with retries", "Start Neo4j together with your app"]
+cover: { viz: graphdb/routing, step: 3 }
+checked: 2026-12-30
+untested: "The code follows the official driver manuals. It needs a Neo4j server and wasn't run here"
+takeaways: ["One driver for each app. It holds the pool.", "Say whether it's reading or writing, or everything goes to the leader.", "Name the database. It saves a trip for each query."]
+related: [postgresql-apps, neo4j-transactions, neo4j-setup, system-design/connection-pools]
+sources: [["Neo4j: Create applications", "https://neo4j.com/docs/create-applications/"], ["Neo4j Python driver manual", "https://neo4j.com/docs/python-manual/current/"], ["Neo4j JavaScript driver manual", "https://neo4j.com/docs/javascript-manual/current/"], ["Neo4j GraphQL library", "https://neo4j.com/docs/graphql/current/"]]
+---
+Three rules, in every language: **one driver** for the whole life of the app, **parameters**, and always the **name of the database**.
+
+<Viz name="servers/borrow" />
+
+## Python
+
+```bash
+pip install neo4j
+```
+
+```py
+import os
+from neo4j import GraphDatabase, RoutingControl
+
+driver = GraphDatabase.driver(os.environ["NEO4J_URI"], auth=(os.environ["NEO4J_USER"], os.environ["NEO4J_PASSWORD"]),
+                              max_connection_pool_size=50, connection_acquisition_timeout=5)
+driver.verify_connectivity()                 # fail at the start, not at the first visitor
+
+def orders_of(name):
+    records, summary, keys = driver.execute_query(
+        "MATCH (:Customer {name: $name})-[:PLACED]->(o) RETURN o.id AS id, o.status AS status",
+        name=name, database_="shop", routing_=RoutingControl.READ)
+    return [r.data() for r in records]
+```
+
+`execute_query` borrows a connection, runs, repeats after passing errors, and gives back. It loads the **whole** result. For a million rows, use a session and go through them one by one.
+
+Several steps that belong together:
+
+```py
+def place_order(tx, customer, items):
+    tx.run("""
+        MATCH (c:Customer {id: $customer})
+        CREATE (c)-[:PLACED]->(o:Order {id: randomUUID(), status: 'open', orderedOn: date()})
+        WITH o UNWIND $items AS item
+        MATCH (p:Product {id: item.product})
+        CREATE (o)-[:CONTAINS {quantity: item.quantity, price: p.price}]->(p)
+    """, customer=customer, items=items).consume()
+
+with driver.session(database="shop") as s:
+    s.execute_write(place_order, 1, [{"product": 5, "quantity": 2}])
+```
+
+With FastAPI and others that work asynchronously: `AsyncGraphDatabase`, the same names with `await`.
+
+## JavaScript and TypeScript
+
+```js
+import neo4j from "neo4j-driver";
+
+const driver = neo4j.driver(process.env.NEO4J_URI, neo4j.auth.basic(process.env.NEO4J_USER, process.env.NEO4J_PASSWORD), { disableLosslessIntegers: true });
+
+const { records } = await driver.executeQuery(
+  "MATCH (:Customer {name: $name})-[:PLACED]->(o) RETURN o.id AS id, o.status AS status",
+  { name: "Asha" },
+  { database: "shop", routing: neo4j.routing.READ },
+);
+console.log(records.map((r) => r.toObject()));
+```
+
+<Note kind="trap" title="Numbers in JavaScript">
+Neo4j's whole numbers have 64 bits, JavaScript's only 53. So without the setting above, you get objects like `{low: 42, high: 0}`. With it, normal numbers, exact up to 2⁵³, about 9 thousand million million. And in the other direction: `LIMIT $n` complains about `10.0`. Send `neo4j.int(10)`.
+</Note>
+
+## Java
+
+```java
+try (var driver = GraphDatabase.driver(uri, AuthTokens.basic(user, password))) {
+    var result = driver.executableQuery("MATCH (:Customer {name: $name})-[:PLACED]->(o) RETURN o.id AS id")
+        .withParameters(Map.of("name", "Asha"))
+        .withConfig(QueryConfig.builder().withDatabase("shop").withRouting(RoutingControl.READ).build())
+        .execute();
+    result.records().forEach(r -> System.out.println(r.get("id").asLong()));
+}
+```
+
+With Spring, `spring-boot-starter-data-neo4j` maps classes to nodes (`@Node`, `@Relationship`).
+
+## Go
+
+```go
+driver, err := neo4j.NewDriver(uri, neo4j.BasicAuth(user, password, ""))
+if err != nil { log.Fatal(err) }
+defer driver.Close(ctx)
+
+result, err := neo4j.ExecuteQuery(ctx, driver,
+    "MATCH (:Customer {name: $name})-[:PLACED]->(o) RETURN o.id AS id",
+    map[string]any{"name": "Asha"}, neo4j.EagerResultTransformer,
+    neo4j.ExecuteQueryWithDatabase("shop"), neo4j.ExecuteQueryWithReadersRouting())
+```
+
+## .NET
+
+```csharp
+await using var driver = GraphDatabase.Driver(uri, AuthTokens.Basic(user, password));
+var result = await driver.ExecutableQuery("MATCH (:Customer {name: $name})-[:PLACED]->(o) RETURN o.id AS id")
+    .WithParameters(new { name = "Asha" })
+    .WithConfig(new QueryConfig(database: "shop", routing: RoutingControl.Readers))
+    .ExecuteAsync();
+```
+
+## Objects or queries?
+
+Libraries that map objects to nodes (neomodel for Python, Spring Data, `@neo4j/graphql-ogm`) save typing for simple things. For what a graph is good at, long patterns, you write Cypher anyway. Many projects do well with a file full of named queries.
+
+**GraphQL** fits a graph well. The official library makes an API out of types, and turns each question into **one** Cypher query:
+
+```text
+type Customer @node {
+  name: String!
+  orders: [Order!]! @relationship(type: "PLACED", direction: OUT)
+}
+```
+
+Give it rules for who may see what (`@authorization`), and limit how deep a question may go.
+
+There's also an **HTTP API** for languages without a driver: `POST /db/shop/query/v2` with the query as JSON.
+
+## For development
+
+```yaml
+services:
+  neo4j:
+    image: neo4j:2026.11.0
+    ports: ["7474:7474", "7687:7687"]
+    environment:
+      NEO4J_AUTH: neo4j/only-for-development
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 1G
+      NEO4J_PLUGINS: '["apoc"]'
+    volumes: ["neo4j:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 5s
+      retries: 20
+  app:
+    build: .
+    environment: { NEO4J_URI: "neo4j://neo4j:7687" }
+    depends_on: { neo4j: { condition: service_healthy } }
+volumes: { neo4j: }
+```
+
+**Tests**: start a real Neo4j with Testcontainers, for each test run a fresh one. **Changes of the structure**: small Cypher files with numbers, run by `neo4j-migrations` or Liquibase. A constraint belongs into the repository, not into somebody's memory.
+
+**APOC** is a library with hundreds of helpers: export, import from JSON, changes in batches, text functions. Its core comes with Neo4j and must be switched on. Look first whether Cypher can do it by itself today. Often it can.
+
+## Kubernetes and the cloud
+
+The official Helm chart (`helm.neo4j.com`) runs a single server or a cluster. Each server needs a disk of its own that stays. Databases in Kubernetes are possible, but you should already be at home there.
+
+Managed: **Neo4j Aura** on AWS, Azure and Google Cloud. Backups, updates and failover are done for you. For other providers, compare [the list of databases](/learn/databases/graph-kinds).
+
+## Tools
+
+| | |
+|---|---|
+| **Neo4j Browser** | Write queries, see the graph |
+| **Bloom**, "Explore" in Aura | Search and click, without Cypher |
+| **Neo4j Desktop** | Servers on your own computer |
+| **VS Code extension** | Highlighting, checking, running |
+| **Data Importer** | CSV files to a graph with the mouse |
+| **NeoDash** | Dashboards |
+| **neovis.js, NVL, Cytoscape** | Draw graphs in your own pages |
+
+## Interview questions
+
+<Check q="How many drivers does an app need?">
+One. It's thread-safe and holds the pool of connections. Sessions are cheap and short-lived: one for each piece of work, and never shared between threads.
+</Check>
+<Check q="Why do you tell the driver that a query only reads?">
+In a cluster it can then go to a follower or a secondary. The driver doesn't look into the query. Without the hint, everything goes to the leader.
+</Check>
+<Check q="Why do numbers look strange in JavaScript?">
+JavaScript's numbers are exact only up to 2⁵³. The driver returns objects to lose nothing. Switch them off, or convert.
+</Check>
+
+## Try it yourself
+
+1. Write a small API with one address: `/customers/{name}/recommendations`.
+2. Stop Neo4j while a program is running with `execute_query` in a loop. Start it again. What happens?
+3. Add a health check to your app that also asks the database.

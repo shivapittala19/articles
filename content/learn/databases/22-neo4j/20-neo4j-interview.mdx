@@ -1,0 +1,195 @@
+---
+title: "Neo4j: interview preparation"
+summary: "Forty questions with answers, queries to write yourself with results you can check, and situations from real life."
+needs: [neo4j, cypher-paths]
+goals: ["Answer the usual questions in your own words", "Write Cypher on a whiteboard", "Think aloud about a design"]
+cover: { viz: graphdb/matching, step: 3 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Say the pattern aloud before you write it.", "Name the starting point and its index.", "Always mention the upper limit of a path, and the crowded node."]
+related: [postgresql-interview, graph-databases, neo4j-commands]
+sources: [["Neo4j GraphAcademy, free courses and certification", "https://graphacademy.neo4j.com/"]]
+---
+Cover the answer, say yours aloud, then compare. If you can't explain it to somebody without the database in front of you, read the lesson again.
+
+## The basics
+
+<Check q="What are the four building blocks of a property graph?">Nodes, relationships, labels (and types), properties.</Check>
+<Check q="Must a relationship have a direction?">When it's stored, yes, exactly one. In a query you can ignore it.</Check>
+<Check q="Can a node have several labels? A relationship several types?">Nodes yes, as many as you like, or none. A relationship has exactly one type.</Check>
+<Check q="What's the difference between CREATE and MERGE?">`CREATE` always makes something new. `MERGE` looks for the whole pattern and creates it only if it isn't there.</Check>
+<Check q="How do you delete a node with relationships?">`DETACH DELETE`. A plain `DELETE` fails.</Check>
+<Check q="What is Bolt?">The binary protocol between drivers and server, port 7687.</Check>
+<Check q="How does Cypher group?">By everything in `RETURN` or `WITH` that isn't aggregated.</Check>
+<Check q="What does OPTIONAL MATCH return if nothing fits?">The row stays, with NULL for the new variables.</Check>
+<Check q="Why parameters?">Safe against injection, and the plan can be used again.</Check>
+<Check q="What does collect() do?">Makes a list out of the values of a group. `UNWIND` is the way back.</Check>
+
+## For daily work
+
+<Check q="Explain index-free adjacency.">Each node knows where its relationships are. Following one is a jump to an address, not a search. So the cost depends on what you touch, not on the size of the graph.</Check>
+<Check q="Which indexes are there?">Range, text, point, token lookup, full-text and vector.</Check>
+<Check q="When do you make a relationship a node?">When a third thing belongs to it, when it has a life of its own, or when you search for it.</Check>
+<Check q="How can MERGE go wrong?">A whole pattern with one part missing creates everything anew. Without a constraint, two transactions create the same thing. NULL as a key is an error.</Check>
+<Check q="How do you load a million rows?">Constraint first. `LOAD CSV` or `UNWIND $rows` with `IN TRANSACTIONS`, nodes before relationships. For the first load `neo4j-admin database import`.</Check>
+<Check q="What do you look for in PROFILE?">The step where rows or database hits jump. Label scans at the start, cartesian products, `Eager`.</Check>
+<Check q="What's a supernode?">A node with a very large number of relationships. Go towards it, not through it, and use precise types.</Check>
+<Check q="Which isolation level?">Read committed. For more, take write locks on purpose.</Check>
+<Check q="How do you handle deadlocks?">Change things in the same order, keep transactions short, and let the driver repeat.</Check>
+<Check q="What's the difference between a path with *1..3 and the shortest path?">The first returns **all** paths up to that length. The second stops at the shortest.</Check>
+
+## For experts
+
+<Check q="How does a cluster decide that a write counts?">The leader writes it to its log and sends it to the other primaries. As soon as a majority has it, it's committed.</Check>
+<Check q="What are bookmarks for?">So that a client reads at least what it has written, also from a server that's a bit behind.</Check>
+<Check q="Why don't more servers make writes faster?">All writes of a database go through one leader, and each one waits for a majority.</Check>
+<Check q="How do you size the memory?">Page cache for the store files plus growth, heap for queries and open transactions (up to about 31 GB), the rest for the system and Lucene.</Check>
+<Check q="Within one MATCH, can a relationship appear twice in a path?">No. Nodes can, relationships can't. With `REPEATABLE ELEMENTS` in Cypher 25 they can, with an upper limit.</Check>
+<Check q="Why can't you simply shard a graph?">Paths cross every border, and each crossing is a trip over the network. Split where few paths cross, keep the structure together and spread the properties, or give each server a full copy.</Check>
+<Check q="Cypher 5 and Cypher 25: what's the plan behind it?">Server and language are separate. Version 5 is frozen, so old queries go on working. New features come to 25. Each query or database chooses.</Check>
+<Check q="What does GDS do differently from Cypher?">It copies the part you need into memory in a compact form and computes in parallel. The result is streamed, or written back.</Check>
+<Check q="Community or Enterprise: what decides?">High availability, backup while running, roles, more than one database, constraints on existence and type.</Check>
+<Check q="When would you advise against Neo4j?">Mostly sums and reports, simple access by key, a fixed structure with one or two joins, very many writes, or a team without time for a second database.</Check>
+
+## Write the query
+
+On the [sample shop](/data/shop.cypher). Try first.
+
+<Viz name="graphdb/matching" />
+
+**1. The three products that brought in the most money, without cancelled orders.**
+
+```cypher run
+MATCH (o:Order)-[c:CONTAINS]->(p:Product)
+WHERE o.status <> 'cancelled'
+RETURN p.name, sum(c.quantity * c.price) AS revenue
+ORDER BY revenue DESC LIMIT 3;
+```
+```text out
+ p.name          | revenue
+-----------------+---------
+ Pressure cooker | 4800.0
+ Desk lamp       | 2200.0
+ Filter coffee   | 1640.0
+(3 rows)
+```
+
+**2. Customers who know each other and live in the same city.**
+
+```cypher run
+MATCH (a:Customer)-[:KNOWS]->(b:Customer)
+MATCH (a)-[:LIVES_IN]->(t)
+MATCH (b)-[:LIVES_IN]->(t)
+RETURN a.name, b.name, t.name AS city;
+```
+```text out
+ a.name | b.name | city
+--------+--------+-----------
+ Asha   | Sara   | Bengaluru
+(1 row)
+```
+
+**3. For each customer the latest order, also for those without any.**
+
+```cypher run
+MATCH (c:Customer)
+OPTIONAL MATCH (c)-[:PLACED]->(o)
+WITH c, o ORDER BY o.orderedOn DESC
+WITH c, collect(o)[0] AS last
+RETURN c.name, last.id, last.orderedOn ORDER BY c.name;
+```
+```text out
+ c.name | last.id | last.orderedOn
+--------+---------+----------------
+ Asha   | 106     | 2026-11-02
+ John   | 107     | 2026-11-19
+ Meera  | 104     | 2026-10-08
+ Ravi   | 102     | 2026-09-17
+ Sara   | 108     | 2026-12-01
+ Vikram | NULL    | NULL
+(6 rows)
+```
+
+**4. Which products were in the same order, and how often?**
+
+```cypher run
+MATCH (o:Order)-[:CONTAINS]->(a:Product)
+MATCH (o)-[:CONTAINS]->(b:Product)
+WHERE a.id < b.id
+RETURN a.name, b.name, count(o) AS together ORDER BY together DESC, a.name, b.name LIMIT 3;
+```
+```text out
+ a.name        | b.name        | together
+---------------+---------------+----------
+ Filter coffee | Steel tumbler | 2
+ Filter coffee | Desk lamp     | 1
+ Filter coffee | Notebook      | 1
+(3 rows)
+```
+
+**5. Friends of friends whom Asha doesn't know yet, with the number of friends they share.**
+
+```cypher run
+MATCH (me:Customer {name: 'Asha'})-[:KNOWS]-(f)
+WITH me, collect(f) AS friends
+UNWIND friends AS f
+MATCH (f)-[:KNOWS]-(x)
+WHERE x <> me AND NOT x IN friends
+RETURN x.name, count(DISTINCT f) AS shared, collect(f.name) AS through ORDER BY shared DESC, x.name;
+```
+```text out
+ x.name | shared | through
+--------+--------+----------
+ Meera  | 1      | ["Ravi"]
+ Vikram | 1      | ["Sara"]
+(2 rows)
+```
+
+**6. The whole team below Arjun, with the level.**
+
+```cypher run
+MATCH p = (:Employee {name: 'Arjun'})<-[:REPORTS_TO*]-(e)
+RETURN length(p) AS level, e.name, e.job ORDER BY level, e.name;
+```
+```text out
+ level | e.name | e.job
+-------+--------+-----------
+ 1     | Farida | Warehouse
+ 1     | Kiran  | Warehouse
+ 2     | Tom    | Driver
+(3 rows)
+```
+
+**7. Customers who have never bought anything from the category "home".**
+
+```cypher run
+MATCH (c:Customer)
+OPTIONAL MATCH (c)-[:PLACED]->()-[:CONTAINS]->(p)-[:IN]->(:Category {name: 'home'})
+WITH c, count(p) AS n WHERE n = 0
+RETURN c.name ORDER BY c.name;
+```
+```text out
+ c.name
+--------
+ Ravi
+ Sara
+ Vikram
+(3 rows)
+```
+
+## Situations
+
+**"The page with the friends of friends takes 20 seconds, but only for a few people."** These few have thousands of friends. `PROFILE` with one of them. An upper limit, `DISTINCT` early, and for people with very many friends a prepared result.
+
+**"After the import there are two of every city."** `MERGE` on a whole pattern, or no constraint. Put them together (`apoc.refactor.mergeNodes`), create the constraint, correct the import.
+
+**"We want to put all our data into Neo4j."** Ask which questions they can't answer today. If they're about sums, they need a warehouse. Usually the best is: orders stay in PostgreSQL, the connections go into the graph as a copy.
+
+**"Design 'people you may know' for 50 million users."** Friends of friends, sorted by common friends. Per person 200 friends × 200 = 40,000 paths, that's fine while you wait. For people with 5,000 friends, compute at night. New friendships by event. Store the first 100 suggestions, and filter blocked people when showing them.
+
+## Try it yourself
+
+1. Do the seven queries again tomorrow, without looking.
+2. Explain a graph database to somebody who doesn't program. In two minutes, with a pen.
+3. The free certification of GraphAcademy is a good goal for a date.

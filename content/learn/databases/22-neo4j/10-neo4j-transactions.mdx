@@ -1,0 +1,128 @@
+---
+title: "Neo4j: transactions and locks"
+summary: "What read committed means for a graph, how two sales get in each other's way, and why your code must be able to run twice."
+needs: [cypher-writing, isolation-levels]
+goals: ["Avoid a lost update", "Live with deadlocks", "Choose between implicit and explicit transactions"]
+cover: { viz: graphdb/lostSet, step: 3 }
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Reading takes no lock. If you compute from what you've read, take the lock first.", "Deadlocks happen. Drivers repeat the work by themselves, if you give them a function.", "Keep transactions short: they hold memory and locks."]
+related: [isolation-levels, locks-and-deadlocks, acid-and-base, neo4j-apps]
+sources: [["Neo4j Operations Manual: Transaction management", "https://neo4j.com/docs/operations-manual/current/database-internals/transaction-management/"], ["Neo4j Operations Manual: Locks and deadlocks", "https://neo4j.com/docs/operations-manual/current/database-internals/locks-deadlocks/"]]
+---
+Every query runs in a transaction. If you don't start one, it gets one of its own. All of it counts, or nothing, including relationships: there's never an arrow to a node that was rolled back.
+
+## Read committed
+
+You see what others have **committed**, nothing half-finished. But if you read twice, you may see two different things, because someone committed in between. A long query may even see a node from before a change and its neighbour from after it. PostgreSQL behaves the same by default, only that it takes a picture for each statement.
+
+For a single value that depends on another, this is what goes wrong:
+
+<Viz name="graphdb/lostSet" />
+
+So let the **database** compute, in one step:
+
+```cypher
+MATCH (p:Product {id: $id})
+SET p.stock = p.stock - 1
+RETURN p.stock
+```
+
+Neo4j sees that the new value depends on the old one and takes the lock before reading. If there's more in between, say so yourself:
+
+```cypher
+MATCH (p:Product {id: $id})
+SET p.locked = true                 // from here on, others wait
+WITH p WHERE p.stock > 0
+SET p.stock = p.stock - 1
+REMOVE p.locked
+RETURN p.stock
+```
+
+If no row comes back, it was sold out. But watch out: then `REMOVE` hasn't run either, and the marker would stay. So roll back if there's no row.
+
+## What gets locked
+
+| You do | Locked |
+|---|---|
+| Read | Nothing |
+| Change a property | That node or relationship |
+| Create or delete a relationship | Both its ends, to some extent. So many writers on one **dense** node wait for each other |
+| `MERGE` with a unique constraint | The value in the index, even if it isn't there yet |
+| Create an index or constraint | The label |
+
+The locks are kept until the end of the transaction.
+
+## Deadlocks
+
+Transaction 1 has Asha and wants Ravi, transaction 2 has Ravi and wants Asha. Neo4j notices the circle and ends one of them with `DeadlockDetected`.
+
+<Viz name="engine/deadlock" />
+
+- **Sort** what you change: `UNWIND $rows AS row WITH row ORDER BY row.id …`
+- Change **nodes first, relationships later**, and load relationships with one thread for each group of nodes.
+- Keep transactions short.
+- And repeat. It's no mistake of yours, it belongs to life with locks.
+
+## Let the driver repeat
+
+The drivers have functions that do the work again after a deadlock, a lost connection or a change of leader:
+
+```py
+def sell(tx, product_id):
+    row = tx.run("""
+        MATCH (p:Product {id: $id}) WHERE p.stock > 0
+        SET p.stock = p.stock - 1
+        RETURN p.stock AS left
+    """, id=product_id).single()
+    return row and row["left"]
+
+with driver.session(database="shop") as session:
+    left = session.execute_write(sell, 5)     # may call sell() more than once
+```
+
+<Note kind="trap" title="Your function may run twice">
+So nothing may happen in it that can't be repeated: no e-mail, no payment. Do these after the transaction, or with an [outbox](/learn/system-design/outbox-and-cdc).
+</Note>
+
+## Three ways to run one
+
+| | When |
+|---|---|
+| `driver.execute_query(…)` | One query. The normal case |
+| `session.execute_read` / `execute_write` | Several queries that belong together |
+| `session.begin_transaction()` | Full control. You must do the repeating yourself |
+
+`CALL (…) { … } IN TRANSACTIONS` opens its own small transactions. So it can only be in a query that isn't part of a larger one. In the browser, put `:auto` in front.
+
+## See and stop
+
+```cypher
+SHOW TRANSACTIONS
+YIELD transactionId, username, currentQuery, elapsedTime, status, activeLockCount
+WHERE elapsedTime > duration('PT30S')
+RETURN transactionId, username, currentQuery, elapsedTime
+```
+
+```cypher
+TERMINATE TRANSACTIONS 'neo4j-transaction-123'
+```
+
+Set `db.transaction.timeout`, so that a forgotten one ends by itself.
+
+## Interview questions
+
+<Check q="Which isolation level does Neo4j have?">
+Read committed. Stricter behaviour is possible by taking write locks on purpose, for example by setting a property on the node before reading it.
+</Check>
+<Check q="How do you make sure that a counter is right?">
+Compute in the query: `SET p.stock = p.stock - 1`. Never read in the app, compute there and write back.
+</Check>
+<Check q="Why do drivers want a function instead of a query?">
+So that they can run the whole piece of work again if it fails for a passing reason. That's why it must do no harm to run it twice.
+</Check>
+
+## Try it yourself
+
+1. Open two `cypher-shell` windows. In both `:begin`, change the same node, and watch the second one wait.
+2. Make a deadlock with these two windows.
+3. In a program of yours, find a place where a number is read, changed in code, and written back.

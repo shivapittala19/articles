@@ -1,0 +1,109 @@
+---
+title: "Neo4j on the inside"
+summary: "How nodes and relationships lie on disk, why following one is so quick, what the page cache does, and how a query is carried out."
+needs: [neo4j, write-ahead-log]
+goals: ["Explain index-free adjacency down to the bytes", "Estimate how much memory a graph needs", "Know the difference between the runtimes"]
+cover: { viz: graphdb/chainWalk, step: 2 }
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Records of a fixed size: the position is a multiplication, not a search.", "The page cache should hold the graph. The heap holds queries and transactions.", "Block format keeps what belongs together in one place. It's the standard in Enterprise."]
+related: [neo4j-performance, b-trees, write-ahead-log, join-algorithms]
+sources: [["Neo4j Operations Manual: Store formats", "https://neo4j.com/docs/operations-manual/current/database-internals/store-formats/"], ["Neo4j Operations Manual: Memory configuration", "https://neo4j.com/docs/operations-manual/current/performance/memory-configuration/"], ["Cypher Manual: Runtime concepts", "https://neo4j.com/docs/cypher-manual/current/planning-and-tuning/runtimes/concepts/"]]
+---
+"Following a relationship is just a jump." Let's look at what that means on the disk.
+
+## Records in a row
+
+<Viz name="graphdb/chainWalk" />
+
+In the classic format (called `standard` or `aligned`), these are the sizes:
+
+| Record | Bytes | Contains |
+|---|---|---|
+| Node | 15 | Where its first relationship is, where its first property is, its labels |
+| Relationship | 34 | Both ends, type, and the next and previous one **for both ends** |
+| Property | 41 | Up to four small values, and where the next one is |
+| Long texts and lists | Blocks of 128 | In files of their own |
+
+A graph with 10 million nodes, 100 million relationships and some properties each:
+
+```python
+MB = 1_000_000
+nodes = 10_000_000 * 15 / MB
+relationships = 100_000_000 * 34 / MB
+properties = (10_000_000 * 2 + 100_000_000 * 1) * 41 / MB      # two records for each node, one for each relationship
+total = nodes + relationships + properties
+print(f"nodes {nodes:,.0f} MB, relationships {relationships:,.0f} MB, properties {properties:,.0f} MB")
+print(f"together {total / 1000:.1f} GB, so a page cache of about {total * 1.2 / 1000:.0f} GB")
+```
+
+That's the rule of thumb for the page cache: the size of the store files, plus a fifth for growth.
+
+Note what takes the most room: **properties on relationships**. Leave out the ones that nobody reads.
+
+### Dense nodes
+
+A node with a handful of relationships has them in one long chain, all types mixed. From 50 on, Neo4j makes a **group for each type and direction**. Then `-[:PLACED]->` goes straight to the right chain, even if there are a million `LIKES` as well. That's why precise types pay.
+
+### Block format
+
+Jumping from record to record is fine in memory, and bad on disk. The newer **block format** keeps a node, its properties and the first relationships together in one block of 128 bytes or more, all in one file. Fewer jumps, larger limits. It's the standard for new databases in Enterprise and in Aura. Community uses `aligned`.
+
+```cypher
+SHOW DATABASES YIELD name, store
+```
+
+## Memory
+
+| | What's in it | If it's too small |
+|---|---|---|
+| **Page cache** | Pages of the store files | The disk is asked. Everything becomes slower, by a lot |
+| **Heap** | Plans, rows on the way, changes of open transactions | Long pauses for cleaning, or a query is ended |
+| **Outside** | The operating system, Lucene's files for full-text and vector indexes | The machine swaps. The worst of all |
+
+Two numbers to watch: the **hit ratio** of the page cache (above 98% is good), and the time that Java spends cleaning up.
+
+## From text to rows
+
+1. **Parse**, and check names and types.
+2. **Look in the plan cache.** The same text with other parameters? Then steps 1 and 3 are saved.
+3. **Plan.** Several plans are built and compared by their estimated cost.
+4. **Run** it.
+
+For the last step there are three engines:
+
+| Runtime | How | Edition |
+|---|---|---|
+| **Slotted** | Row by row, one step after the other | Community |
+| **Pipelined** | Several steps melted together, rows in batches | Enterprise, the default |
+| **Parallel** | One query on many cores | Enterprise, for big reading queries. `CYPHER runtime=parallel MATCH …` |
+
+## What a commit does
+
+Change in memory, note in the transaction log, "done", store files later. The same as in [every serious database](/learn/databases/write-ahead-log). A **checkpoint** writes the changed pages to the files, every 15 minutes or after 100,000 transactions, and after that, old logs can go.
+
+After a crash, the log is replayed from the last checkpoint. In the log of the server you'll read "Recovery required".
+
+## Ids
+
+Internally, each node has a number: its place in the file. If you delete a node, the place is **used again**. So never keep `elementId(n)` outside of a transaction. The customer 4711 of today may be a product tomorrow. Give things a key of your own.
+
+## Interview questions
+
+<Check q="How can Neo4j find a node by its internal id without an index?">
+All node records have the same size. The position in the file is the id times the size. One calculation, one read.
+</Check>
+<Check q="How large should the page cache be?">
+Large enough for the store files plus some growth. If that's not possible, as large as the machine allows, and then choose queries and model so that the hot part fits.
+</Check>
+<Check q="What happens to relationships when a node gets very many?">
+From 50 on, they're grouped by type and direction, so a query that names both doesn't have to pass the others.
+</Check>
+<Check q="Why shouldn't you store internal ids in another system?">
+Because they're given out again after a deletion. Use a property with a unique constraint.
+</Check>
+
+## Try it yourself
+
+1. Put the numbers of a graph you know into the Python code. Does it fit into your laptop?
+2. Look at the files in `/data/databases/neo4j`. Which one is the largest?
+3. Run a query twice after a restart. How much quicker is the second time, and why?

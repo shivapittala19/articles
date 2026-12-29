@@ -1,0 +1,276 @@
+---
+title: "Cypher: asking more"
+summary: "Counting, collecting, optional parts, subqueries, lists and pages. The heart of it is WITH, which joins small steps to a big query."
+needs: [cypher-basics]
+goals: ["Group, count and collect", "Build a long query out of steps with WITH", "Use subqueries where SQL people would write a join"]
+cover: { viz: graphdb/withRows, step: 2 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["There's no `GROUP BY`. Whatever isn't aggregated is what you group by.", "`WITH` ends a part. Only what you name in it goes on.", "`OPTIONAL MATCH` is the outer join. `COUNT { … }` and `EXISTS { … }` ask without making more rows."]
+related: [cypher-paths, cypher-25, neo4j-performance, postgresql-queries]
+sources: [["Cypher Manual: WITH", "https://neo4j.com/docs/cypher-manual/current/clauses/with/"], ["Cypher Manual: Aggregating functions", "https://neo4j.com/docs/cypher-manual/current/functions/aggregating/"], ["Cypher Manual: Subqueries", "https://neo4j.com/docs/cypher-manual/current/subqueries/"], ["Cypher Manual: OPTIONAL MATCH", "https://neo4j.com/docs/cypher-manual/current/clauses/optional-match/"]]
+---
+## Count and collect
+
+```cypher run
+MATCH (c:Customer)-[:PLACED]->(o:Order)-[x:CONTAINS]->(p:Product)
+WHERE o.status <> 'cancelled'
+RETURN c.name, count(DISTINCT o) AS orders, sum(x.quantity * x.price) AS spent
+ORDER BY spent DESC;
+```
+```text out
+ c.name | orders | spent
+--------+--------+--------
+ Asha   | 3      | 5460.0
+ Sara   | 2      | 3570.0
+ Ravi   | 1      | 2400.0
+ John   | 1      | 1250.0
+(4 rows)
+```
+
+Where's the `GROUP BY`? There isn't one. Everything in `RETURN` that **isn't** an aggregate is what you group by. Here that's `c.name`.
+
+`count(*)` counts rows, `count(x)` counts those where `x` isn't NULL, `count(DISTINCT x)` the different ones. Also `sum`, `avg`, `min`, `max`, `stDev`, `percentileCont`.
+
+And one that SQL people learn to love, **collect**: it makes a list out of a group.
+
+```cypher run
+MATCH (k:Category)<-[:IN]-(p:Product)
+RETURN k.name AS category, collect(p.name) AS products, min(p.price) AS from_
+ORDER BY category;
+```
+```text out
+ category | products                             | from_
+----------+--------------------------------------+-------
+ grocery  | ["Filter coffee", "Masala tea"]      | 180
+ home     | ["Desk lamp", "Cotton blanket"]      | 890
+ kitchen  | ["Steel tumbler", "Pressure cooker"] | 150
+ office   | ["Notebook"]                         | 90
+(4 rows)
+```
+
+No repeated rows, no putting together in the app. Even nested, as the app needs it:
+
+```cypher run
+MATCH (c:Customer {name: 'Sara'})-[:PLACED]->(o)-[x:CONTAINS]->(p)
+WITH c, o, collect({product: p.name, quantity: x.quantity}) AS items
+WITH c.name AS name, collect({id: o.id, items: items}) AS orders
+RETURN {name: name, orders: orders} AS sara;
+```
+```text out
+ sara
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ {name: "Sara", orders: [{id: 105, items: [{product: "Filter coffee", quantity: 1}, {product: "Steel tumbler", quantity: 2}, {product: "Notebook", quantity: 5}]}, {id: 108, items: [{product: "Pressure cooker", quantity: 1}]}]}
+(1 row)
+```
+
+## WITH: one step after the other
+
+<Viz name="graphdb/withRows" />
+
+```cypher run
+MATCH (c:Customer)-[:PLACED]->(o)
+WITH c, count(o) AS n
+WHERE n > 1
+MATCH (c)-[:LIVES_IN]->(t)
+RETURN c.name, n, t.name AS city ORDER BY n DESC;
+```
+```text out
+ c.name | n | city
+--------+---+-----------
+ Asha   | 3 | Bengaluru
+ Sara   | 2 | Bengaluru
+(2 rows)
+```
+
+`WITH` is also the place to sort and cut in the middle. *The three dearest products, and who bought them*:
+
+```cypher run
+MATCH (p:Product)
+WITH p ORDER BY p.price DESC LIMIT 3
+OPTIONAL MATCH (p)<-[:CONTAINS]-()<-[:PLACED]-(c)
+RETURN p.name, p.price, collect(DISTINCT c.name) AS buyers ORDER BY p.price DESC;
+```
+```text out
+ p.name          | p.price | buyers
+-----------------+---------+-------------------
+ Pressure cooker | 2400    | ["Ravi", "Sara"]
+ Desk lamp       | 1150    | ["Meera", "Asha"]
+ Cotton blanket  | 890     | ["John"]
+(3 rows)
+```
+
+## If it's there
+
+`MATCH` drops everything that doesn't fit completely. `OPTIONAL MATCH` keeps the row and fills in NULL, like a [left join](/learn/databases/first-database).
+
+```cypher run
+MATCH (c:Customer)
+OPTIONAL MATCH (c)-[:LIVES_IN]->(t)
+OPTIONAL MATCH (c)-[:PLACED]->(o)
+RETURN c.name, coalesce(t.name, 'unknown') AS city, count(o) AS orders
+ORDER BY c.name;
+```
+```text out
+ c.name | city      | orders
+--------+-----------+--------
+ Asha   | Bengaluru | 3
+ John   | Kochi     | 1
+ Meera  | Chennai   | 1
+ Ravi   | Hyderabad | 1
+ Sara   | Bengaluru | 2
+ Vikram | unknown   | 0
+(6 rows)
+```
+
+<Note kind="trap" title="Two optional parts multiply each other">
+With three orders and two friends, two `OPTIONAL MATCH` one after the other give **six** rows, and `count(o)` says 6. Count the first with `WITH` before you go to the second, or use a subquery.
+</Note>
+
+## Asking without more rows
+
+**Is there one?** and **how many?**, in the middle of a condition:
+
+```cypher
+MATCH (c:Customer)
+WHERE EXISTS { (c)-[:PLACED]->(o:Order) WHERE o.status = 'open' }
+RETURN c.name, COUNT { (c)-[:KNOWS]-() } AS friends
+```
+
+`COLLECT { … }` makes a list the same way. They never change the number of rows, so they can't multiply anything. That makes them the best answer to the trap above.
+
+**None of them.** The pattern itself can be a condition:
+
+```cypher run
+MATCH (p:Product)
+WHERE NOT (p)<-[:CONTAINS]-()
+RETURN p.name;
+```
+```text out
+ p.name
+--------
+(0 rows)
+```
+
+Everything has been sold at least once. And who has never ordered?
+
+```cypher run
+MATCH (c:Customer) WHERE NOT (c)-[:PLACED]->() RETURN c.name;
+```
+```text out
+ c.name
+--------
+ Vikram
+(1 row)
+```
+
+**A whole query for each row**, with `CALL`. *The latest order of every customer*, the problem that needs a [window function](/learn/databases/postgresql-queries) in SQL:
+
+```cypher
+MATCH (c:Customer)
+CALL (c) {
+  MATCH (c)-[:PLACED]->(o)
+  RETURN o ORDER BY o.orderedOn DESC LIMIT 1
+}
+RETURN c.name, o.id, o.orderedOn
+```
+
+The names in the round brackets are what goes in. (Older versions, and the engine I ran the examples on, write `CALL { WITH c … }`.) Run with that form:
+
+```cypher run 5
+MATCH (c:Customer)
+CALL {
+  WITH c
+  MATCH (c)-[:PLACED]->(o)
+  RETURN o ORDER BY o.orderedOn DESC LIMIT 1
+}
+RETURN c.name, o.id, o.orderedOn ORDER BY c.name;
+```
+```text out
+ c.name | o.id | o.orderedOn
+--------+------+-------------
+ Asha   | 106  | 2026-11-02
+ John   | 107  | 2026-11-19
+ Meera  | 104  | 2026-10-08
+ Ravi   | 102  | 2026-09-17
+ Sara   | 108  | 2026-12-01
+(5 rows)
+```
+
+`OPTIONAL CALL` also keeps customers without any order.
+
+## Lists
+
+```cypher run
+WITH [3, 1, 4, 1, 5] AS l
+RETURN size(l) AS n, l[0] AS first, l[-1] AS last, l[1..3] AS part,
+       [x IN l WHERE x > 2 | x * 10] AS big, reduce(s = 0, x IN l | s + x) AS total;
+```
+```text out
+ n | first | last | part   | big          | total
+---+-------+------+--------+--------------+-------
+ 5 | 3     | 5    | [1, 4] | [30, 40, 50] | 14
+(1 row)
+```
+
+| What | How |
+|---|---|
+| Take a list apart, one row for each item | `UNWIND l AS x` |
+| Numbers from 1 to 5 | `range(1, 5)` |
+| Does it hold for all, any, none, exactly one? | `all(x IN l WHERE x > 0)`, `any`, `none`, `single` |
+| Properties along a path | `[n IN nodes(p) \| n.name]` |
+| A map with some properties of a node | `c {.name, .joined, city: t.name}` |
+
+## If, then
+
+```cypher run
+MATCH (p:Product)
+RETURN p.name, CASE WHEN p.price < 200 THEN 'cheap' WHEN p.price < 1000 THEN 'normal' ELSE 'dear' END AS level
+ORDER BY p.price;
+```
+```text out
+ p.name          | level
+-----------------+--------
+ Notebook        | cheap
+ Steel tumbler   | cheap
+ Masala tea      | cheap
+ Filter coffee   | normal
+ Cotton blanket  | normal
+ Desk lamp       | dear
+ Pressure cooker | dear
+(7 rows)
+```
+
+## NULL
+
+As in SQL, NULL means "not known", and `NULL = NULL` isn't true. A property that isn't there **is** NULL. So `WHERE c.vip = false` doesn't find customers without the property `vip`. Write `WHERE coalesce(c.vip, false) = false`.
+
+## Pages
+
+`ORDER BY o.id SKIP 20 LIMIT 10`. It has the same weakness as everywhere: page 1,000 [reads all pages before it](/learn/databases/postgresql-queries). Better: `WHERE o.id > $last ORDER BY o.id LIMIT 10`.
+
+## Two results in one
+
+`UNION` puts the rows of two queries under each other and removes repeated ones. `UNION ALL` keeps them, and is quicker. The columns must have the same names.
+
+## Interview questions
+
+<Check q="How do you group in Cypher?">
+By what isn't aggregated. `RETURN c.name, count(o)` groups by `c.name`. Careful: `RETURN c, count(o)` groups by the node, so two customers of the same name stay apart.
+</Check>
+<Check q="What does WITH do?">
+It ends a part of the query and hands named results to the next one. In it you can aggregate, sort, cut and filter (as with `HAVING`). Variables you don't name are gone.
+</Check>
+<Check q="Your count is too high after a second OPTIONAL MATCH. Why?">
+Because rows multiply: every order with every friend. Aggregate in between with `WITH`, use `count(DISTINCT …)`, or `COUNT { … }`.
+</Check>
+<Check q="How do you get the top 3 for each group?">
+With `CALL (group) { MATCH … RETURN … ORDER BY … LIMIT 3 }`. Or sort, collect, and cut the list: `collect(x)[..3]`.
+</Check>
+
+## Try it yourself
+
+1. Turnover for each city. In which row does Vikram appear?
+2. For each customer, the dearest product they ever bought.
+3. Which pairs of products were in the same order? Count how often. (Write `a.id < b.id`, or each pair comes twice.)

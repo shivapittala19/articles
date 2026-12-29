@@ -1,0 +1,133 @@
+---
+title: "Neo4j: running it"
+summary: "Backup that you've tested, what to watch, upgrades, and twelve problems with their cures."
+needs: [neo4j-setup, neo4j-inside]
+goals: ["Back up and restore", "Set up the eight alarms that matter", "Upgrade without fear"]
+cover: { viz: graphdb/loading, step: 2 }
+checked: 2026-12-30
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Community: stop, dump, start. Enterprise: backup while running.", "A backup that was never restored isn't one.", "Always go over 5.26 when you come from an older version."]
+related: [postgresql-operations, postgresql-backup, neo4j-cluster, system-design/observability]
+sources: [["Neo4j Operations Manual: Backup and restore", "https://neo4j.com/docs/operations-manual/current/backup-restore/"], ["Neo4j Operations Manual: Monitoring", "https://neo4j.com/docs/operations-manual/current/monitoring/"], ["Neo4j: Upgrade and migration guide", "https://neo4j.com/docs/upgrade-migration-guide/current/"]]
+---
+## Backup
+
+**Community**, with the database stopped:
+
+```bash
+docker stop neo4j
+docker run --rm -v neo4j_data:/data -v "$PWD/backup:/backup" neo4j:2026.11.0 \
+  neo4j-admin database dump neo4j --to-path=/backup
+docker start neo4j
+```
+
+And back:
+
+```bash
+neo4j-admin database load neo4j --from-path=/backup --overwrite-destination=true
+```
+
+**Enterprise**, while it's running. The first one is complete, the next ones only fetch what's new:
+
+```bash
+neo4j-admin database backup shop --to-path=/backup --type=AUTO
+neo4j-admin database restore shop_test --from-path=/backup --restore-until="2026-12-30 16:41:59"
+```
+
+<Viz name="servers/pitr" />
+
+`shop_test` is no accident: always restore **next to** the original. Then `CREATE DATABASE shop_test`, look, count, and only then switch over.
+
+| Checks | How |
+|---|---|
+| Are the files healthy? | `neo4j-admin database check shop` |
+| Is everything there? | Restore, and compare the counts of each label |
+| Do you still have it if the building burns? | Copy it to [object storage](/learn/cloud/object-storage) in another region |
+
+`neo4j-admin database copy` also writes a tidy copy without gaps. Use that to shrink a database after deleting much.
+
+## What to watch
+
+| | Alarm when |
+|---|---|
+| Hit ratio of the page cache | Below 95% for some minutes |
+| Heap after cleaning up | Above 80% |
+| Pauses of Java | Longer than 1 s |
+| Open transactions, and the age of the oldest | Older than 5 minutes |
+| Bolt threads that are busy | All of them |
+| Disk | 80% full |
+| Checkpoints | None for an hour |
+| In a cluster: how far behind | Growing |
+
+Enterprise gives all of it to Prometheus (`server.metrics.prometheus.enabled=true`). For Community, a small script that asks `SHOW TRANSACTIONS` and the operating system does most of it.
+
+The **query log** is the best source of all: `db.logs.query.enabled=INFO` with `db.logs.query.threshold=500ms`. Once a week, add up by query: what took the most time altogether?
+
+## Getting data in
+
+<Viz name="graphdb/loading" />
+
+The commands are in [Writing and importing](/learn/databases/cypher-writing).
+
+## Upgrade
+
+- **Within 2025 and 2026**: put in the new version, start it. In a cluster one server after the other, without a pause.
+- **From 5.26**: directly to 2025 or 2026. Install Java 21 first. In Enterprise, move the databases to `block` format before.
+- **From 4.4 or older**: first to **5.26**, then further. `neo4j-admin database migrate` changes the store.
+
+Each time: read the list of changes, make a backup, test with a copy, look at the plans of your ten most important queries. And for the language, go through [Cypher 5 and 25](/learn/databases/cypher-25).
+
+Take an LTS version for anything that shouldn't change every month.
+
+## Twelve problems
+
+**It doesn't start.** `logs/neo4j.log`. A wrong setting is named there. Often: not enough memory for heap and page cache.
+
+**"OutOfMemoryError" or `MemoryPoolOutOfMemoryError`.** One query wants too much. The second one is the good case: only that query was ended. Look for `Eager`, for a missing limit, for a change without batches.
+
+**Everything is slow since the restart.** The cache is empty. It fills by itself. Enterprise remembers which pages were warm.
+
+**A query is quick in the browser and slow in the app.** The browser cuts off after 1,000 rows. Or the app sends no parameters.
+
+**One query is suddenly slow.** The data has grown and the plan has changed. Compare with `EXPLAIN`. `CALL db.resampleIndex('name')` refreshes the counts of an index.
+
+**`DeadlockDetected`.** Normal now and then. Often? Then [sort the changes](/learn/databases/neo4j-transactions).
+
+**Disk full.** Mostly old transaction logs. Look at `db.tx_log.rotation.retention_policy`. **Don't delete them by hand** while it's running. Then query logs, then forgotten dumps.
+
+**Too many open files.** Set the limit for the user to 40,000 or more.
+
+**Transactions stay open.** A program forgot to close its session. `SHOW TRANSACTIONS`, and a timeout.
+
+**A database is `offline` or `quarantined`.** `SHOW DATABASES` says why, in the column `statusMessage`.
+
+**The cluster has no leader.** Too few primaries are reachable. Network first, then the logs, and only then a recovery by hand.
+
+**Counts don't match after an import.** Rows with an empty key, or a `MATCH` that found nothing and silently left the row out. Count before and after each step.
+
+## The calendar
+
+| | |
+|---|---|
+| Daily | Did the backup run? How large is it? |
+| Weekly | Query log, disk, oldest transaction |
+| Monthly | Indexes without readers, updates |
+| Quarterly | **Restore**, with a clock in your hand |
+
+## Interview questions
+
+<Check q="How do you back up the Community Edition?">
+Stop the database, `neo4j-admin database dump`, start it. The pause is as long as the dump. If that's not acceptable, a snapshot of the disk with the database stopped for a moment, or Enterprise.
+</Check>
+<Check q="What do you look at first when Neo4j is slow?">
+The running transactions, then the query log. After that the hit ratio of the page cache and the pauses for cleaning. A single bad query is more likely than a wrong setting.
+</Check>
+<Check q="How do you get from 4.4 to 2026?">
+In two steps: to 5.26 LTS, then to the current version. In between, adapt the queries, since version 5 removed old syntax.
+</Check>
+
+## Try it yourself
+
+1. Make a dump, load it into a second container, and compare the counts.
+2. Switch on the query log with a threshold of 0 for an hour. Which query is asked most often?
+3. Write down what you'd do if the disk of the server were gone. How long would it take?

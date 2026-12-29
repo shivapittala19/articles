@@ -1,0 +1,177 @@
+---
+title: Graph algorithms
+summary: "Who is important, who belongs together, who's similar, and what's the best way? The four families of graph algorithms, with real results on small graphs."
+needs: [graph-databases]
+goals: ["Match the question to one of four families", "Explain PageRank and communities without formulas", "Know what each algorithm costs"]
+cover: { viz: graphdb/rank, step: 4 }
+graph: shop
+tested: ["FalkorDB", "Python 3"]
+takeaways: ["Centrality: who's important. Community: who belongs together. Similarity: who's alike. Paths: how to get there.", "The result is only as good as the arrows you feed in.", "Run them on a copy in memory, not on the live database."]
+related: [neo4j-data-science, dsa/graph-traversal, dsa/shortest-paths, dsa/union-find]
+sources: [["Neo4j Graph Data Science: Algorithms", "https://neo4j.com/docs/graph-data-science/current/algorithms/"], ["Page et al.: The PageRank citation ranking (1999)", "http://ilpubs.stanford.edu:8090/422/"]]
+---
+A query answers a question about **some** nodes: Asha's friends. An algorithm answers one about **all** of them at once: who's the most important person in the whole network? It looks at everything, often many times over.
+
+## Four families
+
+| The question | Family | The well-known ones |
+|---|---|---|
+| Who's important? | **Centrality** | Degree, PageRank, betweenness |
+| Who belongs together? | **Community** | Connected components, Louvain, Leiden, label propagation |
+| Who's alike? | **Similarity** | Node similarity (Jaccard), nearest neighbours |
+| How do I get there? | **Paths** | Breadth first, Dijkstra, A*, minimum spanning tree |
+
+## Who's important?
+
+The simplest answer is **degree**: count the arrows.
+
+```cypher run
+MATCH (c:Customer)-[:KNOWS]-(x)
+RETURN c.name, count(x) AS degree ORDER BY degree DESC, c.name;
+```
+```text out
+ c.name | degree
+--------+--------
+ Asha   | 2
+ John   | 2
+ Meera  | 2
+ Ravi   | 2
+ Sara   | 2
+ Vikram | 2
+(6 rows)
+```
+
+In this little ring everybody has two, so it says nothing. **PageRank** asks further: who are the ones that point at you?
+
+<Viz name="graphdb/rank" />
+
+It helps to see that there's no magic in it. The whole algorithm:
+
+```python
+def pagerank(links, rounds=20, damping=0.85):
+    nodes = sorted({x for pair in links for x in pair})
+    out = {n: [b for a, b in links if a == n] for n in nodes}
+    rank = {n: 1 / len(nodes) for n in nodes}
+    for _ in range(rounds):
+        idle = sum(rank[n] for n in nodes if not out[n])        # nodes without a way out share with all
+        new = {n: (1 - damping) / len(nodes) + damping * idle / len(nodes) for n in nodes}
+        for n in nodes:
+            for to in out[n]:
+                new[to] += damping * rank[n] / len(out[n])
+        rank = new
+    return rank
+
+links = [("blog", "home"), ("shop", "home"), ("help", "home"), ("news", "shop"), ("home", "shop"), ("help", "blog"), ("news", "help")]
+for name, value in sorted(pagerank(links).items(), key=lambda x: -x[1]):
+    print(f"{name:5} {value:.3f}")
+```
+
+**Betweenness** asks something else: on how many shortest ways do you lie? That finds the **bridges**: the one server that all traffic goes through, the one colleague without whom two departments wouldn't talk. It's costly, since it needs the shortest ways between all pairs. For big graphs it's estimated from a sample.
+
+```cypher run
+CREATE (:P {n: 'a1'}), (:P {n: 'a2'}), (:P {n: 'a3'}), (:P {n: 'bridge'}), (:P {n: 'b1'}), (:P {n: 'b2'}), (:P {n: 'b3'});
+UNWIND [['a1','a2'], ['a2','a3'], ['a1','a3'], ['a3','bridge'], ['bridge','b1'], ['b1','b2'], ['b2','b3'], ['b1','b3']] AS e
+MATCH (x:P {n: e[0]}), (y:P {n: e[1]})
+CREATE (x)-[:TALKS_TO]->(y), (y)-[:TALKS_TO]->(x);
+CALL algo.betweenness({nodeLabels: ['P'], relationshipTypes: ['TALKS_TO']}) YIELD node, score
+RETURN node.n AS who, score ORDER BY score DESC, who LIMIT 4;
+```
+```text out
+ who    | score
+--------+-------
+ bridge | 18.0
+ a3     | 16.0
+ b1     | 16.0
+ a1     | 0.0
+(4 rows)
+```
+
+(`algo.…` is FalkorDB's name. In Neo4j it's `gds.betweenness.stream`, see [Graph Data Science](/learn/databases/neo4j-data-science).)
+
+## Who belongs together?
+
+**Connected components**: which nodes can reach each other at all? One pass over the graph, basically [union-find](/learn/dsa/union-find). Always run this first. It shows whether your graph is one big thing or a thousand islands, and it's the way to find out that five accounts are really one person.
+
+**Louvain and Leiden** go further. Within one connected graph they look for groups with **many arrows inside and few to the outside**. Each node joins the neighbour's group that improves this the most, until nothing changes. Leiden is the newer one, and guarantees that a group really hangs together.
+
+**Label propagation**: everyone starts with their own colour, and again and again takes the most frequent colour among the neighbours. Very quick, and a bit different each time.
+
+```cypher run
+MATCH (n:P) SET n.start = 1;
+CALL algo.WCC({nodeLabels: ['P', 'Customer'], relationshipTypes: ['TALKS_TO', 'KNOWS']}) YIELD node, componentId
+RETURN labels(node)[0] AS kind, count(*) AS members, count(DISTINCT componentId) AS islands ORDER BY kind;
+```
+```text out
+ kind     | members | islands
+----------+---------+---------
+ Customer | 6       | 1
+ P        | 7       | 1
+(2 rows)
+```
+
+## Who's alike?
+
+Two customers are alike if they bought the same things. **Jaccard** is a fraction: things in common, divided by things altogether. In plain Cypher:
+
+```cypher run
+MATCH (a:Customer)-[:PLACED]->()-[:CONTAINS]->(p:Product)
+WITH a, collect(DISTINCT p.id) AS mine
+MATCH (b:Customer)-[:PLACED]->()-[:CONTAINS]->(q:Product)
+WHERE b.id > a.id
+WITH a, b, mine, collect(DISTINCT q.id) AS theirs
+WITH a, b, size([x IN mine WHERE x IN theirs]) AS common, size(mine) AS m, size(theirs) AS t
+WHERE common > 0
+RETURN a.name, b.name, common, round(100.0 * common / (m + t - common)) AS percent
+ORDER BY percent DESC, a.name, b.name;
+```
+```text out
+ a.name | b.name | common | percent
+--------+--------+--------+---------
+ Asha   | Sara   | 3      | 50.0
+ Ravi   | Sara   | 1      | 25.0
+ Asha   | Meera  | 1      | 20.0
+ Asha   | John   | 1      | 17.0
+(4 rows)
+```
+
+That's fine for a hundred customers. For a million, comparing all pairs is a million million. The library is clever about it and only looks at pairs that share something.
+
+## How do I get there?
+
+The shortest way by number of steps is [breadth-first search](/learn/dsa/graph-traversal). If the arrows have a cost, it's [Dijkstra](/learn/dsa/shortest-paths), and with places on a map A*. How to write them in Cypher is in [Paths](/learn/databases/cypher-paths).
+
+## What it costs
+
+| Algorithm | Work, roughly | On a graph with 100 million arrows |
+|---|---|---|
+| Degree, components | Once over all arrows | Seconds |
+| PageRank, label propagation | 10 to 20 times over all arrows | Under a minute to minutes |
+| Louvain, Leiden | A few rounds, each a few passes | Minutes |
+| Betweenness, exact | One full search **from every node** | Days. Take a sample |
+
+These are orders of magnitude for a good machine and a graph that fits into memory, not measurements.
+
+<Note kind="trap" title="Rubbish in, authority out">
+PageRank over "who e-mailed whom" crowns the newsletter robot. Before you run anything, ask what an arrow **means**, and take out the ones that don't mean it.
+</Note>
+
+## Interview questions
+
+<Check q="Explain PageRank in two sentences.">
+A node is important if important nodes point at it. Each node hands its value on along its arrows, again and again, until the numbers settle, and a small part is given to all alike.
+</Check>
+<Check q="Degree or betweenness: who is the bottleneck in a network?">
+Betweenness. A bridge between two halves may have only two connections, and still everything passes through it.
+</Check>
+<Check q="What do you use to find out that several accounts are one person?">
+Shared phones, cards and addresses as nodes, and then connected components. Everything in one component is a candidate. Before that, remove values that everybody shares, such as the number of a call centre.
+</Check>
+<Check q="Why not run algorithms on the live database?">
+They touch every node several times. That pushes the useful data out of the cache and takes all processors. So copy the part you need into memory, or do it on a separate server.
+</Check>
+
+## Try it yourself
+
+1. In the Python code, add a link from "home" to "blog". Guess first who wins, then run it.
+2. Which member of your team would have the highest betweenness? What happens when that person is on holiday?
+3. Take the Jaccard query and leave out orders that were cancelled. Which pairs disappear?

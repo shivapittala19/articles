@@ -1,0 +1,112 @@
+---
+title: "Knowledge graphs and GraphRAG"
+summary: "Give a language model the right texts and what connects them. How to build a knowledge graph from documents, ask it, and tell whether it helps."
+needs: [neo4j-indexes, cypher-paths]
+goals: ["Explain when a graph helps a language model", "Build a graph from documents", "Combine searching by meaning with walking"]
+cover: { viz: graphdb/graphRag, step: 3 }
+checked: 2026-12-30
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["Similarity finds texts that sound like the question. A graph finds what belongs to them.", "Entity resolution, seeing that two names mean one thing, is the hard part.", "Measure against plain vector search. Sometimes that's enough."]
+related: [cloud/ai-platforms, neo4j-indexes, graph-use-cases, neo4j-data-science]
+sources: [["Neo4j GraphRAG for Python", "https://neo4j.com/docs/neo4j-graphrag-python/current/"], ["Edge et al.: From Local to Global, A GraphRAG approach (2024)", "https://arxiv.org/abs/2404.16130"], ["Cypher Manual: Vector indexes", "https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/"]]
+---
+A language model knows nothing about your company. So you look up fitting texts and put them in front of it: **retrieval-augmented generation**, [RAG](/learn/cloud/ai-platforms). Mostly the looking up is done by meaning, with vectors. That works, until the answer is spread over several texts that don't resemble each other.
+
+<Viz name="graphdb/graphRag" />
+
+## When a graph helps
+
+| The question | Vector search | With a graph |
+|---|---|---|
+| "How do I reset the pump?" | Good. One text has it | No gain |
+| "Is anything known about its supplier?" | Weak | Good: two steps away |
+| "Which contracts are affected by the recall?" | Weak | Good: follow and list all |
+| "How many…?", "all that…" | Bad, it finds *some* texts | Good, it's a query |
+| "What are the big topics in 10,000 reports?" | Bad | Good, with groups and their summaries |
+
+## Building it
+
+**1. Cut** the documents into pieces, each with a vector, and keep the order:
+
+```cypher
+UNWIND $chunks AS c
+MERGE (d:Document {id: c.document})
+MERGE (t:Chunk {id: c.id})
+SET t.text = c.text, t.position = c.position, t.embedding = c.embedding
+MERGE (t)-[:PART_OF]->(d)
+```
+
+**2. Say what may exist.** A small list of kinds: `Product`, `Supplier`, `Recall`, `Person`, and the relationships between them. Without it, the model invents a new type for every sentence.
+
+**3. Take out** things and connections, with a language model, piece by piece. Ask for JSON in a fixed form, and for the **sentence** that proves it.
+
+**4. Write it down**, always with the way back to the source:
+
+```cypher
+UNWIND $facts AS f
+MATCH (t:Chunk {id: f.chunk})
+MERGE (e:Entity {key: f.key})
+  ON CREATE SET e.name = f.name, e.kind = f.kind
+MERGE (t)-[:MENTIONS]->(e)
+```
+
+**5. Put together what's the same.** "Pump X", "pump-x", "PX-200". By rules (small letters, no signs), by similar vectors within the same kind, and for the doubtful ones a person. If you skip that, you have a heap of islands. **This step decides whether the whole thing is worth anything.**
+
+The library `neo4j-graphrag` for Python does steps 1 to 4 for you, and others such as LangChain and LlamaIndex can use Neo4j too.
+
+## Asking it
+
+Search by meaning, then walk, in **one** query:
+
+```cypher
+MATCH (t:Chunk)
+  SEARCH t IN (VECTOR INDEX chunk_meaning FOR $question LIMIT 5) SCORE AS score
+OPTIONAL MATCH (t)-[:MENTIONS]->(e:Entity)-[r]-(other:Entity)<-[:MENTIONS]-(more:Chunk)
+WITH t, score, collect(DISTINCT e.name + ' ' + type(r) + ' ' + other.name)[..20] AS facts,
+     collect(DISTINCT more.text)[..3] AS more
+RETURN t.text, score, facts, more
+ORDER BY score DESC
+```
+
+Everything goes to the model: the texts, the facts, and the texts next to them. Two limits (`[..20]`, `[..3]`) keep it from drowning.
+
+Other ways:
+
+- **Words and meaning together.** Full-text finds "PX-200", vectors find "drips". Ask both.
+- **The model writes the Cypher** (text to Cypher). Impressive in a demonstration. In real life only with an account that can **only read**, a time limit, the structure of the graph in the prompt, and tested examples.
+- **Global questions.** Find [communities](/learn/databases/neo4j-data-science), let the model summarise each one, and answer from the summaries.
+
+<Note kind="trap" title="Rights">
+The model sees what your query returns. If a user may not read a document, the query must not find it either. Filter by the user's rights **in the query**, not afterwards.
+</Note>
+
+## Does it help?
+
+Fifty real questions with known answers. For each, once with plain vector search and once with the graph:
+
+1. Was the right text among those found?
+2. Is the answer right?
+3. Does it name its source?
+4. What did it cost, and how long did it take?
+
+If the graph doesn't win in the questions that matter to you, leave it out. Building it costs a call to a model for each piece of text, and keeping it up to date costs more.
+
+<Trade gain={["Answers over several steps, with a reason that can be shown", "Counting and \"all of them\" become possible", "Other programs can use the same graph"]} cost={["Building and tidying the graph, all the time", "Mistakes in extracting become facts in the graph", "New documents must be worked in, old facts taken out"]} />
+
+## Interview questions
+
+<Check q="What's the difference between RAG and GraphRAG?">
+RAG finds texts that are similar to the question. GraphRAG also uses the connections between the things in the texts, and so finds what belongs together without sounding alike.
+</Check>
+<Check q="What's entity resolution?">
+Recognising that different names mean the same thing, and joining them into one node. Without it, a graph from texts falls apart into pieces that don't touch.
+</Check>
+<Check q="Is it safe to let a model write database queries?">
+Only with an account that can only read, on data the user may see, with a time limit and a maximum of rows. Text from outside can persuade the model to write something else than you meant.
+</Check>
+
+## Try it yourself
+
+1. Take three pages of a manual. Which things and connections would you take out? Draw them.
+2. Write five questions whose answer is spread over two of the pages.
+3. Find names in your company that are written in more than one way. How would you put them together?

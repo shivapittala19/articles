@@ -1,0 +1,157 @@
+---
+title: Modelling a graph
+summary: "From a drawing on a whiteboard, or from existing tables, to a graph that answers your questions. Node, relationship or property? Six patterns and the usual mistakes."
+needs: [graph-databases]
+goals: ["Turn tables into a graph step by step", "Decide between node, relationship, label and property", "Recognise the six patterns that come up again and again"]
+cover: { viz: graphdb/fromTables, step: 3 }
+graph: shop
+tested: ["FalkorDB"]
+takeaways: ["Start with the questions. The model is right if each important question is a short walk.", "If you want to point at it, it's a node.", "Name relationships with a verb, and make them precise: `PLACED`, not `HAS`."]
+related: [er-diagrams, normalization, schema-patterns, system-design/data-modelling]
+sources: [["Neo4j: Data modeling guide", "https://neo4j.com/docs/getting-started/data-modeling/"], ["Neo4j: Modeling tips", "https://neo4j.com/docs/getting-started/data-modeling/modeling-tips/"]]
+---
+Ask a doctor how a hospital works, and she'll take a pen: circles, arrows, words on the arrows. With a relational database you now begin to translate, into tables, keys, tables in between. With a graph database, **the drawing is nearly the model**.
+
+## From tables to a graph
+
+If you already have a database, this gives you a first version in ten minutes.
+
+<Viz name="graphdb/fromTables" />
+
+| In the tables | In the graph |
+|---|---|
+| Name of a table | Label |
+| Row | Node |
+| Foreign key | Relationship. The column goes away |
+| Table in the middle | Relationship, its extra columns become properties |
+| Table in the middle with its own life (an order!) | Node |
+| `status`, `type`, small lookup tables | Property, or a label |
+| Numbers as artificial keys | Keep them only if other systems use them |
+
+A graph made this way works. It isn't yet a good one, because tables were made for other questions.
+
+## Better: start with the questions
+
+1. Write down the five most important questions, as sentences.
+2. Underline the nouns: nodes. Circle the verbs: relationships.
+3. Draw it, and put **real** examples in: not "customer" but "Asha".
+4. Walk through each question with your finger. How many steps? Does it pass through a crowded node?
+5. Change the drawing until the important ones are short.
+
+*"Which **products** did **customers** in the same **city** as Asha **buy**?"* becomes:
+
+```cypher run
+MATCH (a:Customer {name: 'Asha'})-[:LIVES_IN]->(t:City)
+MATCH (t)<-[:LIVES_IN]-(other)-[:PLACED]->(:Order)-[:CONTAINS]->(p:Product)
+WHERE other <> a
+RETURN t.name AS city, other.name AS who, collect(DISTINCT p.name) AS products;
+```
+```text out
+ city      | who  | products
+-----------+------+-------------------------------------------------------------------
+ Bengaluru | Sara | ["Filter coffee", "Steel tumbler", "Notebook", "Pressure cooker"]
+(1 row)
+```
+
+Read the pattern aloud. If it sounds like the question, the model is good.
+
+## Node, relationship, label or property?
+
+**Is it a thing you start from, or go through? Then it's a node.** A city: "who else lives there?" goes through it. So a node. A date of birth: nobody walks through a birthday. Property.
+
+**Does it connect exactly two things? Then it's a relationship.** As soon as a third one is involved, it isn't:
+
+<Viz name="graphdb/reify" />
+
+**Does it sort nodes into a few fixed kinds that many queries ask for? Then it's a label.** `(:Customer:Blocked)` lets a query start directly with the blocked ones. But not a label for each value: `:Bengaluru` as a label is a mistake.
+
+**How to write names.** `CamelCase` for labels, `UPPER_CASE` for relationships, `camelCase` for properties. The database doesn't mind, but everyone does it.
+
+### Direction, and precise names
+
+Every relationship is **stored** with a direction. In a query you may ignore it: `(a)-[:KNOWS]-(b)`. So store one arrow, not two. A second one the other way round only doubles the results.
+
+And be exact. With `HAS` for everything, each query must look at all of them and then throw most away. With `PLACED`, `LIVES_IN` and `RATED`, it only follows the ones it needs.
+
+## Six patterns
+
+**1. The thing in the middle.** An order, a job with a start and an end, a prescription. You saw it above.
+
+**2. The chain.** Things that follow one another: `(:Visit)-[:NEXT]->(:Visit)`. "What happened before this?" is one step, with no sorting. Playlists, versions of a document and steps of a process look like this.
+
+**3. The tree.** Categories, folders, a company. A relationship upwards, and any depth is one pattern:
+
+```cypher run
+MATCH p = (e:Employee {name: 'Tom'})-[:REPORTS_TO*]->(boss)
+RETURN boss.name, length(p) AS levels_up;
+```
+```text out
+ boss.name | levels_up
+-----------+-----------
+ Kiran     | 1
+ Arjun     | 2
+ Nisha     | 3
+(3 rows)
+```
+
+**4. Time.** Usually a property with an [index](/learn/databases/neo4j-indexes) is enough. A tree of nodes for year, month and day was popular once. Today it's seldom worth it.
+
+**5. Versions.** "What did it cost then?" Put the changing part into a node of its own: `(:Product)-[:HAD_PRICE {from, until}]->(:Price)`. The same idea as [price periods in SQL](/learn/databases/schema-patterns).
+
+**6. Shared facts as nodes.** An e-mail address, a phone number, a skill. As a property it's a dead end. As a node, everybody who has the same one is suddenly connected. The whole of [fraud detection](/learn/databases/graph-use-cases) lives from this.
+
+## The mistakes
+
+<Note kind="trap" title="Lists in a property">
+`skills: ['sql', 'go']` looks practical. But you can't walk through a list. "Who else knows Go?" then reads every person. Make `(:Skill)` a node.
+</Note>
+
+<Note kind="trap" title="The node that everybody knows">
+A node `India` with a million arrows. Any path through it explodes. How to live with it is in [Performance](/learn/databases/neo4j-performance).
+</Note>
+
+- **Everything in one node.** Forty properties that belong to five different things. If two parts change for different reasons, they're two nodes.
+- **Copying the tables one to one**, with `customer_id` still in place. Two truths: the property and the arrow.
+- **Big files in properties.** Keep pictures and long documents in [object storage](/learn/cloud/object-storage), and only the address in the graph.
+- **A perfect model for everything.** Model what your questions need. Adding a new kind of arrow later takes a minute, that's the good thing about it.
+
+## Changing it later
+
+No `ALTER TABLE`. New nodes and arrows simply appear next to the old ones. But old data doesn't change by itself. Here a property becomes a node, step by step. First the new shape:
+
+```cypher run
+MATCH (p:Product) WHERE p.price > 1000
+MERGE (l:PriceLevel {name: 'high'})
+MERGE (p)-[:HAS_LEVEL]->(l)
+RETURN p.name, l.name;
+```
+```text out
+ p.name          | l.name
+-----------------+--------
+ Pressure cooker | high
+ Desk lamp       | high
+(2 rows)
+```
+
+Then change the programs. Only when nobody reads the old property any more, remove it. The same three steps as in every [migration without a pause](/learn/system-design/zero-downtime).
+
+## Interview questions
+
+<Check q="When do you turn a relationship into a node?">
+When a third thing has to be connected with it, when it has a life of its own (it's created, changed, cancelled), or when you search for it directly. "Bought" becomes an order, "works at" becomes an employment.
+</Check>
+<Check q="Property or node, for a city?">
+Node, if questions go through it: who else lives there, which cities are close. Property, if it's only shown. With a node you also change the name in one place.
+</Check>
+<Check q="Must I store KNOWS in both directions?">
+No. Store it once, and leave the direction out of the query. Two arrows cost twice the space and bring every result twice.
+</Check>
+<Check q="Why are generic relationship types slow?">
+Because the type is the cheapest filter there is. The database can go straight to all `PLACED` relationships of a node. With `HAS`, it must open each one, or its target, to see whether it's meant.
+</Check>
+
+## Try it yourself
+
+1. Model a cinema: films, people who act and direct, cinemas, shows, tickets. Which verb becomes a node?
+2. "Which actors have worked together at least three times?" Walk through it on your drawing.
+3. Take a table with a `parent_id` from one of your projects. Draw five rows of it as a graph.

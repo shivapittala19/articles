@@ -1,0 +1,157 @@
+---
+title: "Neo4j: indexes and searching"
+summary: "Range, text, point, full-text and vector: which index answers which question, and why a graph needs them only at the entrance."
+needs: [cypher-writing]
+goals: ["Choose the right kind of index", "Search in texts, and by meaning", "Find indexes that are missing or useless"]
+cover: { viz: graphdb/anchor, step: 1 }
+graph: shop
+tested: ["FalkorDB"]
+untested: "What only Neo4j has was checked with Neo4j's own query checker for version 2026.11, but not carried out"
+takeaways: ["An index finds the starting node. After that, you walk.", "A unique constraint brings its index along.", "Full-text for words, vector for meaning. Both together find the most."]
+related: [b-trees, neo4j-performance, neo4j-graphrag, cloud/ai-platforms]
+sources: [["Cypher Manual: Indexes", "https://neo4j.com/docs/cypher-manual/current/indexes/"], ["Cypher Manual: Full-text indexes", "https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/full-text-indexes/"], ["Cypher Manual: Vector indexes", "https://neo4j.com/docs/cypher-manual/current/indexes/semantic-indexes/vector-indexes/"], ["Cypher Manual: SEARCH", "https://neo4j.com/docs/cypher-manual/current/clauses/search/"]]
+---
+"In a graph you don't need indexes." You hear that often, and it's half right.
+
+<Viz name="graphdb/anchor" />
+
+Walking needs none. **Finding the place to begin** does. So every query that starts with "the customer with this e-mail" needs one index, and one is enough.
+
+## The kinds
+
+| Kind | Answers | Example |
+|---|---|---|
+| **Range** | `=`, `<`, `>`, `IN`, `STARTS WITH`, sorting, "exists" | Nearly everything |
+| **Text** | `CONTAINS`, `ENDS WITH` | Part of a name |
+| **Point** | Distance, within a box | "Shops within 2 km" |
+| **Token lookup** | All nodes with a label | There from the beginning. Don't remove it |
+| **Full-text** | Words, with a score | A search box |
+| **Vector** | Similar meaning | "Something like this" |
+
+```cypher
+CREATE INDEX order_date IF NOT EXISTS FOR (o:Order) ON (o.orderedOn);
+CREATE TEXT INDEX product_name IF NOT EXISTS FOR (p:Product) ON (p.name);
+CREATE POINT INDEX shop_place IF NOT EXISTS FOR (s:Shop) ON (s.place);
+CREATE INDEX placed_at IF NOT EXISTS FOR ()-[r:PLACED]-() ON (r.at);
+```
+
+Yes, relationships can have one too. You need it seldom: only if a query **begins** with a relationship.
+
+**Several properties:** `FOR (c:Customer) ON (c.country, c.city)`. As with [every sorted index](/learn/databases/postgresql-indexes), the order counts. It helps with country, and with country and city, but not with the city alone.
+
+An index is filled in the background. `SHOW INDEXES` says `POPULATING`, then `ONLINE`. Before that, it isn't used.
+
+## See the difference
+
+```cypher run explain
+MATCH (c:Customer {name: 'Asha'})-[:PLACED]->(o) RETURN o.id;
+```
+```text out
+Project
+    Conditional Traverse | (c)->(o)
+        Filter
+            Node By Label Scan | (c:Customer)
+```
+
+A scan of all customers, then a filter. Now with an index:
+
+```cypher run
+CREATE INDEX FOR (c:Customer) ON (c.name);
+```
+```text out
+Indexes created: 1
+```
+```cypher run explain
+MATCH (c:Customer {name: 'Asha'})-[:PLACED]->(o) RETURN o.id;
+```
+```text out
+Project
+    Conditional Traverse | (c)->(o)
+        Node By Index Scan | (c:Customer)
+```
+
+(That's FalkorDB's wording. In Neo4j the same steps are called `NodeByLabelScan` and `NodeIndexSeek`, see [Performance](/learn/databases/neo4j-performance).)
+
+## When it isn't used
+
+- **No label in the query.** `MATCH (c {name: 'Asha'})` could be anything. An index belongs to a label.
+- **A function around the property.** `toLower(c.name) = 'asha'`. Store a second property, `nameLower`, and index that.
+- **Another type.** `c.id = '7'` doesn't find the number 7.
+- **`CONTAINS` on a range index.** That's what the text index is for.
+
+## Words: full-text
+
+For a search box: several labels and properties at once, word forms, a score.
+
+```cypher
+CREATE FULLTEXT INDEX everything IF NOT EXISTS
+FOR (n:Product|Category) ON EACH [n.name, n.description]
+```
+
+```cypher
+MATCH (n)
+  SEARCH n IN (
+    FULLTEXT INDEX everything
+    FOR 'coffee OR teh~'
+    LIMIT 10
+  ) SCORE AS score
+RETURN n.name, score
+```
+
+`teh~` also finds *tea* and *the*, words that differ by a letter or two. In versions before 2026.09 or in Cypher 5, the same is `CALL db.index.fulltext.queryNodes('everything', 'coffee OR teh~') YIELD node, score`. Behind it works Apache Lucene, the same [turned-round list of words](/learn/system-design/search-indexes) as in Elasticsearch.
+
+## Meaning: vector
+
+A language model turns a text into a list of some hundred numbers, an **embedding**. Similar meaning, similar numbers. The index finds the nearest ones.
+
+```cypher
+CREATE VECTOR INDEX product_meaning IF NOT EXISTS
+FOR (p:Product) ON p.embedding
+OPTIONS {indexConfig: {
+  `vector.dimensions`: 1536,
+  `vector.similarity_function`: 'cosine'
+}}
+```
+
+```cypher
+MATCH (p:Product)
+  SEARCH p IN (
+    VECTOR INDEX product_meaning
+    FOR $embedding
+    LIMIT 5
+  ) SCORE AS score
+MATCH (p)-[:IN]->(k:Category)
+RETURN p.name, k.name, score
+```
+
+Look at the last two lines. **Search, and then walk on.** That's something a pure [vector database](/learn/cloud/ai-platforms) can't do, and the reason for [GraphRAG](/learn/databases/neo4j-graphrag).
+
+The numbers must come from the **same** model for the index and for the question. If you change the model, compute all of them again.
+
+## Tidy up
+
+```cypher
+SHOW INDEXES YIELD name, type, labelsOrTypes, properties, readCount, lastRead
+WHERE readCount = 0 AND type <> 'LOOKUP'
+RETURN name, labelsOrTypes, properties
+```
+
+Every index makes writing slower. Drop what nobody has read for a month: `DROP INDEX order_date IF EXISTS`. Except those of constraints.
+
+## Interview questions
+
+<Check q="Why does a graph database need indexes?">
+To find the first node. From there it follows the relationships directly. Usually one index for each place where a query can begin is enough.
+</Check>
+<Check q="Full-text or vector?">
+Full-text finds the **words**: names, codes, exact terms. Vector finds the **meaning**: "something to keep drinks hot" finds the thermos. Many systems ask both and join the two lists.
+</Check>
+<Check q="The query has an index, but still scans. Why?">
+The label is missing in the query, there's a function around the property, the types differ, or the index isn't online yet. `PROFILE` shows what it did.
+</Check>
+
+## Try it yourself
+
+1. Run `EXPLAIN` for a query with and without the label. What changes?
+2. Which three starting points do your most important queries have? Those are your indexes.
+3. Write a search that finds a product by words and returns who bought it.
