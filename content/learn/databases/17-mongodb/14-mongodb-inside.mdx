@@ -1,0 +1,122 @@
+---
+title: "Inside MongoDB: WiredTiger"
+summary: "Cache, journal, checkpoint, compression. What happens between your write and the disk, and what follows from it for you."
+needs: [mongodb, write-ahead-log]
+goals: ["Follow a write to the disk", "Explain why a crash loses nothing", "Know what BSON costs"]
+cover: { viz: documents/inside, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["In memory first, noted in the journal, to the files every 60 seconds.", "Readers don't block writers. Old versions stay in memory as long as someone reads them.", "Field names are stored in every document."]
+related: [write-ahead-log, b-trees, system-design/mvcc, mongodb-performance]
+sources: [["WiredTiger storage engine", "https://www.mongodb.com/docs/manual/core/wiredtiger/"], ["Journaling", "https://www.mongodb.com/docs/manual/core/journaling/"], ["BSON specification", "https://bsonspec.org/spec.html"]]
+---
+## The way of a write
+
+<Viz name="documents/inside" />
+
+It's the same idea as in [PostgreSQL's WAL](/learn/databases/write-ahead-log): writing a short note at the end of a file is quick. Tidying up the data files can wait.
+
+| | |
+|---|---|
+| **Cache** | Uncompressed documents and indexes. By default half of the memory above 1 GB, at least 256 MB |
+| **Journal** | Written every 100 ms, or at once for `j: true` and `w: "majority"` |
+| **Checkpoint** | Every 60 seconds, a complete, correct state in the files |
+| **Files** | One per collection and one **per index**, in `dbPath` |
+
+On our test computer with 7.8 GB of memory, the server said 3,499 MB for the cache. That's half of what's above 1 GB.
+
+<Note kind="trap" title="In a container">
+MongoDB looks at the limit of the container, but older versions and some environments see the whole computer. Then the cache becomes larger than allowed, and the container is killed (`OOMKilled`). When in doubt, set it: `--wiredTigerCacheSizeGB 2`. Leave room beside it: connections (up to 1 MB each), sorting and aggregation need memory too.
+</Note>
+
+## Several versions at the same time
+
+A reader gets a picture of the moment it started. Meanwhile somebody changes the document: the new version is placed next to the old one. Nobody waits for the other. That's [MVCC](/learn/system-design/mvcc).
+
+Two **writers** on the same document: one wins, the other repeats, by itself, unless it's in a [transaction](/learn/databases/mongodb-transactions).
+
+The consequence: a query or transaction that stays open for a long time holds on to all old versions since. The cache fills up, and everything becomes slower. That's why the limit is 60 seconds.
+
+## When the cache is full
+
+In the background, WiredTiger starts clearing up at 80% full, or when 5% are changed pages that haven't been written yet. If that isn't enough, and it reaches 95% or 20%, **your query has to help**. That's the moment in which everything becomes slow at once.
+
+```js mongo
+const c = db.serverStatus().wiredTiger.cache;
+["maximum bytes configured", "bytes currently in the cache", "tracked dirty bytes in the cache", "pages read into cache", "application threads page write from cache to disk count"].every((k) => k in c);
+```
+```text out
+true
+```
+
+Watch these five. If the last one rises all the time, your queries are doing the clearing up, and the cache is too small or the disk too slow.
+
+## BSON
+
+BSON is what's really stored: for every field its type, its name and its value.
+
+```js mongo
+bsonsize({ a: 1 });
+bsonsize({ temperatureInDegrees: 1 });
+bsonsize({ _id: 1, name: "Asha", tags: ["coffee"] });
+```
+```text out
+12
+31
+54
+```
+
+The **name** of the field is in every document. In memory, that counts: a billion documents with names 20 letters longer are 20 GB. On the disk, compression takes care of it. Don't write `t` instead of `temperature` for that reason, unless you've really got billions. And then better a [time series collection](/learn/databases/mongodb-patterns).
+
+The order of fields is kept. So `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` are different as values, for example in `$addToSet` or as `_id`.
+
+## Compression
+
+| | Default | |
+|---|---|---|
+| Documents | snappy | Quick. `zstd` is smaller and needs a bit more processor |
+| Indexes | Prefix | Equal beginnings are stored once |
+| Time series | zstd, by column | Very small |
+
+```js mongo
+db.createCollection("archive", { storageEngine: { wiredTiger: { configString: "block_compressor=zstd" } } }).ok;
+```
+```text out
+1
+```
+
+## Deleting doesn't shrink
+
+If you delete half of a collection, the file stays as large as it was. The space is used for new documents. To give it back to the system: `db.runCommand({ compact: "orders" })`, best on a secondary first. Or a [fresh copy](/learn/databases/mongodb-operations) of a member.
+
+## Which file belongs to what?
+
+```js mongo
+db.orders.stats().wiredTiger.uri.replace(/-.*/, "-…");
+db.serverStatus().storageEngine.name;
+```
+```text out
+statistics:table:collection-…
+wiredTiger
+```
+
+Never touch these files while the server is running, and never copy them without a [snapshot](/learn/databases/mongodb-operations).
+
+## Interview questions
+
+<Check q="The power fails 30 seconds after the last checkpoint. What's lost?">
+Nothing that was confirmed with `j: true` or `majority`. On starting, the server takes the last checkpoint and repeats the journal. At most the last 100 ms of unconfirmed writes are missing.
+</Check>
+<Check q="Why shouldn't the cache take all the memory?">
+The operating system keeps the compressed files in its own cache, connections and sorting need memory, and the container has a limit. That's why the default is about half.
+</Check>
+<Check q="Why is a long-running transaction harmful for others?">
+All old versions since it started have to be kept. They fill the cache, and at some point normal queries have to help with clearing up.
+</Check>
+
+## Try it yourself
+
+1. How large is an average order? `db.orders.stats().avgObjSize`. And how many would fit into 1 GB of cache?
+2. Look into the data directory of your server. Which files are the largest?
+3. Compare `bsonsize` for a date as text and as `ISODate`.

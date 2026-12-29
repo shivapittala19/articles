@@ -1,0 +1,143 @@
+---
+title: "Setting up MongoDB"
+summary: "A server on your computer in five minutes, the shell, the connection string piece by piece, and the first documents."
+needs: [mongodb]
+goals: ["Start MongoDB with Docker or use Atlas", "Read a connection string", "Move around in mongosh"]
+cover: { viz: documents/oplog, step: 1 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Start with a replica set, even with a single server. Otherwise transactions and change streams are missing.", "`mongodb+srv://` looks up the servers in DNS.", "Never open port 27017 to the internet."]
+related: [mongodb-security, mongodb-apps, cloud/containers]
+sources: [["Install MongoDB Community", "https://www.mongodb.com/docs/manual/administration/install-community/"], ["Connection strings", "https://www.mongodb.com/docs/manual/reference/connection-string/"], ["mongosh", "https://www.mongodb.com/docs/mongodb-shell/"]]
+---
+## On your computer
+
+With Docker, and right away as a replica set with one member:
+
+```bash
+docker run -d --name mongo -p 127.0.0.1:27017:27017 -v mongo:/data/db mongo:9.0 --replSet rs0
+docker exec mongo mongosh --quiet --eval 'rs.initiate({_id: "rs0", members: [{_id: 0, host: "localhost:27017"}]})'
+docker exec -it mongo mongosh
+```
+
+Why the second line? Transactions and [change streams](/learn/databases/mongodb-apps) need the **oplog**, the list of changes, and that exists only in a replica set. One member is enough for that.
+
+<Viz name="documents/oplog" />
+
+`127.0.0.1:` at the front means: only this computer can get in. Without it, Docker opens the door to the whole network, and this server has no password yet.
+
+Other ways: packages for Linux, `brew install mongodb-community` after `brew tap mongodb/brew`, an installer for Windows. Or **Atlas**, where a small cluster is free, or its local version with search included: `atlas deployments setup`.
+
+<Note kind="trap" title={`"Illegal instruction"`}>
+Since version 5.0 MongoDB needs a processor with AVX on x86. Old servers and some virtual machines don't have it, and the server stops at once.
+</Note>
+
+## The sample data
+
+```bash
+curl -O https://handbook.shivapittala.com/data/shop.mongodb.js
+mongosh shop shop.mongodb.js
+```
+
+## Moving around
+
+| In mongosh | |
+|---|---|
+| `show dbs`, `show collections` | What's there |
+| `use shop` | Change the database. It's created with the first document |
+| `db.orders.find()` | Documents. `it` shows more |
+| `db.orders.help()`, `db.help()` | What you can do |
+| `db.orders.stats()` | Size and number |
+| `cls`, `exit` | Clear, leave |
+
+It's a real JavaScript shell. Variables and loops work:
+
+```js mongo
+const big = db.orders.find({ total: { $gt: 2000 } }, { total: 1 }).toArray();
+big.length;
+for (const o of big) print(o._id + ": " + o.total);
+```
+```text out
+3
+102: 2400
+106: 2620
+108: 2400
+```
+
+If you like to click: **Compass** is MongoDB's free program with a view of the structure, a builder for pipelines and a picture of query plans. There's an extension for VS Code too.
+
+## The connection string
+
+```text
+mongodb://anna:secret@db1:27017,db2:27017,db3:27017/shop?replicaSet=rs0&authSource=admin
+└ protocol  └ user         └ all members                └ database └ options
+```
+
+| Part | Meaning |
+|---|---|
+| Several servers | The driver finds the primary by itself. One would do, but what if it's down just now? |
+| `mongodb+srv://cluster.example.com` | The list of servers comes from DNS. TLS is on automatically |
+| `replicaSet=rs0` | Expect this replica set |
+| `authSource=admin` | In which database the user is stored. Forgotten often: *Authentication failed* |
+| `w=majority`, `readPreference=secondaryPreferred` | [Write concern, where to read](/learn/databases/mongodb-replication) |
+| `maxPoolSize=100` | How many connections per server. 100 is the default |
+| `directConnection=true` | Only this one server, for looking at it |
+
+Special characters in the password (`@`, `:`, `/`) have to be encoded: `p@ss` becomes `p%40ss`.
+
+## The first documents
+
+```js mongo
+db.notes.insertOne({ title: "Buy tea", done: false });
+db.notes.find();
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: ObjectId('…')
+}
+[
+  {
+    _id: ObjectId('…'),
+    title: 'Buy tea',
+    done: false
+  }
+]
+```
+
+You gave no `_id`, so the driver made an **ObjectId**: 12 bytes, of which the first four are the time. So they sort by when they were made, roughly:
+
+```js mongo
+ObjectId("6953b2800000000000000000").getTimestamp();
+```
+```text out
+ISODate('2025-12-30T11:07:44.000Z')
+```
+
+The collection `notes` came into being by itself. Handy, and a trap: write `db.note.insertOne(…)` and you have a second one.
+
+## If it doesn't work
+
+| Message | Usually |
+|---|---|
+| `connect ECONNREFUSED 127.0.0.1:27017` | The server isn't running, or `localhost` means the container itself |
+| `getaddrinfo ENOTFOUND mongo` | The replica set was set up with a name that your computer doesn't know. The driver uses the names **in the configuration**, not the one you typed |
+| `Authentication failed` | `authSource` |
+| `not primary and secondaryOk=false` | You're connected directly to a secondary |
+| `Transaction numbers are only allowed on a replica set member or mongos` | Started without `--replSet` |
+
+## Interview questions
+
+<Check q="What's in an ObjectId?">
+4 bytes time in seconds, 5 random bytes per process, 3 bytes that count up. So any client can make one without asking the server, and they sort roughly by time.
+</Check>
+<Check q="Why give several hosts in the connection string?">
+They're only the way in. The driver asks any of them for the current members and who's primary. With one name only, you can't start if this one is down.
+</Check>
+
+## Try it yourself
+
+1. Start the server, load the shop, and count the documents of each collection.
+2. Stop it with `docker stop mongo`, start it again. Is everything still there? Why?
+3. Insert two documents without `_id` and compare their ids.

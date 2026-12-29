@@ -1,14 +1,14 @@
 ---
 import Icon from "./Icon.astro";
 ---
-<dialog id="search" aria-label="Search">
+<dialog id="site-search" aria-label="Search">
   <form method="dialog"><Icon name="search" /><input type="search" placeholder="Search everything" aria-label="Search everything" autocomplete="off" /><button aria-label="Close search"><Icon name="close" /></button></form>
   <ul></ul>
   <p>Type a topic, such as “caching”, “S3” or “heap”.</p>
 </dialog>
 <script>
   import { menuHits, type Hit } from "./menu.ts";
-  const box = document.querySelector<HTMLDialogElement>("#search")!, input = box.querySelector("input")!, list = box.querySelector("ul")!, hint = box.querySelector("p")!;
+  const box = document.querySelector<HTMLDialogElement>("#site-search")!, input = box.querySelector("input")!, list = box.querySelector("ul")!, hint = box.querySelector("p")!;
   const start = hint.textContent!;
   let engine: any, turn = 0;
   const open = async () => {

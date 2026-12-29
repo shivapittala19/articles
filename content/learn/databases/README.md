@@ -124,6 +124,38 @@ Microsoft's database, and the language T-SQL.
 - [Indexes, locks and tuning in SQL Server](16-sql-server/03-sql-server-tuning.mdx)
 - [Running SQL Server: availability, backup, security, Azure](16-sql-server/04-sql-server-operations.mdx)
 
+## Document databases
+
+What belongs together is stored together.
+
+### [MongoDB](17-mongodb/README.md)
+
+The best-known document database. Flexible documents, a powerful pipeline for questions, copies and shards built in.
+
+- [MongoDB](17-mongodb/01-mongodb.mdx)
+- [Setting up MongoDB](17-mongodb/02-mongodb-setup.mdx)
+- [Create, read, update, delete](17-mongodb/03-mongodb-crud.mdx)
+- [Queries: finding exactly what you mean](17-mongodb/04-mongodb-queries.mdx)
+- [Changing documents, deep inside](17-mongodb/05-mongodb-updates.mdx)
+- [Aggregation: the pipeline](17-mongodb/06-mongodb-aggregation.mdx)
+- [Aggregation: the advanced part](17-mongodb/07-mongodb-aggregation-advanced.mdx)
+- [Designing documents](17-mongodb/08-mongodb-modelling.mdx)
+- [Patterns, and what goes wrong](17-mongodb/09-mongodb-patterns.mdx)
+- [Validation: rules for documents](17-mongodb/10-mongodb-validation.mdx)
+- [Indexes](17-mongodb/11-mongodb-indexes.mdx)
+- [Making MongoDB fast](17-mongodb/12-mongodb-performance.mdx)
+- [Transactions and consistency](17-mongodb/13-mongodb-transactions.mdx)
+- [Inside MongoDB: WiredTiger](17-mongodb/14-mongodb-inside.mdx)
+- [Replica sets: when a server dies](17-mongodb/15-mongodb-replication.mdx)
+- [Sharding: more than one server can carry](17-mongodb/16-mongodb-sharding.mdx)
+- [Security](17-mongodb/17-mongodb-security.mdx)
+- [Running MongoDB: backup, monitoring, upgrades](17-mongodb/18-mongodb-operations.mdx)
+- [MongoDB in your program](17-mongodb/19-mongodb-apps.mdx)
+- [Search: words and meaning](17-mongodb/20-mongodb-search.mdx)
+- [MongoDB: all commands](17-mongodb/21-mongodb-commands.mdx)
+- [Project: a shop with reviews](17-mongodb/22-mongodb-project.mdx)
+- [MongoDB: interview preparation](17-mongodb/23-mongodb-interview.mdx)
+
 ## Graph databases
 
 When the connections matter more than the things.
@@ -171,7 +203,8 @@ The best-known graph database and its language Cypher, from the first pattern to
 | 2 | Fundamentals, design, inside the engine | Done |
 | 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
 | 4 | NoSQL: graph databases and Neo4j | Done |
-| 4 | NoSQL: MongoDB, Redis, Cassandra, DynamoDB, CouchDB, Firestore | Next |
+| 4 | NoSQL: MongoDB | Done |
+| 4 | NoSQL: Redis, Cassandra, DynamoDB, CouchDB, Firestore | Next |
 | 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
 | 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
 | 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |

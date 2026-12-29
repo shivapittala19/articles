@@ -13,7 +13,7 @@ export async function getStaticPaths() {
 }
 const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
 const { Content, headings } = await render(lesson.entry);
-const { problems, needs, checked, goals, takeaways, related, sources, tested, untested, data, graph } = lesson.entry.data;
+const { problems, needs, checked, goals, takeaways, related, sources, tested, untested, data, graph, documents } = lesson.entry.data;
 const part = track.parts.find((p) => p.id === lesson.part)!;
 const before = needs.map((n) => {
   const found = track.lessons.find((l) => l.slug === n);
@@ -45,6 +45,7 @@ const side = group?.parts ?? track.parts;
     {untested && <span>{untested}</span>}
     {data && <span><a href={`/data/${data}.sql`} download>Download the sample data</a></span>}
     {graph && <span><a href={`/data/${graph}.cypher`} download>Download the sample graph</a></span>}
+    {documents && <span><a href={`/data/${documents}.mongodb.js`} download>Download the sample data</a></span>}
     {checked && <span>Facts checked {day(checked)}</span>}
     {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
   </Fragment>

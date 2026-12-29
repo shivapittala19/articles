@@ -1,0 +1,133 @@
+---
+title: "Patterns, and what goes wrong"
+summary: "Buckets, subsets, computed values, versions: the proven solutions for documents. And the seven designs that hurt after a year."
+needs: [mongodb-modelling]
+goals: ["Recognise which pattern a problem needs", "Change the structure without stopping", "Avoid the usual bad designs"]
+cover: { viz: documents/bucket, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Patterns answer one question each: too many, too large, too expensive, too different.", "Give documents a version number from the first day.", "The most common bad design is the list that grows and grows."]
+related: [mongodb-modelling, system-design/zero-downtime, system-design/cache-patterns]
+sources: [["Schema design patterns", "https://www.mongodb.com/docs/manual/data-modeling/design-patterns/"], ["Schema design anti-patterns", "https://www.mongodb.com/docs/manual/data-modeling/design-antipatterns/"], ["Time series collections", "https://www.mongodb.com/docs/manual/core/timeseries-collections/"]]
+---
+## Too many small documents: bucket
+
+<Viz name="documents/bucket" />
+
+For measurements with a time, take the built-in version:
+
+```js mongo
+db.createCollection("readings", { timeseries: { timeField: "at", metaField: "sensor", granularity: "minutes" }, expireAfterSeconds: 2592000 }).ok;
+db.readings.insertMany([
+  { at: ISODate("2026-12-30T10:00:00Z"), sensor: "s1", temp: 21 },
+  { at: ISODate("2026-12-30T10:01:00Z"), sensor: "s1", temp: 22 },
+  { at: ISODate("2026-12-30T11:00:00Z"), sensor: "s1", temp: 26 },
+]).acknowledged;
+db.readings.aggregate([{ $group: { _id: { $dateTrunc: { date: "$at", unit: "hour" } }, average: { $avg: "$temp" } } }, { $sort: { _id: 1 } }]);
+```
+```text out
+1
+true
+[
+  { _id: ISODate('2026-12-30T10:00:00.000Z'), average: 21.5 },
+  { _id: ISODate('2026-12-30T11:00:00.000Z'), average: 26 }
+]
+```
+
+It fills the buckets and compresses them, and deletes what's older than 30 days. The rule: the `metaField` is what stays the same, such as the sensor. Never put something there that's different each time.
+
+## Too large: subset and outlier
+
+**Subset**: only what the page shows goes inside. The newest three reviews in the product, all of them in a collection of their own.
+
+```js mongo
+db.products.updateOne({ _id: 1 }, { $push: { reviews: { $each: [{ by: "Sara", stars: 5, on: ISODate("2026-12-30") }], $sort: { on: -1 }, $slice: 3 } } }).modifiedCount;
+```
+```text out
+1
+```
+
+**Outlier**: 99% of books have fewer than 100 buyers, one has a million. Don't design everything for this one. Normal books have the list inside, and the big one gets `more: true` and further documents.
+
+## Too expensive: computed
+
+Computing the average of 128 reviews at each view? Better correct it once with each new review:
+
+```js mongo
+db.products.updateOne({ _id: 1 }, [{ $set: { rating: {
+  count: { $add: [{ $ifNull: ["$rating.count", 0] }, 1] },
+  sum: { $add: [{ $ifNull: ["$rating.sum", 0] }, 5] } } } }, { $set: { "rating.average": { $divide: ["$rating.sum", "$rating.count"] } } }]).modifiedCount;
+db.products.findOne({ _id: 1 }, { rating: 1 });
+```
+```text out
+1
+{ _id: 1, rating: { count: 1, sum: 5, average: 5 } }
+```
+
+If exactness doesn't matter: **approximate**. Only write every hundredth view, but then `$inc: 100`. A hundred times fewer writes.
+
+## Too different: polymorphic and attribute
+
+Cars and bicycles in one collection, since they're shown in the same list: a field `kind` says what it is. That's **polymorphic**, and it's quite normal.
+
+If there are a hundred different properties, and you want to search by all of them, you'd need a hundred indexes. The **attribute** pattern turns fields into a list:
+
+```js mongo
+db.parts.insertOne({ _id: 1, name: "Bolt", props: [{ k: "length", v: 20 }, { k: "steel", v: "A2" }] });
+db.parts.createIndex({ "props.k": 1, "props.v": 1 });
+db.parts.find({ props: { $elemMatch: { k: "length", v: { $gte: 15 } } } }, { name: 1 });
+```
+```text out
+{ acknowledged: true, insertedId: 1 }
+props.k_1_props.v_1
+[ { _id: 1, name: 'Bolt' } ]
+```
+
+One index for all. A [wildcard index](/learn/databases/mongodb-indexes) does something similar without changing the documents.
+
+## Trees
+
+| | Document | Good for |
+|---|---|---|
+| Parent | `{ _id: "lamps", parent: "home" }` | Moving a branch. Reading with `$graphLookup` |
+| All ancestors | `{ _id: "lamps", ancestors: ["shop", "home"] }` | "Everything under home": one index, one query |
+| Path | `{ _id: "lamps", path: ",shop,home," }` | The same with a pattern `/^,shop,home,/` |
+
+The list of ancestors is mostly the best choice, since trees are read often and rebuilt rarely.
+
+## Changing the structure
+
+<Viz name="documents/versions" />
+
+The number costs nothing. Without it, you'll be guessing one day by looking at which fields are there.
+
+## Seven designs that hurt later
+
+| Design | What happens | Better |
+|---|---|---|
+| **List without an end** | Slower each month, then 16 MB | Own collection, or buckets |
+| **Bloated documents** | The cache is full of things nobody asked for | Subset |
+| **Tables rebuilt one by one** | `$lookup` everywhere, the worst of both worlds | Put together what's read together |
+| **Thousands of collections** (one per customer or day) | Each has files and at least one index. Starting takes minutes | One collection with a field for it |
+| **Too many indexes** | Every write updates all of them | Look at `$indexStats`, drop unused ones |
+| **Values as field names**: `{ "2026-12-30": 5 }` | Can't be searched or indexed | `{ day: …, n: 5 }` |
+| **Everything flexible** | `phone`, `Phone`, `tel` | [Validation](/learn/databases/mongodb-validation) |
+
+## Interview questions
+
+<Check q="What's the bucket pattern?">
+Many small documents that belong together, such as the measurements of an hour, go into one. Fewer documents, fewer index entries, faster reading. Time series collections do that automatically.
+</Check>
+<Check q="How do you change the structure of 100 million documents while running?">
+A version number in each document. The program reads both shapes and writes only the new one. A small job moves the rest in portions. Then the old code goes.
+</Check>
+<Check q="Why are values as field names a problem?">
+You can't index or search something whose name you don't know. As a list of key and value, one index covers all.
+</Check>
+
+## Try it yourself
+
+1. A game stores the points of each player for each day. Which pattern?
+2. Look for one of the seven bad designs in a project of yours.
+3. Write the job that moves version 1 to version 2, 1,000 documents at a time.

@@ -43,6 +43,8 @@ const learn = defineCollection({
     data: z.string().optional(),
     /** The same for graph lessons: a file in public/data, without .cypher. */
     graph: z.string().optional(),
+    /** And for document lessons, without .mongodb.js. */
+    documents: z.string().optional(),
   }),
 });
 

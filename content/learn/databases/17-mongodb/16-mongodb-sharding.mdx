@@ -1,0 +1,137 @@
+---
+title: "Sharding: more than one server can carry"
+summary: "Spread a collection over many servers. Everything depends on the shard key, so here are good and bad ones, tried on a cluster with three shards."
+needs: [mongodb-replication, mongodb-indexes]
+goals: ["Say when sharding is worth it", "Judge a shard key by three questions", "Tell targeted from scatter-gather queries"]
+cover: { viz: documents/shardKey, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Many values, evenly spread, in nearly every query, and not just growing.", "A query without the shard key asks everybody.", "First make one server good. Shards cost effort every day."]
+related: [system-design/sharding, system-design/consistent-hashing, mongodb-replication]
+sources: [["Sharding", "https://www.mongodb.com/docs/manual/sharding/"], ["Choose a shard key", "https://www.mongodb.com/docs/manual/core/sharding-choose-a-shard-key/"], ["analyzeShardKey", "https://www.mongodb.com/docs/manual/reference/command/analyzeShardKey/"]]
+---
+When the data no longer fits on one server, or one primary can't manage the writes, you split a collection. Each part lives on a **shard**, and every shard is a [replica set](/learn/databases/mongodb-replication) of its own.
+
+```mermaid Your program only talks to mongos, and notices nothing of the shards.
+flowchart LR
+  A[App] --> M[mongos]
+  M --> S1[(Shard A: 3 servers)]
+  M --> S2[(Shard B: 3 servers)]
+  M --> S3[(Shard C: 3 servers)]
+  M -.-> C[(Config servers: who has what?)]
+```
+
+At least 3 shards × 3 members + 3 config servers = 12 servers. Since 8.0 a shard can take over the job of the config servers as well, which saves three. Still: **don't start with it.**
+
+## The shard key
+
+<Viz name="documents/shardKey" />
+
+Three questions:
+
+1. **Many values?** (Cardinality.) `status` has four. That's the end after four pieces.
+2. **Evenly spread?** (Frequency.) If half of all orders come from one customer, half of them are on one shard.
+3. **Does it only grow?** (Monotonic.) Time and ObjectId: all new ones go to the last shard.
+
+And the fourth, which matters most in daily life: **is it in the queries?**
+
+| Key for orders | |
+|---|---|
+| `{ orderedOn: 1 }` | Hot shard |
+| `{ _id: "hashed" }` | Spread evenly, but every query about a customer asks all shards |
+| `{ "customer._id": 1 }` | Good. A single huge customer can't be split, though |
+| `{ "customer._id": 1, _id: 1 }` | **Better.** The huge customer can be split too |
+
+## Tried out
+
+30,000 orders of 3,000 customers, a cluster with three shards. First the hashed key:
+
+```text
+hashed: sa 10012, sb 9780, sd 10208
+```
+
+Even, from the first document on. Collections with a normal key start on **one** shard and are only spread when there's more than some hundred MB. We split by hand, by `customer`, and asked:
+
+```text
+find({ customer: 1500 })              SINGLE_SHARD   shards: sb           returned 9,  examined 9
+find({ status: "open", day: 20003 })  SHARD_MERGE    shards: sa, sb, sd   returned 75, examined 49,998
+```
+
+The first goes **straight** to the right one. The second goes to all three. And why 49,998 with 30,000 documents? After moving, the old copies remain for a while (`orphanCleanupDelaySecs`, 3,600 seconds here). Queries don't return them, but they're still read.
+
+A unique index on another field?
+
+```text
+cannot create index with 'unique' … over { email: 1 } with shard key pattern { customer: 1, _id: 1 }
+```
+
+No. A shard can't know what's on the others. **Unique is only possible together with the shard key at the front.** That includes `_id`: if it isn't the key, your program has to see to it that it's unique. ObjectIds are.
+
+## Look before you leap
+
+MongoDB can judge a key with your real data and queries, before you decide:
+
+```js
+db.orders.configureQueryAnalyzer({ mode: "full", samplesPerSecond: 5 })   // collect for a day
+db.orders.analyzeShardKey({ "customer._id": 1, _id: 1 })
+```
+
+For our `customer` it said: 3,000 different values, the most frequent 24 times, *not monotonic*. That's how it should look.
+
+## Setting it up
+
+```js
+sh.addShard("rsA/db1:27017,db2:27017,db3:27017")
+sh.shardCollection("shop.orders", { "customer._id": 1, _id: 1 })
+sh.status()
+db.orders.getShardDistribution()
+```
+
+An index that begins with the key has to exist first. The **balancer** moves pieces when a shard has clearly more than others. You can tell it to work only at night.
+
+## The key was wrong
+
+That used to be a catastrophe. Today:
+
+| | |
+|---|---|
+| `refineCollectionShardKey` | Add a field at the end. Quick |
+| `reshardCollection` | A new key altogether. Copies everything, needs space and time, and stops writes for a moment at the end |
+| Change the value in a document | Possible. The document moves |
+
+Resharding with the **same** key (`forceRedistribution: true`) is also the quick way to spread data to new shards.
+
+## What becomes harder
+
+- **`$lookup`, sorting, sums** over all shards: possible, but `mongos` has to put everything together. The slowest shard decides.
+- **Transactions** over several shards: possible, slower.
+- **Backups** have to fit together across all shards. Without Atlas or Ops Manager that's hard work.
+- **Twelve servers** have to be updated, watched and paid for.
+
+## Before you shard
+
+1. Are all queries [supported by indexes](/learn/databases/mongodb-performance)?
+2. Can old data go into an archive?
+3. Is the document design right? Halving the size is like a second server.
+4. Would a larger server do? For most companies: yes, for years.
+
+And **zones**: they keep data of European customers in Europe. That's a reason for sharding even with little data.
+
+## Interview questions
+
+<Check q="What makes a good shard key?">
+Many different values, evenly frequent, not simply growing, and contained in most queries. Often a combination: customer plus order number.
+</Check>
+<Check q="Why is an ObjectId a bad shard key?">
+It begins with the time. All new documents go to the shard with the highest range. Hashed, it spreads evenly, but then ranges can't be asked for in a targeted way.
+</Check>
+<Check q="What's a scatter-gather query?">
+One without the shard key. mongos has to ask all shards and merge. It works, but the load per query doesn't get smaller with more shards.
+</Check>
+
+## Try it yourself
+
+1. A key for the messages of a chat app: `chat`, `sender`, `time`? Write down the queries first.
+2. Sensors: 100,000 devices, one value a minute. Why isn't `{ time: 1 }` good, and what would you choose?
+3. How large would your biggest collection have to get before one server isn't enough?

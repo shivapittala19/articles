@@ -14,7 +14,7 @@ export async function menuHits(): Promise<Hit[]> {
   }));
 }
 
-const panel = document.querySelector<HTMLElement>("#menu")!, triggers = [...document.querySelectorAll<HTMLElement>("[data-menu]")], burger = document.querySelector<HTMLElement>("[data-menu='all']")!;
+const panel = document.querySelector<HTMLElement>("#site-menu")!, triggers = [...document.querySelectorAll<HTMLElement>("[data-menu]")], burger = document.querySelector<HTMLElement>("[data-menu='all']")!;
 const wide = matchMedia("(min-width: 1000px)"), here = location.pathname.replace(/\.html$/, "");
 let open = "", timer = 0, filled = false;
 
@@ -71,6 +71,6 @@ panel.addEventListener("click", (e) => {
   if (t.closest("a")) show("");
 });
 panel.addEventListener("focusin", (e) => { const b = (e.target as Element).closest<HTMLElement>("[data-part]"); if (b && wide.matches) choose(b); });
-document.addEventListener("click", (e) => open && !(e.target as Element).closest("#menu, [data-menu]") && show(""));
+document.addEventListener("click", (e) => open && !(e.target as Element).closest("#site-menu, [data-menu]") && show(""));
 addEventListener("keydown", (e) => { if (e.key === "Escape" && open) { const t = triggers.find((x) => x.dataset.menu === open); show(""); t?.focus(); } });
 wide.addEventListener("change", () => show(""));

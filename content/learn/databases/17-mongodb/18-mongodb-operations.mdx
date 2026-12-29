@@ -1,0 +1,141 @@
+---
+title: "Running MongoDB: backup, monitoring, upgrades"
+summary: "What to watch, how to get data back, how to go from version to version, and what to do in the ten situations that really occur."
+needs: [mongodb-replication]
+goals: ["Choose a way of making backups and test it", "Recognise trouble by five numbers", "Upgrade without downtime"]
+cover: { viz: servers/triage, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+untested: "mongodump and mongorestore weren't available here, so their commands weren't run"
+checked: 2026-12-30
+takeaways: ["A copy on another server isn't a backup. A deletion is copied too.", "Only a backup that you've restored counts.", "One version after the other. No jumping."]
+related: [system-design/backup-and-recovery, system-design/observability, mongodb-replication]
+sources: [["Backup methods", "https://www.mongodb.com/docs/manual/core/backups/"], ["Release notes 9.0", "https://www.mongodb.com/docs/manual/release-notes/9.0/"], ["Huge pages and TCMalloc", "https://www.mongodb.com/docs/manual/administration/tcmalloc-performance/"], ["Release notes 8.2", "https://www.mongodb.com/docs/manual/release-notes/8.2/"], ["Production notes", "https://www.mongodb.com/docs/manual/administration/production-notes/"]]
+---
+## Backup
+
+<Viz name="servers/pitr" />
+
+| Way | Good for | Not good for |
+|---|---|---|
+| `mongodump` / `mongorestore` | Small databases, single collections | Over some 100 GB: slow, and indexes are built anew |
+| **Snapshot of the disk** | Large ones. Seconds | Data and journal must be on the same volume |
+| **Atlas, Ops Manager, Cloud Manager** | Back to any second, also with shards | Cost |
+| A delayed member | "I deleted that ten minutes ago" | Doesn't replace a backup |
+
+```bash
+mongodump --uri "mongodb://backup@db1,db2,db3/?replicaSet=rs0" --readPreference secondary --oplog --gzip --archive=shop.gz
+mongorestore --uri "…" --oplogReplay --gzip --archive=shop.gz
+mongorestore --uri "…" --gzip --archive=shop.gz --nsInclude "shop.orders" --nsFrom "shop.*" --nsTo "rescue.*"
+```
+
+- `--oplog` also saves what changes **while** it runs. Without it, the end doesn't fit the beginning.
+- The third line restores one collection **next to** the original. Then you compare, and copy back what's missing. Never straight over it.
+
+<Note kind="trap" title="Never tried">
+Put it into the calendar: once a month, restore the backup to an empty server, count, open an order. Note how long it took. This time is what your boss wants to know in an emergency.
+</Note>
+
+## What to watch
+
+<Viz name="servers/triage" />
+
+| Number | Where | Worrying |
+|---|---|---|
+| Replication lag | `rs.printSecondaryReplicationInfo()` | Over 10 s for longer |
+| Hours in the oplog | `rs.printReplicationInfo()` | Under 24 |
+| Cache: dirty, written by application threads | `serverStatus().wiredTiger.cache` | Over 5% dirty for longer |
+| Queue | `serverStatus().globalLock.currentQueue` | Not back to 0 |
+| Connections | `serverStatus().connections` | Close to the limit, or suddenly doubled |
+| Examined / returned | Slow query log | Over 100 |
+| Disk | System | 80% full. Never wait for 90 |
+
+```js mongo
+const st = db.serverStatus();
+Object.keys(st.connections).includes("current"); st.globalLock.currentQueue.total; Object.keys(st.opcounters);
+```
+```text out
+true
+Long('0')
+[
+  'insert',
+  'query',
+  'update',
+  'delete',
+  'getmore',
+  'command',
+  'aggregate'
+]
+```
+
+`mongostat` and `mongotop` show it live. For Prometheus there's an exporter, and since 8.x there are traces with OpenTelemetry.
+
+## Settings for a real system
+
+- Disks: SSD, file system **XFS** on Linux.
+- `vm.max_map_count` and the number of open files (`ulimit -n 64000`) up.
+- Transparent huge pages: **on** since 8.0, off before. The advice was turned round, and old guides are wrong about it.
+- **The Linux kernel**: the notes for 8.2 warn that 8.0 and later may crash at the start on kernel 6.19. Look at the release notes before you update the system.
+- Swap small, `vm.swappiness = 1`.
+- One `mongod` per machine.
+
+## Upgrading
+
+Numbers: 7.0, 8.0, 9.0 are the large versions, supported for five years. Those in between (8.1, 8.2, 8.3) live briefly, and are now also available for your own servers.
+
+1. **Only one large version at a time**: 7.0 → 8.0 → 9.0.
+2. Read the compatibility notes. In 9.0: other rules for `null` with dotted paths, a limit on memory per query, stricter checks of BSON.
+3. Check the drivers against the table of compatible versions. **Drivers first.**
+4. Backup, and try it in a test environment with real queries.
+5. One secondary after the other, then `rs.stepDown()`, then the last.
+6. Run for a week. Only then switch on the new functions:
+
+```js mongo
+db.adminCommand({ getParameter: 1, featureCompatibilityVersion: 1 }).featureCompatibilityVersion;
+```
+```text out
+{ version: '9.0' }
+```
+
+```js
+db.adminCommand({ setFeatureCompatibilityVersion: "9.0", confirm: true })
+```
+
+Until this command, you can simply go back to the old version. Afterwards it's hard work. In a sharded cluster the order is: config servers, shards, `mongos`.
+
+## What to do if…
+
+| Situation | First | Then |
+|---|---|---|
+| **Everything's slow** | `db.currentOp({ secs_running: { $gt: 3 } })` | End the worst with `db.killOp`, look for the missing index |
+| **Too many connections** | Which clients? `$currentOp` grouped by `client` | One client per program, `maxPoolSize` down |
+| **Disk is full** | Enlarge it. Don't delete in a panic | Deleting frees no space until `compact`. `drop` does |
+| **No primary** | `rs.status()`: who can see whom? | Start a missing member. Force only as a last resort |
+| **Member in RECOVERING** | Oplog too short? | Empty its directory, let it copy anew |
+| **Deleted by mistake** | Stop whatever is deleting. Look at the delayed member | Restore next to it, copy back |
+| **`E11000 duplicate key`** | Look at which index | Repeated request? Then it's a good sign |
+| **`cursor not found`** | More than 10 minutes between two portions | Smaller portions |
+| **`Sort exceeded memory limit`** | Index for the sorting | `$limit`, fewer fields |
+| **Server doesn't start** | The last lines of the log. Usually rights on the directory | Never delete `mongod.lock` without thinking |
+
+## Costs in Atlas
+
+Three drivers: the size of the servers, the disk, and data leaving the cloud. Cheap wins: delete unused indexes (they take up memory), move old data to the online archive, turn off test clusters at night, put the app into the same region.
+
+## Interview questions
+
+<Check q="Why isn't a replica set a backup?">
+It copies mistakes in seconds. A `deleteMany({})` is on all members before you've understood it. A backup is an older state that nobody changes.
+</Check>
+<Check q="What's the feature compatibility version?">
+It says which new functions may write to the files. After an upgrade it stays at the old one, so that you can go back. You raise it when you're sure.
+</Check>
+<Check q="How do you upgrade without downtime?">
+Secondaries first, one after the other, each time wait until it has caught up. Then hand over the primary with `rs.stepDown()` and update the last one. The drivers beforehand.
+</Check>
+
+## Try it yourself
+
+1. Make a dump of the shop, delete the orders, bring them back. Time it.
+2. Write the page for emergencies for your system: who, where, which commands.
+3. Which of the seven numbers do you have an alarm for?

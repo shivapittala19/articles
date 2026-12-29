@@ -1,0 +1,196 @@
+---
+title: "Project: a shop with reviews"
+summary: "From the list of questions to running code: documents, rules, indexes, a pipeline for the front page, and a test with 200,000 products."
+needs: [mongodb-modelling, mongodb-aggregation, mongodb-indexes]
+goals: ["Go from questions to a design and defend it", "Prove with numbers that it's fast", "Know what's missing for real operation"]
+cover: { viz: documents/embed, step: 4 }
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["The list of questions is the design.", "Test with a realistic amount, not with ten documents.", "`explain` tells you whether it'll still be fast next year."]
+related: [mongodb-modelling, postgresql-project, mongodb-apps]
+sources: [["Schema design process", "https://www.mongodb.com/docs/manual/data-modeling/schema-design-process/"], ["MongoDB Manual", "https://www.mongodb.com/docs/manual/"]]
+---
+**The task.** A shop with a catalogue in which each product has other properties. People write reviews. The front page shows filters with numbers, sorted by popularity.
+
+## 1. The questions
+
+| | Question | Per second | How fast |
+|---|---|---|---|
+| Q1 | One product with rating and the newest reviews | 800 | 10 ms |
+| Q2 | A category, filtered by price and property, most popular first, 20 per page | 300 | 50 ms |
+| Q3 | All reviews of a product, page by page | 40 | 50 ms |
+| Q4 | Write a review, one per person and product | 5 | 200 ms |
+| Q5 | How many products per price range? | 100 | 50 ms |
+
+Q1 and Q2 decide.
+
+## 2. The documents
+
+<Viz name="documents/embed" />
+
+Reviews grow without an end, so they're on their own. The product keeps the newest three and the finished average, since Q1 is asked 160 times more often than Q4.
+
+```js mongo
+db.createCollection("products", { validator: { $jsonSchema: {
+  bsonType: "object", required: ["name", "category", "price", "rating"],
+  properties: {
+    price: { bsonType: ["int", "double", "decimal"], minimum: 0 },
+    newest: { bsonType: "array", maxItems: 3 },
+    rating: { bsonType: "object", required: ["n", "sum"] },
+  } } } }).ok;
+db.createCollection("reviews", { validator: { $jsonSchema: {
+  bsonType: "object", required: ["product", "user", "stars"],
+  properties: { stars: { bsonType: "int", minimum: 1, maximum: 5 }, text: { bsonType: "string", maxLength: 2000 } } } } }).ok;
+```
+```text out
+1
+1
+```
+
+## 3. The indexes
+
+Each one belongs to a question:
+
+```js mongo
+db.products.createIndex({ category: 1, popularity: -1, price: 1 });        // Q2: equality, sort, range
+db.reviews.createIndex({ product: 1, _id: -1 });                           // Q3
+db.reviews.createIndex({ user: 1, product: 1 }, { unique: true });         // Q4: only one per person
+```
+```text out
+category_1_popularity_-1_price_1
+product_1__id_-1
+user_1_product_1
+```
+
+Q1 goes by `_id`, which has its own.
+
+## 4. Data, enough of it
+
+```js mongo
+const cats = ["home", "kitchen", "office", "garden", "toys"], colours = ["red", "blue", "green"];
+for (let k = 0; k < 20; k++) db.products.insertMany(Array.from({ length: 10000 }, (_, j) => { const i = k * 10000 + j; return {
+  _id: i, name: "Product " + i, category: cats[i % 5], price: 50 + ((i * 7919) % 5000), popularity: (i * 104729) % 100000,
+  specs: { colour: colours[i % 3], grams: 100 + (i % 900) }, rating: { n: 0, sum: 0 }, newest: [] }; }));
+db.products.estimatedDocumentCount();
+```
+```text out
+200000
+```
+
+## 5. Q2: the category page
+
+```js mongo
+const page = db.products.find({ category: "kitchen", price: { $gte: 500, $lte: 1500 }, "specs.colour": "blue" }, { name: 1, price: 1 }).sort({ popularity: -1, _id: 1 }).limit(20);
+const e = page.explain("executionStats"); ({ keys: e.executionStats.totalKeysExamined, documents: e.executionStats.totalDocsExamined, returned: e.executionStats.nReturned });
+```
+```text out
+{ keys: 24001, documents: 8000, returned: 20 }
+```
+
+Far too much! 24,001 index entries and 8,000 documents, for 20 results. Why? We sort by `popularity` **and then `_id`**, but the index doesn't have `_id`. So everything that fits the price is fetched and sorted. Add it:
+
+```js mongo
+db.products.createIndex({ category: 1, popularity: -1, _id: 1, price: 1, "specs.colour": 1 });
+db.products.dropIndex("category_1_popularity_-1_price_1").ok;
+const e2 = db.products.find({ category: "kitchen", price: { $gte: 500, $lte: 1500 }, "specs.colour": "blue" }, { name: 1, price: 1 }).sort({ popularity: -1, _id: 1 }).limit(20).explain("executionStats"); ({ keys: e2.executionStats.totalKeysExamined, documents: e2.executionStats.totalDocsExamined, returned: e2.executionStats.nReturned });
+```
+```text out
+category_1_popularity_-1__id_1_price_1_specs.colour_1
+1
+{ keys: 278, documents: 20, returned: 20 }
+```
+
+Now only as many documents as are shown. The filter on price and colour is decided **in the index**. It walks along the most popular ones and stops at 20.
+
+If the filter becomes very narrow (only 5 blue ones under 60), it walks a long way. That's the limit of this design, and the point at which [`$search`](/learn/databases/mongodb-search) is worth it.
+
+## 6. Q4: writing a review
+
+Two documents change, the review and the product. If the second change fails, the average is wrong. So a transaction, and the unique index as a guard:
+
+```js mongo
+function review(user, product, stars, text) {
+  const s = db.getMongo().startSession();
+  try {
+    s.withTransaction(() => {
+      const d = s.getDatabase("shop"), r = { product, user, stars: Int32(stars), text };
+      d.reviews.insertOne(r);
+      const { matchedCount } = d.products.updateOne({ _id: product }, {
+        $inc: { "rating.n": 1, "rating.sum": stars },
+        $push: { newest: { $each: [{ user, stars, text }], $position: 0, $slice: 3 } } });
+      if (!matchedCount) throw new Error("no such product");
+    });
+    return "stored";
+  } catch (e) { return e.code === 11000 ? "already reviewed" : e.message; } finally { s.endSession(); }
+}
+review("asha", 42, 5, "Great"); review("ravi", 42, 4, "Good"); review("sara", 42, 5, "Love it"); review("john", 42, 2, "Broke");
+review("asha", 42, 1, "Changed my mind");
+review("asha", 999999999, 5, "?");
+db.products.findOne({ _id: 42 }, { rating: 1, newest: 1 });
+db.reviews.countDocuments();
+```
+```text out
+stored
+stored
+stored
+stored
+already reviewed
+no such product
+{
+  _id: 42,
+  rating: { n: 4, sum: 16 },
+  newest: [
+    { user: 'john', stars: 2, text: 'Broke' },
+    { user: 'sara', stars: 5, text: 'Love it' },
+    { user: 'ravi', stars: 4, text: 'Good' }
+  ]
+}
+4
+```
+
+Four reviews, not five or six: the duplicate and the one for a product that doesn't exist were taken back completely.
+
+## 7. Q3 and Q5
+
+```js mongo
+const first = db.reviews.find({ product: 42 }, { user: 1 }).sort({ _id: -1 }).limit(2).toArray(); first.map((r) => r.user);
+db.reviews.find({ product: 42, _id: { $lt: first[1]._id } }, { user: 1, _id: 0 }).sort({ _id: -1 }).limit(2);
+db.products.aggregate([{ $match: { category: "kitchen" } }, { $bucket: { groupBy: "$price", boundaries: [0, 500, 1500, 3000, 10000], output: { n: { $sum: 1 } } } }]);
+```
+```text out
+[ 'john', 'sara' ]
+[ { user: 'ravi' }, { user: 'asha' } ]
+[
+  { _id: 0, n: 3600 },
+  { _id: 500, n: 8000 },
+  { _id: 1500, n: 12000 },
+  { _id: 3000, n: 16400 }
+]
+```
+
+Q5 has to go through all 40,000 products of the category. A hundred times a second that's too much, and the numbers may be five minutes old. So: once every five minutes with `$merge` into a collection `facets`, and the page reads **one** document.
+
+## 8. What's missing for real life
+
+- [x] Rules, indexes, one review per person
+- [ ] Users with [narrow rights](/learn/databases/mongodb-security): the shop's program needn't delete reviews
+- [ ] A [replica set](/learn/databases/mongodb-replication) in three zones, and a test in which one dies
+- [ ] [Backup](/learn/databases/mongodb-operations), restored once
+- [ ] Alarm for slow queries
+- [ ] Popularity: who computes it? A job at night, from orders and views
+- [ ] What happens to the reviews if a user wants to be deleted?
+
+## Interview questions
+
+<Check q="Why isn't the average computed from the reviews at each view?">
+It's read 160 times more often than changed. Correcting two numbers with each review is cheap, adding up hundreds of reviews at each view isn't.
+</Check>
+<Check q="Why store n and sum, not the average?">
+From n and sum the average can be corrected with a simple `$inc`, without reading before. From an average alone, you'd have to know the number and compute, and lose accuracy with rounding.
+</Check>
+
+## Try it yourself
+
+1. Changing a review: what has to happen with `rating` and `newest`? Write it.
+2. Build `facets` with `$merge`, and measure Q5 before and after.
+3. Turn it into an API with [one of the drivers](/learn/databases/mongodb-apps).

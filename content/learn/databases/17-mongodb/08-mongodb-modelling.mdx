@@ -1,0 +1,150 @@
+---
+title: "Designing documents"
+summary: "Embed or refer? How to get from the pages of an app to good documents, with three questions and a complete example."
+needs: [mongodb-crud]
+goals: ["Decide between embedding and referring", "Design from the questions", "Model 1:1, 1:many and many:many"]
+cover: { viz: documents/embed, step: 4 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Write down the questions first, with how often and how fast.", "No list without an end in a document.", "Copying is allowed, if you know who corrects the copies."]
+related: [mongodb-patterns, normalization, system-design/data-modelling]
+sources: [["Data modeling", "https://www.mongodb.com/docs/manual/data-modeling/"], ["Embedded data versus references", "https://www.mongodb.com/docs/manual/data-modeling/concepts/embedding-vs-references/"], ["Limits", "https://www.mongodb.com/docs/manual/reference/limits/"]]
+---
+In a relational database you model **the things**, and the questions come later. Here it's the other way round: first the questions, then the documents.
+
+## Step 1: what does the app want to know?
+
+| Question | How often | How fast |
+|---|---|---|
+| Show an order with its items | 500 a second | 20 ms |
+| A customer's last ten orders | 200 a second | 50 ms |
+| Place an order | 20 a second | 200 ms |
+| Change a price | 10 a day | doesn't matter |
+| Sales per month | 1 a day | one minute |
+
+The first two lines decide. The last ones may be uncomfortable.
+
+## Step 2: inside, or a reference?
+
+<Viz name="documents/embed" />
+
+| Inside, if | A collection of its own, if |
+|---|---|
+| It's always shown together | It's also needed alone |
+| It belongs only to this one | It belongs to many |
+| It's a few, up to some hundred | There's no upper limit |
+| It changes together | It changes much more often than the rest |
+
+And in between there's the useful half: a **reference with a copy** of what you need for showing. That's what our orders do: `customer: { _id: 1, name: "Asha Rao" }`.
+
+## The three kinds of relationship
+
+**One to one.** Inside, nearly always. The address in the customer. Except if it's large and rarely needed.
+
+**One to many.** Three sizes:
+
+| Size | Example | How |
+|---|---|---|
+| A few | Addresses of a person | List inside |
+| Hundreds | Items in a big order, chapters of a book | List inside, or a list of `_id` |
+| Without end | Log lines of a server | Each child knows its parent. **Never** the other way round |
+
+**Many to many.** Students and courses. Put the list of `_id` on the side where it's shorter and changes less. A student has 6 courses, a course has 400 students: so the student has the list. For the other direction there's an index:
+
+```js mongo
+db.students.insertMany([{ _id: "asha", courses: ["db", "ai"] }, { _id: "ravi", courses: ["db"] }]);
+db.students.createIndex({ courses: 1 });
+db.students.find({ courses: "db" });
+```
+```text out
+{ acknowledged: true, insertedIds: { '0': 'asha', '1': 'ravi' } }
+courses_1
+[
+  { _id: 'asha', courses: [ 'db', 'ai' ] },
+  { _id: 'ravi', courses: [ 'db' ] }
+]
+```
+
+If something belongs to the **pair**, a grade for example, make it a collection: `enrolments: { student, course, grade }`.
+
+## The list without an end
+
+<Viz name="documents/noEnd" />
+
+## Copies
+
+A copy makes reading quick and changing hard. So ask for each:
+
+1. **Should it change at all?** The price in an order: no! It's the price from back then. That isn't a copy, it's history.
+2. **How often does it change?** A name: rarely. Stock: all the time. Don't copy that.
+3. **What if it's wrong for five minutes?** Usually nothing.
+4. **Who corrects it?** An `updateMany` right after the change, a [change stream](/learn/databases/mongodb-apps), or a job at night.
+
+```js mongo
+db.customers.updateOne({ _id: 1 }, { $set: { name: "Asha Rao-Menon" } }).modifiedCount;
+db.orders.updateMany({ "customer._id": 1, status: { $in: ["open", "paid"] } }, { $set: { "customer.name": "Asha Rao-Menon" } }).modifiedCount;
+```
+```text out
+1
+1
+```
+
+Orders already shipped keep the old name, on purpose.
+
+## The complete shop
+
+```js
+// customers
+{ _id: 1, name: "Asha Rao", email: "…", addresses: [{ kind: "home", city: "Bengaluru", … }] }
+
+// products
+{ _id: 1, name: "Filter coffee 500 g", category: "grocery", price: 420, stock: 35,
+  specs: { roast: "medium", grams: 500 },
+  rating: { average: 4.6, count: 128 },                    // computed, corrected with each review
+  reviews: [ /* the newest three */ ] }
+
+// reviews: without an end, so on their own
+{ _id: …, product: 1, customer: { _id: 5, name: "Sara Khan" }, stars: 5, text: "…", on: … }
+
+// orders: everything that's on the invoice, as it was at the time
+{ _id: 101, customer: { _id: 1, name: "Asha Rao" }, address: { … }, items: [ … ], total: 1400, status: "shipped" }
+```
+
+Go back to the table of questions. Order with items: one read. The last ten orders: an index on `{ "customer._id": 1, orderedOn: -1 }`. Changing a price touches only the product. Good.
+
+## Limits
+
+| | |
+|---|---|
+| Size of a document | 16 MB. If you come near it, the design is wrong. Aim for KB |
+| Nesting | 100 levels |
+| Indexes per collection | 64 |
+| Large files | An [object store](/learn/cloud/object-storage), and only the address here |
+
+The size counts for another reason: the server always loads **the whole document** into memory, even if you ask for one field. Large documents push others out of the cache.
+
+## Types
+
+- **Money**: `Decimal128("4.20")`, or whole paise. Never a normal number. `0.1 + 0.2` isn't 0.3.
+- **Dates** as dates, not as text. Otherwise you can't compute with them, and "2/3" is before "12/1".
+- **Numbers**: in the shell, `5` is a 32-bit integer and `5.5` a double. For large ones `Long("…")`.
+- **`_id`**: whatever is unique by nature (a country code, an email that never changes), otherwise an ObjectId.
+
+## Interview questions
+
+<Check q="Embed or reference: how do you decide?">
+By how it's read and how it grows. Shown together, belongs only here and small: inside. Shared, unlimited or often needed alone: its own collection with a reference. Often a mixture: the reference plus a copy of the fields you show.
+</Check>
+<Check q="How do you model a many-to-many relationship?">
+A list of ids on one side, the one with fewer, with a multikey index for the way back. If data belongs to the pair, a collection of its own for the pairs.
+</Check>
+<Check q="Isn't duplicated data bad?">
+It costs work with changes and can go out of step. It's worth it if it's read much more often than changed, and if you've decided who corrects it. And some copies are right: the price in an order is the price at the time.
+</Check>
+
+## Try it yourself
+
+1. Model a blog: posts, comments, tags, authors. Start with the table of questions.
+2. A messenger: chats with up to 500 members, each with thousands of messages. What goes where?
+3. Take a schema with five tables that you know. Which two collections would do?

@@ -1,0 +1,165 @@
+---
+title: "MongoDB: interview preparation"
+summary: "Forty questions with short answers, queries to write yourself, and design tasks with a solution you can argue about."
+needs: [mongodb, mongodb-indexes, mongodb-replication]
+goals: ["Answer the usual questions in your own words", "Write pipelines without looking", "Justify a document design"]
+cover: { viz: documents/esr, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["For design questions, ask first: which queries, how often, how much?", "Say what a decision costs, not only what it brings."]
+related: [postgresql-interview, neo4j-interview, mongodb-commands]
+sources: [["MongoDB University, free courses and certification", "https://learn.mongodb.com/"]]
+---
+Cover the answer, say yours aloud, compare.
+
+## The basics
+
+<Check q="What's a document, what's a collection?">A document is a set of fields with values, which may be lists and documents themselves, stored as BSON. A collection holds documents of one kind, without demanding the same structure.</Check>
+<Check q="JSON or BSON?">BSON is binary, has more types (dates, 64-bit, decimal, bytes) and lengths, so that fields can be skipped. JSON is for people and the network.</Check>
+<Check q="What's special about _id?">Required, unique, can't be changed, always has an index. Without one, the driver makes an ObjectId.</Check>
+<Check q="find or aggregate?">`find` filters, chooses fields, sorts. `aggregate` can also group, unpack, join and compute.</Check>
+<Check q="What does upsert do?">Changes the document if it exists, otherwise creates it from filter and change.</Check>
+<Check q="How large may a document be?">16 MB. Good ones are a few KB.</Check>
+<Check q="What's a capped collection?">One with a fixed size, in which the oldest are overwritten. The oplog is one. Today a TTL index is usually better.</Check>
+<Check q="What does $unwind do?">Makes a document of each element of a list.</Check>
+<Check q="$push or $addToSet?">Always add, or only if it isn't there yet.</Check>
+<Check q="Are there joins?">`$lookup`, a left join. It's meant for exceptions. What's always read together belongs together.</Check>
+
+## For daily work
+
+The most frequent one of all, as a picture:
+
+<Viz name="documents/esr" />
+
+<Check q="Embed or reference?">Together, small, belongs only here: embed. Large, shared, without an end: reference. In between: reference with a copy of what's shown.</Check>
+<Check q="What's the ESR rule?">Order in an index: equality, sort, range.</Check>
+<Check q="Why do you need $elemMatch?">So that the same element fulfils several conditions.</Check>
+<Check q="What's a covered query?">Everything comes from the index, no document is read.</Check>
+<Check q="What does COLLSCAN tell you?">All documents are read. With a frequent query on a large collection an index is missing.</Check>
+<Check q="How do you delete old data automatically?">TTL index on a date. Or in a time series collection with `expireAfterSeconds`.</Check>
+<Check q="How do you avoid lost updates?">Send changes (`$inc`, `$set`), with the condition in the filter. Or a version number.</Check>
+<Check q="When do you need a transaction?">When several documents may only change together, and they can't be put into one.</Check>
+<Check q="How do you change a structure while running?">Version number, read both, write new, move the rest in portions.</Check>
+<Check q="What's a partial index?">Only for documents that fulfil a condition. Small, and good for "unique if there".</Check>
+<Check q="What's a change stream?">Being told about changes, from the oplog, with a bookmark to go on from.</Check>
+
+## For experts
+
+<Check q="What happens when the primary fails?">After 10 seconds without a sign, a secondary starts an election. A majority decides, and only somebody with the newest confirmed writes can win. Drivers switch over by themselves.</Check>
+<Check q="Which writes can be lost?">Those that no majority had: with `w: 1`, if the primary dies before copying. They're put into a rollback file.</Check>
+<Check q="Read concern and read preference?">How certain, and from where.</Check>
+<Check q="Why an odd number of members?">Majority. Four can lose only one, like three.</Check>
+<Check q="What makes a good shard key?">Many values, evenly frequent, not growing, contained in the queries.</Check>
+<Check q="What can't be unique on a sharded collection?">Anything that doesn't begin with the shard key.</Check>
+<Check q="Which isolation do transactions have?">Snapshot. Write skew is possible, since only conflicts on the same document are noticed.</Check>
+<Check q="What are a checkpoint and a journal?">Every 60 seconds a complete state in the files, and in between a list of the changes. After a crash: checkpoint plus journal.</Check>
+<Check q="Why does the lag of a secondary matter?">Old answers when reading there, `majority` becomes slower, and beyond the oplog it must be copied anew.</Check>
+<Check q="What's the working set?">The data and indexes used regularly. It should fit into memory.</Check>
+<Check q="How does the planner choose an index?">It lets the candidates run against each other for a moment and remembers the winner for this kind of query.</Check>
+<Check q="What is resharding?">Distributing a collection by another key while running. Needs space for a copy and stops writes briefly at the end.</Check>
+
+## Write it
+
+**1. The three best customers by total, without cancelled orders.**
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: { $ne: "cancelled" } } },
+  { $group: { _id: "$customer.name", total: { $sum: "$total" } } },
+  { $sort: { total: -1 } }, { $limit: 3 },
+]);
+```
+```text out
+[
+  { _id: 'Asha Rao', total: 5460 },
+  { _id: 'Sara Khan', total: 3570 },
+  { _id: 'Ravi Kumar', total: 2400 }
+]
+```
+
+**2. Orders that contain coffee and tumblers.**
+
+```js mongo
+db.orders.find({ "items.product": { $all: [1, 3] } }, { "customer.name": 1 });
+```
+```text out
+[
+  { _id: 101, customer: { name: 'Asha Rao' } },
+  { _id: 105, customer: { name: 'Sara Khan' } }
+]
+```
+
+**3. Products that have never been ordered.**
+
+```js mongo
+db.products.insertOne({ _id: 8, name: "Umbrella", category: "home", price: 650, stock: 20 }).acknowledged;
+db.products.aggregate([
+  { $lookup: { from: "orders", localField: "_id", foreignField: "items.product", as: "o" } },
+  { $match: { o: [] } }, { $project: { name: 1 } },
+]);
+```
+```text out
+true
+[ { _id: 8, name: 'Umbrella' } ]
+```
+
+**4. For each category the most expensive product.**
+
+```js mongo
+db.products.aggregate([
+  { $group: { _id: "$category", best: { $top: { sortBy: { price: -1 }, output: ["$name", "$price"] } } } },
+  { $sort: { _id: 1 } },
+]);
+```
+```text out
+[
+  { _id: 'grocery', best: [ 'Filter coffee 500 g', 420 ] },
+  { _id: 'home', best: [ 'Desk lamp', 1150 ] },
+  { _id: 'kitchen', best: [ 'Pressure cooker 5 L', 2400 ] },
+  { _id: 'office', best: [ 'Notebook, ruled', 90 ] }
+]
+```
+
+**5. Growth from month to month in percent.**
+
+```js mongo
+db.orders.aggregate([
+  { $group: { _id: { $dateTrunc: { date: "$orderedOn", unit: "month" } }, total: { $sum: "$total" } } },
+  { $setWindowFields: { sortBy: { _id: 1 }, output: { before: { $shift: { output: "$total", by: -1 } } } } },
+  { $project: { _id: { $dateToString: { date: "$_id", format: "%Y-%m" } }, total: 1, growth: { $cond: [{ $gt: ["$before", null] }, { $round: [{ $multiply: [100, { $subtract: [{ $divide: ["$total", "$before"] }, 1] }] }, 0] }, null] } } },
+]);
+```
+```text out
+[
+  { total: 3800, _id: '2026-09', growth: null },
+  { total: 3760, _id: '2026-10', growth: -1 },
+  { total: 3870, _id: '2026-11', growth: 3 },
+  { total: 2400, _id: '2026-12', growth: -38 }
+]
+```
+
+**6. Give all shipped orders over 2,000 the mark "vip", without fetching them.**
+
+```js mongo
+db.orders.updateMany({ status: "shipped", total: { $gt: 2000 } }, { $addToSet: { marks: "vip" } }).modifiedCount;
+```
+```text out
+2
+```
+
+## Design tasks
+
+**A messenger.** Chats with members inside (limited, up to some hundred). Messages on their own: `{ chat, at, from, text }`, index and shard key `{ chat: 1, _id: 1 }`. The last message as a copy in the chat, for the overview. Read marks: per member one "read up to", not one per message.
+
+**A calendar with bookable rooms.** The danger is booking twice. One document per room and day with a list of slots, and `updateOne` with the condition "this slot is free". That's atomic, without a transaction.
+
+**Views of a video, a million a minute.** Not one document per view, and not `$inc` on a single document either (a hot spot). Collect in the program for ten seconds and add up, or spread over 50 counters that are added up when reading.
+
+**"The team wants to move from PostgreSQL to MongoDB because it's faster."** Ask which query is slow, and look at its plan. In most cases an index is missing. A good reason for moving is the shape of the data or the amount of writing, not a feeling.
+
+## Try it yourself
+
+1. The six queries again tomorrow, without looking.
+2. Explain to someone why three servers are needed, with a drawing.
+3. Design the documents of an app you use daily, and defend them against someone who wants tables.

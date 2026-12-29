@@ -1,0 +1,244 @@
+---
+title: "Queries: finding exactly what you mean"
+summary: "Comparisons, lists, nested fields, null, sorting and paging. With the questions that look right and find the wrong thing."
+needs: [mongodb-crud]
+goals: ["Search in lists and nested documents", "Explain when you need $elemMatch", "Page through results quickly"]
+cover: { viz: documents/sameItem, step: 1 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Several conditions on one element of a list need `$elemMatch`.", "`{ a: { b: 1 } }` compares the whole document. `{ \"a.b\": 1 }` looks into it.", "`null` finds missing fields too."]
+related: [mongodb-aggregation, mongodb-indexes, postgresql-queries, system-design/rest-api-design]
+sources: [["MongoDB Manual: Query documents", "https://www.mongodb.com/docs/manual/tutorial/query-documents/"], ["Query predicates", "https://www.mongodb.com/docs/manual/reference/mql/query-predicates/"], ["Compatibility changes in MongoDB 8.0", "https://www.mongodb.com/docs/manual/release-notes/8.0-compatibility/"]]
+---
+## Comparing
+
+| | |
+|---|---|
+| `{ price: 150 }`, `{ price: { $eq: 150 } }` | Equal |
+| `$ne`, `$gt`, `$gte`, `$lt`, `$lte` | Not equal, greater, less |
+| `$in: [1, 2]`, `$nin` | One of these, none of these |
+| `$exists: true`, `$type: "string"` | Is the field there, and of which type |
+| `$and`, `$or`, `$nor`, `$not` | Combine |
+| `$regex: /^desk/i` | Pattern. Only quick with `^` at the start and without `i` |
+| `$expr: { $gt: ["$a", "$b"] }` | Compare two fields of the same document |
+
+Several fields in a filter mean **and**:
+
+```js mongo
+db.products.find({ category: { $in: ["home", "kitchen"] }, price: { $gte: 500, $lt: 2000 } }, { name: 1, price: 1 });
+```
+```text out
+[
+  { _id: 5, name: 'Desk lamp', price: 1150 },
+  { _id: 6, name: 'Cotton blanket', price: 890 }
+]
+```
+
+```js mongo
+db.products.find({ $or: [{ stock: 0 }, { price: { $lt: 100 } }] }, { name: 1, stock: 1, price: 1 });
+```
+```text out
+[
+  { _id: 6, name: 'Cotton blanket', price: 890, stock: 0 },
+  { _id: 7, name: 'Notebook, ruled', price: 90, stock: 300 }
+]
+```
+
+## Into the document
+
+With a dot, and then it needs quotation marks:
+
+```js mongo
+db.customers.find({ "address.city": "Bengaluru" }, { name: 1 });
+```
+```text out
+[ { _id: 1, name: 'Asha Rao' }, { _id: 5, name: 'Sara Khan' } ]
+```
+
+<Note kind="trap" title="Not the same">
+`{ address: { city: "Bengaluru" } }` means: the address is **exactly** this document, with this one field and nothing else, in this order. It finds nobody, since there's a `pin` as well.
+</Note>
+
+```js mongo
+db.customers.countDocuments({ address: { city: "Bengaluru" } });
+```
+```text out
+0
+```
+
+## Lists
+
+```js mongo
+db.customers.find({ tags: "coffee" }, { name: 1, tags: 1 });
+```
+```text out
+[
+  { _id: 1, name: 'Asha Rao', tags: [ 'coffee', 'books' ] },
+  {
+    _id: 5,
+    name: 'Sara Khan',
+    tags: [ 'coffee', 'cooking', 'travel' ]
+  }
+]
+```
+
+If the field is a list, the condition is true if **any** element fits. You needn't write anything special.
+
+| | |
+|---|---|
+| `{ tags: "coffee" }` | Contains coffee |
+| `{ tags: { $all: ["coffee", "travel"] } }` | Contains both |
+| `{ tags: { $in: ["coffee", "books"] } }` | Contains at least one |
+| `{ tags: { $size: 0 } }` | Is empty. Only exact lengths |
+| `{ "tags.0": "coffee" }` | The first one is coffee |
+| `{ "tags.0": { $exists: true } }` | Has at least one |
+
+And now the most common mistake of all:
+
+<Viz name="documents/sameItem" />
+
+In our shop: orders in which the lamp was bought at a price under 1,120.
+
+```js mongo
+db.orders.find({ "items.product": 5, "items.price": { $lt: 1120 } }, { "items.name": 1, "items.price": 1 });
+```
+```text out
+[
+  {
+    _id: 106,
+    items: [
+      { name: 'Desk lamp', price: 1100 },
+      { name: 'Filter coffee 500 g', price: 420 }
+    ]
+  }
+]
+```
+
+Only order 106 is there, so all's well? Pure luck. Order 104 has nothing but the lamp for 1,150. Ask for tea under 100, and it goes wrong: order 103 has tea for 180 and notebooks for 90.
+
+```js mongo
+db.orders.find({ "items.product": 2, "items.price": { $lt: 100 } }, { "items.name": 1, "items.price": 1 });
+db.orders.countDocuments({ items: { $elemMatch: { product: 2, price: { $lt: 100 } } } });
+```
+```text out
+[
+  {
+    _id: 103,
+    items: [
+      { name: 'Masala tea 250 g', price: 180 },
+      { name: 'Notebook, ruled', price: 90 }
+    ]
+  }
+]
+0
+```
+
+## Null and missing
+
+<Viz name="documents/missing" />
+
+```js mongo
+db.customers.find({ phone: null }, { name: 1, phone: 1 }).toArray().length;
+db.customers.find({ phone: { $type: "null" } }, { name: 1, phone: 1 });
+```
+```text out
+6
+[ { _id: 4, name: 'John Mathew', phone: null } ]
+```
+
+Two versions changed details here: since 8.0 `null` no longer finds the old type `undefined`, and 9.0 changes how `null` is compared through dotted paths and in `$lookup`. If your program relies on that, read the compatibility notes before an upgrade.
+
+## Which fields come back
+
+```js mongo
+db.orders.find({ _id: 105 }, { _id: 0, total: 1, items: { $slice: 1 } });
+db.orders.find({ "items.product": 7 }, { "items.$": 1 });
+db.products.find({ _id: 1 }, { name: 1, withTax: { $multiply: ["$price", 1.05] } });
+```
+```text out
+[
+  {
+    items: [
+      {
+        product: 1,
+        name: 'Filter coffee 500 g',
+        quantity: 1,
+        price: 420
+      }
+    ],
+    total: 1170
+  }
+]
+[
+  {
+    _id: 103,
+    items: [
+      { product: 7, name: 'Notebook, ruled', quantity: 10, price: 90 }
+    ]
+  },
+  {
+    _id: 105,
+    items: [ { product: 7, name: 'Notebook, ruled', quantity: 5, price: 90 } ]
+  }
+]
+[ { _id: 1, name: 'Filter coffee 500 g', withTax: 441 } ]
+```
+
+`$slice` cuts a list, `items.$` gives the **first element that fitted**, and you can compute with an expression. Fetching only what you need saves network, and if everything's in the index, even the [visit to the document](/learn/databases/mongodb-performance).
+
+## Sorting and paging
+
+```js mongo
+db.orders.find({}, { total: 1 }).sort({ total: -1, _id: 1 }).skip(2).limit(3);
+```
+```text out
+[
+  { _id: 108, total: 2400 },
+  { _id: 103, total: 1440 },
+  { _id: 101, total: 1400 }
+]
+```
+
+`skip` counts through everything it leaves out. Page 10,000 is slow. Better: "the next ones **after** the last I saw":
+
+```js mongo
+db.orders.find({ $or: [{ total: { $lt: 2400 } }, { total: 2400, _id: { $gt: 108 } }] }, { total: 1 }).sort({ total: -1, _id: 1 }).limit(3);
+```
+```text out
+[
+  { _id: 103, total: 1440 },
+  { _id: 101, total: 1400 },
+  { _id: 107, total: 1250 }
+]
+```
+
+<Viz name="tables/paging" />
+
+- Always sort by something **unique** at the end (`_id`). With equal values, the order can differ from page to page.
+- Without `sort`, there's no order. That it comes in the order of insertion is luck.
+- Capital letters come before small ones. For real alphabets: `.collation({ locale: "en", strength: 2 })`, which also ignores case.
+
+## The cursor
+
+`find` gives nothing yet, just a cursor. It fetches 101 documents first, then portions of up to 16 MB. Loop over it instead of `toArray()`, which loads everything into memory. If nobody asks for 10 minutes, the server closes it.
+
+And a limit on time, for everything a user can start: `.maxTimeMS(2000)`.
+
+## Interview questions
+
+<Check q="When do you need $elemMatch?">
+When **the same** element of a list has to fulfil several conditions. Without it, one element may fulfil the first and another the second.
+</Check>
+<Check q="What does { phone: null } find?">
+Documents in which phone is null, and those that don't have the field. Only real nulls: `{ $type: "null" }`. Only those that have it: `{ $exists: true }`.
+</Check>
+<Check q="Why is skip slow?">
+The server has to find and count everything that's skipped. Paging by the last value seen jumps to the right place in the index instead.
+</Check>
+
+## Try it yourself
+
+1. Customers from Bengaluru or Kochi who like cooking.
+2. Orders with at least 5 pieces of one product and a total over 1,000.
+3. Products whose name contains "coffee", regardless of case. Which index could help here? (None of the normal ones. See [Search](/learn/databases/mongodb-search).)

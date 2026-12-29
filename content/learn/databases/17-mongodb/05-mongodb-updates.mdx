@@ -1,0 +1,210 @@
+---
+title: "Changing documents, deep inside"
+summary: "All update operators, lists without reading them first, upsert, and how to do \"check and change\" in one step."
+needs: [mongodb-queries]
+goals: ["Change one element of a list", "Write an upsert that's safe", "Take the last piece from stock without a transaction"]
+cover: { viz: documents/change, step: 4 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Put the condition into the filter: check and change become one step.", "Upsert needs a unique index, or two of them create two documents.", "`arrayFilters` name the elements you mean."]
+related: [mongodb-transactions, system-design/idempotency, locks-and-deadlocks]
+sources: [["Update operators", "https://www.mongodb.com/docs/manual/reference/operator/update/"], ["Updates with an aggregation pipeline", "https://www.mongodb.com/docs/manual/tutorial/update-documents-with-aggregation-pipeline/"], ["findAndModify", "https://www.mongodb.com/docs/manual/reference/command/findAndModify/"]]
+---
+An update names **what should change**, and the server does it where the document lies:
+
+<Viz name="documents/change" />
+
+## Fields
+
+| Operator | Does |
+|---|---|
+| `$set`, `$unset` | Set a field, remove it |
+| `$inc`, `$mul` | Add, multiply. A missing field counts as 0 |
+| `$min`, `$max` | Only if the new value is smaller, larger |
+| `$rename` | New name |
+| `$currentDate` | The server's time |
+| `$setOnInsert` | Only if an upsert creates the document |
+
+With a dot into the depth: `{ $set: { "address.pin": "560002" } }`. Without the dot, `$set: { address: { pin: … } }` replaces the **whole address**, and the city is gone.
+
+## Lists
+
+| Operator | Does |
+|---|---|
+| `$push` | Add at the end. With `$each` several, `$slice` to cut, `$sort`, `$position` |
+| `$addToSet` | Add, unless it's there already |
+| `$pull`, `$pullAll` | Remove all that fit |
+| `$pop: 1`, `$pop: -1` | Remove the last, the first |
+
+```js mongo
+db.customers.updateOne({ _id: 1 }, { $addToSet: { tags: { $each: ["coffee", "tea"] } } });
+db.customers.updateOne({ _id: 1 }, { $push: { seen: { $each: [3, 5, 7, 1], $slice: -3 } } });
+db.customers.findOne({ _id: 1 }, { tags: 1, seen: 1 });
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{ _id: 1, tags: [ 'coffee', 'books', 'tea' ], seen: [ 5, 7, 1 ] }
+```
+
+"The last three things she looked at", without ever reading the list.
+
+### One element in the middle
+
+| | Means |
+|---|---|
+| `items.$.price` | The first element that the **filter** found |
+| `items.$[].price` | All elements |
+| `items.$[x].price` with `arrayFilters: [{ "x.product": 1 }]` | All that fulfil a condition |
+
+```js mongo
+db.orders.updateOne({ _id: 105 }, { $set: { "items.$[x].gift": true } }, { arrayFilters: [{ "x.quantity": { $gte: 2 } }] });
+db.orders.findOne({ _id: 105 }, { items: 1 }).items;
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+[
+  { product: 1, name: 'Filter coffee 500 g', quantity: 1, price: 420 },
+  {
+    product: 3,
+    name: 'Steel tumbler',
+    quantity: 2,
+    price: 150,
+    gift: true
+  },
+  {
+    product: 7,
+    name: 'Notebook, ruled',
+    quantity: 5,
+    price: 90,
+    gift: true
+  }
+]
+```
+
+## Check and change in one step
+
+Nine cookers are left, two buyers. Never like this: *read, think, write*. Put the condition into the filter:
+
+```js mongo
+db.products.updateOne({ _id: 4, stock: { $gte: 3 } }, { $inc: { stock: -3 } });
+db.products.updateOne({ _id: 4, stock: { $gte: 100 } }, { $inc: { stock: -100 } });
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 0,
+  modifiedCount: 0,
+  upsertedCount: 0
+}
+```
+
+The second one matched nothing: not enough there. Since a change to **one document** is always one step, nobody can get in between. That replaces most transactions.
+
+If you need the result as well, for instance for a running number:
+
+```js mongo
+db.counters.findOneAndUpdate({ _id: "invoice" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" });
+db.counters.findOneAndUpdate({ _id: "invoice" }, { $inc: { n: 1 } }, { upsert: true, returnDocument: "after" });
+```
+```text out
+{ _id: 'invoice', n: 1 }
+{ _id: 'invoice', n: 2 }
+```
+
+The same with a version number: read the document with `v: 7`, change it with the filter `{ _id, v: 7 }` and `$inc: { v: 1 }`. If nothing matched, somebody else was quicker: read again.
+
+## Upsert
+
+Change it if it's there, create it if not:
+
+```js mongo
+db.visits.createIndex({ page: 1, day: 1 }, { unique: true });
+db.visits.updateOne({ page: "/tea", day: "2026-12-30" }, { $inc: { n: 1 }, $setOnInsert: { first: ISODate("2026-12-30T09:00:00Z") } }, { upsert: true }).upsertedCount;
+db.visits.updateOne({ page: "/tea", day: "2026-12-30" }, { $inc: { n: 1 } }, { upsert: true }).upsertedCount;
+db.visits.find({}, { _id: 0 });
+```
+```text out
+page_1_day_1
+1
+0
+[
+  {
+    page: '/tea',
+    day: '2026-12-30',
+    first: ISODate('2026-12-30T09:00:00.000Z'),
+    n: 2
+  }
+]
+```
+
+<Note kind="trap" title="Two at the same time">
+Two upserts can both find nothing and both create one. Only the **unique index** prevents that: one of them gets an error, and the server or the driver repeats it, now as a change. Without the index you have two counters.
+</Note>
+
+## Computing with other fields
+
+`$set` with a fixed value can't look at another field. An update with a **pipeline**, in square brackets, can:
+
+```js mongo
+db.orders.updateMany({}, [{ $set: { pieces: { $sum: "$items.quantity" }, large: { $gt: ["$total", 2000] } } }]).modifiedCount;
+db.orders.find({ _id: { $in: [105, 106] } }, { pieces: 1, large: 1 });
+```
+```text out
+8
+[
+  { _id: 105, pieces: 8, large: false },
+  { _id: 106, pieces: 3, large: true }
+]
+```
+
+That's also the way to change the structure of old documents without fetching them.
+
+## Many documents
+
+`updateMany` is **not** all or nothing. If it stops halfway, half is changed. So write it so that running it again does no harm: `$set: { price: 420 }` can be repeated, `$inc` can't. Large changes in portions, so that the [copies](/learn/databases/mongodb-replication) keep up.
+
+## Interview questions
+
+<Check q="How do you avoid selling the last item twice, without a transaction?">
+`updateOne({ _id, stock: { $gte: 1 } }, { $inc: { stock: -1 } })`. A change to one document is atomic. `matchedCount: 0` means sold out.
+</Check>
+<Check q="What's the difference between $push and $addToSet?">
+`$push` always adds. `$addToSet` only if the same value isn't in there. It compares whole values: with documents every field, in the same order.
+</Check>
+<Check q="Is updateMany atomic?">
+Per document yes, altogether no. Others can see an in-between state, and after an error part of it is done. For all or nothing you need a transaction.
+</Check>
+
+## Try it yourself
+
+1. Remove "cooking" from the tags of all customers. Then add it back for Sara, twice, with `$addToSet`.
+2. In order 101, raise the quantity of the tumblers by one and the total by 150, in one command.
+3. Write "reserve a seat": a document with a list of free seats, take out a certain one, only if it's still free.

@@ -1,0 +1,154 @@
+---
+title: "Making MongoDB fast"
+summary: "Read a query plan, find the slow ones, and know when it's the query, the design, or the memory."
+needs: [mongodb-indexes]
+goals: ["Read explain and spot the problem", "Find slow queries in a running system", "Judge whether the working set fits into memory"]
+cover: { viz: documents/looked, step: 1 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Examined divided by returned. Near 1 is good.", "`COLLSCAN` and `SORT` in a frequent query are the first two suspects.", "First the query, then the index, then the design, and only then a larger server."]
+related: [mongodb-inside, query-planner, system-design/connection-pools]
+sources: [["Explain results", "https://www.mongodb.com/docs/manual/reference/explain-results/"], ["Database profiler", "https://www.mongodb.com/docs/manual/tutorial/manage-the-database-profiler/"], ["Query optimization", "https://www.mongodb.com/docs/manual/core/query-optimization/"]]
+---
+## Reading a plan
+
+<Viz name="documents/looked" />
+
+Let's do it with 20,000 orders:
+
+```js mongo
+const many = Array.from({ length: 20000 }, (_, i) => ({ _id: i, customer: i % 500, status: ["open", "paid", "shipped", "shipped"][i % 4], day: i % 365, total: (i * 37) % 3000 }));
+db.big.insertMany(many).acknowledged;
+const look = (c) => { const s = c.explain("executionStats"), names = []; for (let p = s.queryPlanner.winningPlan.queryPlan ?? s.queryPlanner.winningPlan; p; p = p.inputStage) names.push(p.stage); return { plan: names.join(" < "), keys: s.executionStats.totalKeysExamined, documents: s.executionStats.totalDocsExamined, returned: s.executionStats.nReturned }; };
+look(db.big.find({ status: "paid", day: { $gte: 360 } }).sort({ total: 1 }));
+```
+```text out
+true
+{ plan: 'SORT < COLLSCAN', keys: 0, documents: 20000, returned: 68 }
+```
+
+20,000 looked at to find a handful, and sorted in memory on top. With an index:
+
+```js mongo
+db.big.createIndex({ status: 1, day: 1 });
+look(db.big.find({ status: "paid", day: { $gte: 360 } }).sort({ total: 1 }));
+```
+```text out
+status_1_day_1
+{
+  plan: 'SORT < FETCH < IXSCAN',
+  keys: 68,
+  documents: 68,
+  returned: 68
+}
+```
+
+Exactly as many looked at as returned. It still has to sort. With `total` before `day` (equality, sort, range) it wouldn't:
+
+```js mongo
+db.big.createIndex({ status: 1, total: 1, day: 1 });
+look(db.big.find({ status: "paid", day: { $gte: 360 } }).sort({ total: 1 }).hint("status_1_total_1_day_1"));
+```
+```text out
+status_1_total_1_day_1
+{ plan: 'FETCH < IXSCAN', keys: 819, documents: 68, returned: 68 }
+```
+
+No `SORT`, but now 819 index entries are touched for 68 results: the day comes last, so the server has to hop from one total to the next. With so few results, sorting is cheaper, so here the first index wins. With `limit(20)` over a wide range it would be the other way round. **Measure, don't recite.**
+
+| Stage | Means |
+|---|---|
+| `COLLSCAN` | Everything read. Only fine for small collections |
+| `IXSCAN` | Through an index |
+| `FETCH` | Getting the documents for it |
+| `SORT` | Sorted in memory |
+| `PROJECTION_COVERED` | The index was enough. No document read |
+| `EXPRESS_IXSCAN` | The short way for "find by key" |
+| `SHARD_MERGE` | Results of several shards |
+
+A covered query. `_id` must be switched off, since it isn't in the index:
+
+```js mongo
+look(db.big.find({ status: "paid", day: 5 }, { _id: 0, status: 1, day: 1 }).hint("status_1_day_1"));
+```
+```text out
+{
+  plan: 'PROJECTION_COVERED < IXSCAN',
+  keys: 14,
+  documents: 0,
+  returned: 14
+}
+```
+
+## Which plan does it take?
+
+If several indexes fit, the server tries them out for a moment, side by side, and remembers the winner. The memory is forgotten when indexes change, or when the plan suddenly does ten times as much work.
+
+If it chooses badly: a better index first. Then `hint`. Or for everyone, without changing the program, `setQuerySettings` for this kind of query (since 8.0).
+
+## Finding the slow ones
+
+```js mongo
+db.setProfilingLevel(1, { slowms: 50 }).ok;
+db.setProfilingLevel(0).ok;
+```
+```text out
+1
+1
+```
+
+- **The log** notes everything over 100 ms by itself: `"msg":"Slow query"` with plan and numbers.
+- **The profiler** writes into `db.system.profile`, where you can search. Level 2 notes everything and costs a lot.
+- **`$queryStats`** groups by kind of query. Since 9.0 on by default, with a sample of 1%.
+- **`db.currentOp({ secs_running: { $gt: 5 } })`** shows what's running now, `db.killOp(id)` ends it.
+- **Atlas** has a page for it, with suggestions for indexes. Read them critically: it only sees the queries, not what the indexes cost.
+
+Take the worst by **time × number**, not by time alone. A report of 20 seconds once a day is harmless. 40 ms, a thousand times a second, isn't.
+
+## Memory
+
+WiredTiger keeps documents in its [cache](/learn/databases/mongodb-inside), by default half of the memory (minus 1 GB). What you need **regularly** should fit, with all indexes. If it doesn't, each query waits for the disk.
+
+```js mongo
+const s = db.big.stats(); s.count; s.avgObjSize < 200; Object.keys(s.indexSizes);
+```
+```text out
+20000
+true
+[ '_id_', 'status_1_day_1', 'status_1_total_1_day_1' ]
+```
+
+Signs of too little: `db.serverStatus().wiredTiger.cache` shows many "pages read into cache", and the disk is busy all the time.
+
+## Checklist
+
+1. **Ask for less.** Only the fields needed, a `limit`, no `$lookup` that nobody looks at.
+2. **An index** in the right order.
+3. **Fewer trips**: `$in` instead of a loop with 100 queries, `bulkWrite` instead of single writes.
+4. **One client** for the whole program, not one per request. [The pool](/learn/databases/mongodb-apps) is in it.
+5. **The design.** Three `$lookup` for the home page is a design problem, and no index cures it.
+6. **Prepare** results with `$merge`.
+7. **More memory**, then faster disks, then [shards](/learn/databases/mongodb-sharding).
+
+<Note kind="trap" title="Fast with ten documents">
+On your computer everything takes 1 ms, with and without an index. Fill the test database with as much as in a year from now, and look at `explain` instead of the clock.
+</Note>
+
+## Interview questions
+
+<Check q="A query examines 200,000 documents and returns 12. What do you do?">
+There's no fitting index, or its fields are in the wrong order. Build a compound one: equality, sort, range. Then `explain` again, until examined and returned are close.
+</Check>
+<Check q="What's a covered query?">
+All fields in the filter and in the result are in the index. So the documents aren't read at all. `_id` has to be excluded, and it doesn't work for lists.
+</Check>
+<Check q="The database gets slow every morning at nine. How do you go about it?">
+Compare with yesterday evening: what's different? Number of connections, queue, cache, disk. Then the slow query log of that time, sorted by total time. Usually it's one new query without an index, or a report that pushes everything out of the cache.
+</Check>
+
+## Try it yourself
+
+1. Find an index for `find({ customer: 7 }).sort({ day: -1 }).limit(10)`. Compare before and after.
+2. Make it a covered query for `day` and `total`.
+3. Switch the profiler to level 2 for a minute, use your program, and look for the most frequent query.

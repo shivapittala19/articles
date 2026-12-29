@@ -1,0 +1,182 @@
+---
+title: "Aggregation: the pipeline"
+summary: "Filter, unpack, group, join, sort. How to turn a question into stations on a conveyor belt, step by step."
+needs: [mongodb-queries]
+goals: ["Build a pipeline one stage at a time", "Group and count", "Join collections with $lookup"]
+cover: { viz: documents/stages, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Write one stage, look at what comes out, write the next.", "`$match` first, so that an index can help.", "`$group` keeps nothing that you don't name."]
+related: [mongodb-aggregation-advanced, postgresql-queries, join-algorithms]
+sources: [["Aggregation pipeline", "https://www.mongodb.com/docs/manual/core/aggregation-pipeline/"], ["Stages", "https://www.mongodb.com/docs/manual/reference/mql/aggregation-stages/"], ["Pipeline optimization", "https://www.mongodb.com/docs/manual/core/aggregation-pipeline-optimization/"]]
+---
+`find` finds documents. As soon as you want to add up, group or join, you need `aggregate`. It takes a **list of stages**, and each works on what the one before hands over.
+
+<Viz name="documents/stages" />
+
+Here's the same on the whole shop:
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: { $ne: "cancelled" } } },
+  { $unwind: "$items" },
+  { $group: { _id: "$items.name", sold: { $sum: "$items.quantity" }, money: { $sum: { $multiply: ["$items.quantity", "$items.price"] } } } },
+  { $sort: { money: -1 } },
+  { $limit: 3 },
+]);
+```
+```text out
+[
+  { _id: 'Pressure cooker 5 L', sold: 2, money: 4800 },
+  { _id: 'Desk lamp', sold: 2, money: 2200 },
+  { _id: 'Filter coffee 500 g', sold: 4, money: 1640 }
+]
+```
+
+`"$items.name"` with a `$` at the front means *the value of this field*. Without it, it's just a text. Forgetting it is mistake number one: `_id: "items.name"` puts everything into one single group.
+
+## The stages you need daily
+
+| Stage | Does | In SQL |
+|---|---|---|
+| `$match` | Filters. The same language as `find` | `WHERE`, `HAVING` |
+| `$project` | Chooses and computes fields | `SELECT` |
+| `$set` (or `$addFields`), `$unset` | Adds fields, removes them, the rest stays | |
+| `$group` | Puts together | `GROUP BY` |
+| `$sort`, `$skip`, `$limit` | | `ORDER BY`, `OFFSET`, `LIMIT` |
+| `$unwind` | One document for each element of a list | `unnest` |
+| `$lookup` | Fetches from another collection | `LEFT JOIN` |
+| `$count` | How many | `COUNT(*)` |
+| `$sortByCount` | Group, count, sort, all in one | |
+
+## Grouping
+
+`_id` says by what. It can be a field, several, or `null` for everything.
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: { $ne: "cancelled" } } },
+  { $group: { _id: { $dateTrunc: { date: "$orderedOn", unit: "month" } }, orders: { $sum: 1 }, total: { $sum: "$total" }, average: { $avg: "$total" }, who: { $addToSet: "$customer.name" } } },
+  { $sort: { _id: 1 } },
+  { $project: { _id: 0, month: { $dateToString: { date: "$_id", format: "%Y-%m" } }, orders: 1, total: 1, average: { $round: ["$average", 0] }, who: { $size: "$who" } } },
+]);
+```
+```text out
+[
+  { orders: 2, total: 3800, month: '2026-09', average: 1900, who: 2 },
+  { orders: 2, total: 2610, month: '2026-10', average: 1305, who: 2 },
+  { orders: 2, total: 3870, month: '2026-11', average: 1935, who: 2 },
+  { orders: 1, total: 2400, month: '2026-12', average: 2400, who: 1 }
+]
+```
+
+| In `$group` | |
+|---|---|
+| `$sum: 1`, `$count: {}` | How many |
+| `$sum`, `$avg`, `$min`, `$max` | Of an expression |
+| `$push`, `$addToSet` | All values as a list, or only the different ones |
+| `$first`, `$last` | Only makes sense after `$sort` |
+| `$topN`, `$bottomN`, `$firstN`, `$maxN` | The best three of each group |
+| `$median`, `$percentile` | Approximately |
+
+The best order of each customer:
+
+```js mongo
+db.orders.aggregate([
+  { $group: { _id: "$customer.name", best: { $top: { sortBy: { total: -1 }, output: { order: "$_id", total: "$total" } } } } },
+  { $sort: { "best.total": -1, _id: 1 } },
+]);
+```
+```text out
+[
+  { _id: 'Asha Rao', best: { order: 106, total: 2620 } },
+  { _id: 'Ravi Kumar', best: { order: 102, total: 2400 } },
+  { _id: 'Sara Khan', best: { order: 108, total: 2400 } },
+  { _id: 'John Mathew', best: { order: 107, total: 1250 } },
+  { _id: 'Meera Iyer', best: { order: 104, total: 1150 } }
+]
+```
+
+<Note kind="trap" title="Counting after $unwind">
+After `$unwind`, an order with three items is there three times. `$sum: 1` then counts items, not orders, and `$sum: "$total"` adds the total three times. Group by order first, or compute the sum inside the document: `{ $sum: "$items.quantity" }`.
+</Note>
+
+## Joining
+
+<Viz name="documents/lookup" />
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: "open" } },
+  { $lookup: { from: "customers", localField: "customer._id", foreignField: "_id", as: "who" } },
+  { $set: { who: { $first: "$who" } } },
+  { $project: { total: 1, email: "$who.email", city: "$who.address.city" } },
+]);
+```
+```text out
+[
+  {
+    _id: 108,
+    total: 2400,
+    email: 'sara@example.com',
+    city: 'Bengaluru'
+  }
+]
+```
+
+With conditions and only a few fields, give it a pipeline of its own:
+
+```js mongo
+db.customers.aggregate([
+  { $match: { _id: { $lte: 3 } } },
+  { $lookup: { from: "orders", localField: "_id", foreignField: "customer._id", as: "last",
+      pipeline: [{ $match: { status: { $ne: "cancelled" } } }, { $sort: { orderedOn: -1 } }, { $limit: 1 }, { $project: { total: 1 } }] } },
+  { $project: { name: 1, last: 1 } },
+]);
+```
+```text out
+[
+  { _id: 1, name: 'Asha Rao', last: [ { _id: 106, total: 2620 } ] },
+  { _id: 2, name: 'Ravi Kumar', last: [ { _id: 102, total: 2400 } ] },
+  { _id: 3, name: 'Meera Iyer', last: [] }
+]
+```
+
+Without an index on `orders."customer._id"`, that means going through all orders for each customer. `$lookup` is always a **left** join. For an inner join, add `{ $match: { last: { $ne: [] } } }`, or `$unwind`, which drops documents with an empty list (unless you say `preserveNullAndEmptyArrays: true`).
+
+## How to build one
+
+1. Write the wanted result down, as a document.
+2. Start with `$match` and `$limit: 5`.
+3. Add **one** stage. Look at the output.
+4. When it's right, take out the `$limit`.
+
+Compass shows the output of every stage next to it. In the shell, cut the list: `stages.slice(0, 2)`.
+
+## What makes it slow
+
+- **`$match` too late.** Only at the beginning can an index be used. The server moves some by itself, but not when it depends on computed fields.
+- **`$sort` without an index** has to hold everything in memory. Up to 100 MB per stage, then it goes to disk. Since 9.0 there's also a limit for the whole operation: 1 GB, or 20% of the memory if that's more.
+- **`$lookup` in large quantities.** Group first, join afterwards.
+- **`$project` at the start** "to save memory" isn't needed. The server sees by itself which fields it needs.
+
+`db.orders.explain("executionStats").aggregate([…])` shows [what it does](/learn/databases/mongodb-performance).
+
+## Interview questions
+
+<Check q="In which order do you put the stages?">
+First `$match` and, if possible, `$sort` with an index, then `$limit`. After that what makes documents more (`$unwind`) or bigger (`$lookup`). The fewer documents get there, the better.
+</Check>
+<Check q="What's the difference between $project and $set?">
+`$project` lists what stays, everything else is gone. `$set` adds or changes fields and keeps the rest.
+</Check>
+<Check q="How do you make an inner join?">
+`$lookup` followed by `$unwind`, which drops documents with an empty list, or by a `$match` on "not empty".
+</Check>
+
+## Try it yourself
+
+1. How much money came in per city? You need `$lookup`.
+2. Which category sells best, by pieces?
+3. Customers who have never ordered. (Look up, then match the empty list.)

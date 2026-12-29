@@ -1,0 +1,174 @@
+---
+title: "MongoDB in your program"
+summary: "Python, Node and Go: one client, sensible time limits, transactions, reacting to changes, and whether you need an ODM."
+needs: [mongodb-crud, mongodb-transactions]
+goals: ["Connect once and correctly", "Handle errors so that nothing is lost or done twice", "React to changes with a change stream"]
+cover: { viz: documents/follow, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9", "PyMongo 4.20"]
+untested: "The examples in JavaScript for Node, in Go and with the ODMs weren't run"
+checked: 2026-12-30
+takeaways: ["One client per process. The connection pool is inside it.", "Set `serverSelectionTimeoutMS` and a time limit for queries.", "A change stream needs a stored bookmark and code that may run twice."]
+related: [mongodb-transactions, system-design/connection-pools, system-design/idempotency, system-design/outbox-and-cdc]
+sources: [["PyMongo documentation", "https://www.mongodb.com/docs/languages/python/pymongo-driver/current/"], ["Node.js driver", "https://www.mongodb.com/docs/drivers/node/current/"], ["Change streams", "https://www.mongodb.com/docs/manual/changeStreams/"], ["Stable API", "https://www.mongodb.com/docs/manual/reference/stable-api/"]]
+---
+## One client for the whole program
+
+```py
+from pymongo import MongoClient, ReturnDocument
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+client = MongoClient(
+    "mongodb://127.0.0.1:27519/?replicaSet=rs0",
+    appname="shop-api",                 # shows up in the server's log
+    serverSelectionTimeoutMS=5000,      # how long to look for a primary. 30 s is the default
+    timeoutMS=2000,                     # how long an operation may take altogether
+    maxPoolSize=50,
+)
+db = client.shop
+```
+
+`MongoClient` is thread-safe and brings its own [pool](/learn/system-design/connection-pools). It connects only when it's needed. Creating it **anew for each request** is the most frequent mistake: thousands of connections, and each request waits for the login.
+
+In Lambda and the like: outside the function, so that it's kept between calls, and `maxPoolSize` small.
+
+With `asyncio`: `AsyncMongoClient`, part of PyMongo since 4.13. The older package Motor is no longer developed.
+
+```js
+import { MongoClient } from "mongodb";
+const client = new MongoClient(process.env.MONGODB_URI, { appName: "shop-api", timeoutMS: 2000 });
+const orders = client.db("shop").collection("orders");
+const last = await orders.find({ "customer._id": 1 }).sort({ orderedOn: -1 }).limit(10).toArray();
+```
+
+```go
+client, err := mongo.Connect(options.Client().ApplyURI(uri).SetAppName("shop-api"))
+defer client.Disconnect(context.Background())
+var order Order
+err = client.Database("shop").Collection("orders").FindOne(ctx, bson.D{{"_id", 101}}).Decode(&order)
+```
+
+## A complete example
+
+Place an order. It must not be placed twice, even if the browser sends it twice, and nothing may be sold that isn't there:
+
+```py
+def place_order(order_id, customer, items):
+    """Returns the order. Calling it again with the same id does no harm."""
+    def work(session):
+        for i in items:
+            r = db.products.update_one({"_id": i["product"], "stock": {"$gte": i["quantity"]}},
+                                       {"$inc": {"stock": -i["quantity"]}}, session=session)
+            if r.matched_count == 0:
+                raise ValueError(f"not enough of product {i['product']}")
+        order = {"_id": order_id, "customer": customer, "items": items, "status": "open",
+                 "total": sum(i["quantity"] * i["price"] for i in items)}
+        db.orders.insert_one(order, session=session)
+        return order
+
+    try:
+        with client.start_session() as session:
+            return session.with_transaction(work)
+    except DuplicateKeyError:                       # it worked the first time
+        return db.orders.find_one({"_id": order_id})
+```
+
+We ran it: one order placed twice, then one that's too large.
+
+```text
+first call    {'_id': 'web-1', … 'status': 'open', 'total': 4800}   stock: 9 → 7
+second call   {'_id': 'web-1', … 'status': 'open', 'total': 4800}   stock: 7
+too many      ValueError: not enough of product 4                    stock: 7
+```
+
+Then ten threads at the same moment, for the seven that were left: seven orders, three times *not enough*, stock 0. Not one too many.
+
+At the second call the stock was reduced for a moment, then the duplicate `_id` stopped the transaction, and everything was taken back.
+
+## Errors
+
+| Error | What to do |
+|---|---|
+| `DuplicateKeyError` | Often good news: it's been done |
+| `ServerSelectionTimeoutError` | No server found. Address, firewall, replica set name |
+| `AutoReconnect`, `NetworkTimeout` | The driver has already repeated once. Repeat only what may run twice |
+| `OperationFailure` with code 13 | Not allowed. See [Security](/learn/databases/mongodb-security) |
+| Label `TransientTransactionError` | Repeat the whole transaction. `with_transaction` does |
+
+## Being told about changes
+
+<Viz name="documents/follow" />
+
+```py
+def follow(handle):
+    mark = db.marks.find_one({"_id": "mailer"})
+    with db.orders.watch([{"$match": {"operationType": "insert"}}],
+                         resume_after=mark["token"] if mark else None) as stream:
+        for change in stream:
+            handle(change["fullDocument"])          # may run twice for one order
+            db.marks.update_one({"_id": "mailer"}, {"$set": {"token": change["_id"]}}, upsert=True)
+```
+
+We stopped it on purpose after order `b`, before the bookmark was stored, and started it again:
+
+```text
+handled: a, b   (crash)   b, c
+```
+
+Nothing missing, but `b` came **twice**. That's the point of "may run twice".
+
+- `full_document="updateLookup"` also brings the whole document for changes, as it is **now**.
+- `full_document_before_change="required"` brings the old state, if it's been switched on for the collection.
+- Only what a majority has is reported. So nothing that might be taken back.
+- If the bookmark is older than the oplog: `ChangeStreamHistoryLost`. Then you have to go through everything once.
+
+Uses: clearing a [cache](/learn/system-design/cache-patterns), filling a search index, sending mails, correcting copies. It replaces an [outbox](/learn/system-design/outbox-and-cdc): the order itself is the message.
+
+## ODM: yes or no?
+
+An ODM turns documents into objects and checks them.
+
+| | Language |
+|---|---|
+| Mongoose, Prisma, Typegoose | JavaScript, TypeScript |
+| Beanie, MongoEngine, Django MongoDB Backend | Python |
+| Spring Data, Morphia | Java |
+
+**For it**: rules in one place, hooks, less typing. **Against**: a layer that hides which queries are really sent. `populate()` in Mongoose isn't a join but **another query**. If you use it, switch on the log once and look at what goes out.
+
+A middle way for Python: the plain driver, and Pydantic for checking.
+
+## Large files
+
+A document may have 16 MB. **GridFS** cuts a file into pieces of 255 KB and stores them in two collections. Good if files have to be backed up together with the data. In all other cases: the file into an [object store](/learn/cloud/object-storage), the address into the document.
+
+## Staying compatible
+
+With the **stable API** you tell the server to behave like version 1, whichever version it is. Then upgrades don't surprise you:
+
+```py
+from pymongo.server_api import ServerApi
+client = MongoClient(uri, server_api=ServerApi("1", strict=True, deprecation_errors=True))
+```
+
+## For tests
+
+A real server in a container (Testcontainers), as a replica set. Imitations such as `mongomock` don't know everything, and you test the imitation. A database with a random name for each test, `drop_database` at the end.
+
+## Interview questions
+
+<Check q="Why only one MongoClient per process?">
+It contains the pool of connections and watches the servers. One per request means setting up connections again and again, and soon more than the server allows.
+</Check>
+<Check q="A client sends an order twice because the network was slow. What prevents two orders?">
+The client makes the id, and `_id` is unique. The second insert fails with a duplicate key, and the program answers with the order that exists.
+</Check>
+<Check q="What does a change stream guarantee?">
+Every change, in order, at least once, if you store the resume token after handling and don't stay away longer than the oplog reaches back. So handling has to tolerate repetition.
+</Check>
+
+## Try it yourself
+
+1. Run `place_order` from ten threads at the same time for the last nine cookers. How many orders are there?
+2. Write a change stream that keeps the names of customers in open orders up to date.
+3. Stop the primary while your program runs. What does it report?

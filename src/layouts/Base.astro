@@ -40,31 +40,31 @@ const on = (to: string) => (path === to || path.startsWith(`${to}/`) ? "page" : 
     </script>
   </head>
   <body>
-    <a class="skip" href="#main">Skip to content</a>
+    <a class="skip" href="#site-main">Skip to content</a>
     <header class="top">
       <a class="brand mark" href={site.home} aria-label="shivapittala.com, the starting page">
         <svg viewBox="0 0 64 64" width="34" height="34" fill="none" stroke="currentColor" stroke-width="5" aria-hidden="true"><path d="M30 14H16a8 8 0 0 0 0 17h7a8 8 0 0 1 0 17H8" /><path d="M38 56V14h9a10 10 0 0 1 0 20h-9" /></svg>
       </a>
       <a class="brand name" href="/">{site.title}</a>
       <nav aria-label="Courses">
-        {tracks.map((t) => <a href={t.url} data-menu={t.id} aria-controls="menu" aria-expanded="false" aria-current={on(t.url)}><Pic icon={t.icon} tone={t.tone} />{t.short}</a>)}
-        <a href="/cheatsheets" data-menu="cheatsheets" aria-controls="menu" aria-expanded="false" aria-current={on("/cheatsheets")}><Pic icon="sheet" />Cheatsheets</a>
+        {tracks.map((t) => <a href={t.url} data-menu={t.id} aria-controls="site-menu" aria-expanded="false" aria-current={on(t.url)}><Pic icon={t.icon} tone={t.tone} />{t.short}</a>)}
+        <a href="/cheatsheets" data-menu="cheatsheets" aria-controls="site-menu" aria-expanded="false" aria-current={on("/cheatsheets")}><Pic icon="sheet" />Cheatsheets</a>
         {more.map((m) => <a href={m.href} aria-current={on(m.href)}><Pic icon={m.icon} />{m.label}</a>)}
       </nav>
       <div class="tools">
         <button type="button" class="find" data-search aria-label="Search"><Icon name="search" /><span>Search</span><kbd>/</kbd></button>
         <button type="button" data-theme-toggle aria-label="Switch between light and dark"><Icon name="sun" /><Icon name="moon" /></button>
-        <button type="button" class="burger" data-menu="all" aria-controls="menu" aria-expanded="false" aria-label="All topics"><Icon name="menu" size={22} /><Icon name="close" size={22} /></button>
+        <button type="button" class="burger" data-menu="all" aria-controls="site-menu" aria-expanded="false" aria-label="All topics"><Icon name="menu" size={22} /><Icon name="close" size={22} /></button>
       </div>
     </header>
-    <div id="menu" class="menu" hidden></div>
+    <div id="site-menu" class="menu" hidden></div>
     <nav class="strip" aria-label="Jump to">
       {tracks.map((t) => <a href={t.url} aria-current={on(t.url)}><Pic icon={t.icon} tone={t.tone} />{t.short}</a>)}
       <a href="/cheatsheets" aria-current={on("/cheatsheets")}><Pic icon="sheet" />Cheatsheets</a>
       {products.map((p) => <a href={p.url} aria-current={on(p.url)}><Pic code={p.code} tone={p.tone} />{p.name}</a>)}
     </nav>
     <slot name="under" />
-    <main id="main"><slot /></main>
+    <main id="site-main"><slot /></main>
     <footer class="bottom">
       <p>Written by <a href={site.home}>{site.name}</a></p>
       <p><a href={site.home}>Start</a><a href={site.portfolio}>Portfolio</a><a href={site.github}>GitHub</a><a href="/rss.xml">RSS</a></p>

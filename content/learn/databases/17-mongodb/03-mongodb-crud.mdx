@@ -1,0 +1,212 @@
+---
+title: "Create, read, update, delete"
+summary: "The everyday commands of MongoDB, each with a real result, and the traps that delete too much or change too little."
+needs: [mongodb-setup]
+goals: ["Insert, find, change and delete documents", "Know what the answer of a write tells you", "Avoid the three typical accidents"]
+cover: { viz: documents/change, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Send the change (`$set`, `$inc`), not the whole document.", "`matchedCount: 0` isn't an error. Check it.", "Try the filter with `find` before you hand it to `deleteMany`."]
+related: [mongodb-queries, mongodb-updates, postgresql-queries]
+sources: [["MongoDB Manual: CRUD operations", "https://www.mongodb.com/docs/manual/crud/"], ["Update operators", "https://www.mongodb.com/docs/manual/reference/operator/update/"]]
+---
+Everything is a method of the collection: `db.products.find(…)`. First comes the **filter**, a document that describes what you're looking for.
+
+## Create
+
+```js mongo
+db.products.insertOne({ _id: 8, name: "Umbrella", category: "home", price: 650, stock: 20 });
+db.products.insertMany([
+  { _id: 9, name: "Pencil", category: "office", price: 10, stock: 500 },
+  { _id: 10, name: "Eraser", category: "office", price: 15, stock: 400 },
+]);
+```
+```text out
+{ acknowledged: true, insertedId: 8 }
+{ acknowledged: true, insertedIds: { '0': 9, '1': 10 } }
+```
+
+If a key exists already, you hear about it:
+
+```js mongo error
+db.products.insertOne({ _id: 8, name: "Another umbrella" });
+```
+```text out
+MongoServerError: E11000 duplicate key error collection: shop.products index: _id_ dup key: { _id: 8 }
+```
+
+`insertMany` stops at the first error, but **keeps what it has already written**. With `{ ordered: false }` it goes on with the rest and reports all errors at the end.
+
+## Read
+
+```js mongo
+db.products.find({ category: "office" }, { name: 1, price: 1, _id: 0 }).sort({ price: -1 }).limit(2);
+```
+```text out
+[
+  { name: 'Notebook, ruled', price: 90 },
+  { name: 'Eraser', price: 15 }
+]
+```
+
+Filter, then **projection**: `1` means "this field", `_id` comes along unless you say `0`.
+
+```js mongo
+db.products.findOne({ _id: 99 });
+db.products.countDocuments({ price: { $gte: 500 } });
+db.products.distinct("category");
+```
+```text out
+null
+4
+[ 'grocery', 'home', 'kitchen', 'office' ]
+```
+
+`findOne` gives one document or `null`. `find` gives a **cursor**, which fetches in portions. More in [Queries](/learn/databases/mongodb-queries).
+
+## Update
+
+<Viz name="documents/change" />
+
+```js mongo
+db.products.updateOne({ _id: 5 }, { $set: { price: 1200 }, $inc: { stock: -1 } });
+db.products.findOne({ _id: 5 });
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 1,
+  upsertedCount: 0
+}
+{
+  _id: 5,
+  name: 'Desk lamp',
+  category: 'home',
+  price: 1200,
+  stock: 13,
+  specs: { watts: 9 }
+}
+```
+
+Look at the answer: **matched** is how many fit the filter, **modified** how many really changed. Set the same price again, and it's 1 and 0:
+
+```js mongo
+db.products.updateOne({ _id: 5 }, { $set: { price: 1200 } });
+db.products.updateOne({ _id: 77 }, { $set: { price: 1200 } });
+```
+```text out
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 1,
+  modifiedCount: 0,
+  upsertedCount: 0
+}
+{
+  acknowledged: true,
+  insertedId: null,
+  matchedCount: 0,
+  modifiedCount: 0,
+  upsertedCount: 0
+}
+```
+
+The second one found nobody. That's **not an error**. Your program has to look at `matchedCount`.
+
+```js mongo
+db.products.updateMany({ category: "office" }, { $mul: { price: 1.1 }, $currentDate: { changedOn: true } }).modifiedCount;
+```
+```text out
+3
+```
+
+All operators are in [Changing documents](/learn/databases/mongodb-updates).
+
+<Note kind="trap" title="Forgetting the $">
+`updateOne({ _id: 5 }, { price: 1200 })` is an error, thank goodness. In old shells it replaced the **whole document**, and there was only a price left. If you do want that, there's `replaceOne`.
+</Note>
+
+```js mongo error
+db.products.updateOne({ _id: 5 }, { price: 1200 });
+```
+```text out
+MongoInvalidArgumentError: Update document requires atomic operators
+```
+
+## Delete
+
+```js mongo
+db.products.deleteOne({ _id: 10 });
+db.products.deleteMany({ category: "office", stock: { $gt: 400 } });
+```
+```text out
+{ acknowledged: true, deletedCount: 1 }
+{ acknowledged: true, deletedCount: 1 }
+```
+
+`deleteMany({})` deletes everything. So does a filter with a variable that's `undefined`, in some drivers. The habit that saves you: run `countDocuments` with **the same filter** first.
+
+| To get rid of | |
+|---|---|
+| Some documents | `deleteMany(filter)` |
+| All documents, keep the indexes | `deleteMany({})`. Slow with many |
+| The whole collection | `db.x.drop()`. Immediately, indexes too |
+| Old ones by themselves | A [TTL index](/learn/databases/mongodb-indexes) |
+
+## In one round trip
+
+Many small changes one by one means one trip over the network for each. Together:
+
+```js mongo
+db.products.bulkWrite([
+  { updateOne: { filter: { _id: 1 }, update: { $inc: { stock: 50 } } } },
+  { updateOne: { filter: { _id: 6 }, update: { $inc: { stock: 25 } } } },
+  { deleteOne: { filter: { _id: 8 } } },
+]);
+```
+```text out
+{
+  acknowledged: true,
+  insertedCount: 0,
+  insertedIds: {},
+  matchedCount: 2,
+  modifiedCount: 2,
+  deletedCount: 1,
+  upsertedCount: 0,
+  upsertedIds: {}
+}
+```
+
+Since version 8.0 a single command can even write to several collections (`bulkWrite` of the client).
+
+## Compared with SQL
+
+| SQL | MongoDB |
+|---|---|
+| `INSERT INTO products …` | `insertOne`, `insertMany` |
+| `SELECT name FROM products WHERE price > 500` | `find({ price: { $gt: 500 } }, { name: 1 })` |
+| `UPDATE … SET stock = stock - 1 WHERE id = 5` | `updateOne({ _id: 5 }, { $inc: { stock: -1 } })` |
+| `DELETE FROM … WHERE …` | `deleteMany({ … })` |
+| `INSERT … ON CONFLICT DO UPDATE` | `updateOne(…, …, { upsert: true })` |
+| `RETURNING` | `findOneAndUpdate` |
+
+## Interview questions
+
+<Check q="updateOne or replaceOne?">
+`updateOne` changes the fields you name, with operators like `$set`. `replaceOne` puts a whole new document in place of the old one, only the `_id` stays. Two people who replace overwrite each other's changes.
+</Check>
+<Check q="insertMany with 1,000 documents fails at number 300. What's in the collection?">
+The first 299. It isn't a transaction. With `ordered: false` also all later ones that have no error themselves.
+</Check>
+<Check q="How do you find out whether an update did anything?">
+`matchedCount`: did any fit? `modifiedCount`: did any change? An update that finds nothing isn't an error.
+</Check>
+
+## Try it yourself
+
+1. Add a product of your own, with two properties that no other has.
+2. Raise the price of all kitchen things by 5 percent. Read the result.
+3. Delete all products without stock. Count them first.

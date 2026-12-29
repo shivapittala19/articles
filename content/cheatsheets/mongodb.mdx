@@ -1,0 +1,330 @@
+---
+title: "MongoDB"
+summary: "Find, change, aggregate, index, and run a replica set."
+updated: 2026-12-30
+group: databases
+order: 9
+code: Mo
+tone: done
+docs: ["MongoDB manual", "https://www.mongodb.com/docs/manual/"]
+course: ["The full course", "/learn/databases/mongodb"]
+---
+## Find | array range
+
+### The basics | array
+
+```js
+db.products.find(
+  { category: "home", price: { $lt: 1000 } },
+  { name: 1, price: 1, _id: 0 }
+).sort({ price: -1 }).limit(20)
+```
+
+Filter, then the fields you want.
+
+### Compare | gate
+
+| | |
+|---|---|
+| `{ a: 5 }` | Equal |
+| `{ a: { $ne: 5 } }` | Not equal, or not there |
+| `{ a: { $gte: 1, $lt: 9 } }` | Range |
+| `{ a: { $in: [1, 2] } }` | One of these |
+| `{ $or: [{ a: 1 }, { b: 2 }] }` | Either |
+| `{ a: null }` | Null, or not there |
+| `{ a: { $exists: true } }` | Is there |
+| `{ name: /^As/ }` | Starts with |
+| `{ $expr: { $gt: ["$a", "$b"] } }` | Compare two fields |
+
+### Lists and nested | wide sheet
+
+<Shot viz="documents/sameItem" args={["$elemMatch"]} step={3} />
+
+| | |
+|---|---|
+| `{ "address.city": "Kochi" }` | Into the document. Quotes are needed |
+| `{ tags: "coffee" }` | Contains it |
+| `{ tags: { $all: ["a", "b"] } }` | Contains both |
+| `{ items: { $elemMatch: { id: 5, n: { $gte: 2 } } } }` | **One** element fulfils both |
+| `{ tags: { $size: 0 } }` | Empty list |
+
+## Change | layers look
+
+### Write | book
+
+| | |
+|---|---|
+| `insertOne({…})` | One |
+| `insertMany([…], { ordered: false })` | Go on after errors |
+| `updateOne(filter, change)` | The first that fits |
+| `updateMany(filter, change)` | All that fit |
+| `replaceOne(filter, doc)` | The whole document |
+| `deleteOne(filter)` | |
+| `bulkWrite([…])` | Many in one trip |
+
+### Send the change | wide layers
+
+<Shot viz="documents/change" step={2} />
+
+| | |
+|---|---|
+| `{ $set: { price: 90 } }` | Set. Also `"a.b"` |
+| `{ $unset: { old: "" } }` | Remove a field |
+| `{ $inc: { stock: -1 } }` | Add |
+| `{ $min: { low: 3 } }` | Only if smaller |
+| `{ $setOnInsert: { … } }` | Only when an upsert creates |
+
+### Lists | sheet
+
+| | |
+|---|---|
+| `{ $push: { tags: "x" } }` | Add |
+| `{ $addToSet: { tags: "x" } }` | Unless it's there |
+| `{ $pull: { tags: "x" } }` | Take out |
+| `{ $push: { last: { $each: [x], $slice: -10 } } }` | Keep the last ten |
+| `{ $set: { "items.$[i].n": 2 } }` | With `arrayFilters: [{ "i.id": 5 }]` |
+
+### Check and change at once | lock
+
+```js
+// take 3, only if there are 3
+const r = db.products.updateOne(
+  { _id: 4, stock: { $gte: 3 } },
+  { $inc: { stock: -3 } });
+if (!r.matchedCount) print("sold out");
+```
+
+### Upsert and counter | star
+
+```js
+db.counters.findOneAndUpdate(
+  { _id: "invoice" }, { $inc: { n: 1 } },
+  { upsert: true, returnDocument: "after" })
+```
+
+An upsert needs a unique index.
+
+## Pipeline | chain extra
+
+### Step by step | wide chain
+
+<Shot viz="documents/stages" step={3} />
+
+```js
+db.orders.aggregate([
+  { $match: { status: "paid" } },
+  { $unwind: "$items" },
+  { $group: { _id: "$items.name", n: { $sum: "$items.quantity" } } },
+  { $sort: { n: -1 } },
+  { $limit: 5 }
+])
+```
+
+### Stages | chain
+
+| | |
+|---|---|
+| `$match` | Filter. Put it first |
+| `$project`, `$set`, `$unset` | Fields |
+| `$group` | Put together |
+| `$unwind` | List to documents |
+| `$lookup` | Fetch from elsewhere |
+| `$setWindowFields` | Running total, rank |
+| `$facet` | Several answers |
+| `$graphLookup` | Trees |
+| `$merge`, `$out` | Store the result |
+
+### In a group | chart
+
+| | |
+|---|---|
+| `{ $sum: 1 }` | How many |
+| `{ $avg: "$price" }` | Also `$min`, `$max` |
+| `{ $push: "$name" }` | All as a list |
+| `{ $addToSet: "$name" }` | Only different ones |
+| `{ $top: { sortBy: {…}, output: … } }` | The best |
+
+### Join | net
+
+```js
+{ $lookup: {
+    from: "customers",
+    localField: "customer._id",
+    foreignField: "_id",
+    as: "who" } },
+{ $set: { who: { $first: "$who" } } }
+```
+
+Always a left join. Index the other side.
+
+### By month | chart
+
+```js
+{ $group: {
+    _id: { $dateTrunc: {
+      date: "$orderedOn", unit: "month",
+      timezone: "Asia/Kolkata" } },
+    total: { $sum: "$total" } } }
+```
+
+## Design | ruler done
+
+### Inside or outside? | wide ruler
+
+<Shot viz="documents/embed" args={["post and its comments"]} step={4} />
+
+| | |
+|---|---|
+| Inside | Shown together, small, belongs only here |
+| Outside | No upper limit, shared, needed alone |
+| Half and half | The `_id` plus a copy of what you show |
+
+### Limits | flag
+
+| | |
+|---|---|
+| Document | 16 MB |
+| Nesting | 100 levels |
+| Indexes per collection | 64 |
+| Sorting in memory | 100 MB, then disk |
+| Transaction | 60 seconds |
+
+### Rules | shield
+
+```js
+db.createCollection("members", { validator: {
+  $jsonSchema: {
+    bsonType: "object",
+    required: ["name", "email"],
+    properties: {
+      name: { bsonType: "string" },
+      tags: { bsonType: "array", maxItems: 20 }
+} } } })
+```
+
+## Indexes | key look
+
+### Equality, sort, range | wide key
+
+<Shot viz="documents/esr" args={["status, day, total"]} step={3} />
+
+```js
+// find({ status: "paid", total: { $gt: 500 } }).sort({ day: 1 })
+db.orders.createIndex({ status: 1, day: 1, total: 1 })
+```
+
+### Kinds | key
+
+| | |
+|---|---|
+| `{ email: 1 }, { unique: true }` | No duplicates |
+| `{ at: 1 }, { expireAfterSeconds: 600 }` | Deletes by itself |
+| `{ a: 1 }, { partialFilterExpression: {…} }` | Only some |
+| `{ place: "2dsphere" }` | Longitude first |
+| `{ name: "text" }` | Words |
+| `{ "specs.$**": 1 }` | Unknown fields |
+| `{ _id: "hashed" }` | For shards |
+
+### Is it used? | flag
+
+| | |
+|---|---|
+| `.explain("executionStats")` | The plan |
+| `COLLSCAN` | Reads everything |
+| `IXSCAN` | Uses an index |
+| `SORT` | Sorts in memory |
+| `totalDocsExamined / nReturned` | Should be near 1 |
+| `{ $indexStats: {} }` | How often each is used |
+| `hideIndex("name")` | Try without, before dropping |
+
+## Safe and in several copies | server clash
+
+### Transaction | lock
+
+```js
+const s = db.getMongo().startSession();
+s.withTransaction(() => {
+  const d = s.getDatabase("shop");
+  d.a.updateOne({ _id: 1 }, { $inc: { x: -5 } });
+  d.a.updateOne({ _id: 2 }, { $inc: { x: 5 } });
+});
+```
+
+May run more than once.
+
+### When does a write count? | wide shield
+
+<Shot viz="documents/concern" args={["w: majority"]} step={2} />
+
+| | |
+|---|---|
+| `w: 1` | Only the primary. Can be lost |
+| `w: "majority"` | Default. Survives a failure |
+| `readConcern: "majority"` | Never taken back |
+| `readPreference=secondary` | Maybe old |
+
+### Replica set | server
+
+| | |
+|---|---|
+| `rs.initiate()` | Start it |
+| `rs.status()` | Who's who |
+| `rs.printSecondaryReplicationInfo()` | Who's behind |
+| `rs.stepDown()` | Hand over |
+| `rs.add("db4:27017")` | One more |
+
+### Shards | split
+
+| | |
+|---|---|
+| Good key | Many values, even, in the queries |
+| Bad key | Time, status |
+| `sh.shardCollection("shop.orders", { customer: 1, _id: 1 })` | |
+| `sh.status()` | Who has what |
+
+## Run it | server range
+
+### Start and connect | gate
+
+```bash
+docker run -d --name mongo \
+  -p 127.0.0.1:27017:27017 mongo:9.0 --replSet rs0
+docker exec mongo mongosh --eval "rs.initiate()"
+mongosh "mongodb://localhost:27017/shop"
+```
+
+### Look around | globe
+
+| | |
+|---|---|
+| `show dbs`, `use shop`, `show collections` | |
+| `db.stats()` | Size |
+| `db.currentOp({ secs_running: { $gt: 5 } })` | Slow ones now |
+| `db.killOp(123)` | End one |
+| `db.setProfilingLevel(1, { slowms: 50 })` | Note slow ones |
+
+### Users | user
+
+```js
+db.createUser({ user: "api",
+  pwd: passwordPrompt(),
+  roles: [{ role: "readWrite", db: "shop" }] })
+```
+
+### Backup | bucket
+
+```bash
+mongodump --uri "$URI" --oplog --gzip --archive=all.gz
+mongorestore --uri "$URI" --oplogReplay \
+  --gzip --archive=all.gz
+```
+
+### Mistakes | flag
+
+| | |
+|---|---|
+| `"items.name"` without `$` | Just a text in a pipeline |
+| Two conditions on a list | `$elemMatch` |
+| Input straight into a filter | `{ $ne: null }` gets in |
+| A client per request | One per program |
+| A list without an end | Own collection |

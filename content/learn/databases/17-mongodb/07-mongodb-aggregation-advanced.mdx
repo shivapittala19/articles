@@ -1,0 +1,264 @@
+---
+title: "Aggregation: the advanced part"
+summary: "Running totals, several answers at once, trees, results that are stored, and the expressions that work on lists."
+needs: [mongodb-aggregation]
+goals: ["Compute a running total and a rank", "Walk through a tree", "Keep the result of a pipeline up to date"]
+cover: { viz: tables/windowed, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["`$setWindowFields` looks at neighbours without squeezing them together.", "`$merge` turns a slow report into a quick collection.", "Lists can be worked on inside the document, without `$unwind`."]
+related: [postgresql-queries, mongodb-search]
+sources: [["$setWindowFields", "https://www.mongodb.com/docs/manual/reference/operator/aggregation/setWindowFields/"], ["$merge", "https://www.mongodb.com/docs/manual/reference/operator/aggregation/merge/"], ["Expression operators", "https://www.mongodb.com/docs/manual/reference/mql/expressions/"]]
+---
+## Looking at the neighbours
+
+`$group` squeezes many documents into one. Often you want to **keep** them, and give each a running total or a rank. That's what window functions are for, as in [SQL](/learn/databases/postgresql-queries).
+
+<Viz name="tables/windowed" />
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: { $ne: "cancelled" } } },
+  { $setWindowFields: {
+      partitionBy: "$customer.name",
+      sortBy: { orderedOn: 1 },
+      output: {
+        soFar: { $sum: "$total", window: { documents: ["unbounded", "current"] } },
+        before: { $shift: { output: "$total", by: -1, default: 0 } },
+        nr: { $documentNumber: {} },
+      } } },
+  { $match: { "customer.name": /^(Asha|Sara)/ } },
+  { $project: { who: "$customer.name", total: 1, soFar: 1, before: 1, nr: 1 } },
+]);
+```
+```text out
+[
+  {
+    _id: 101,
+    total: 1400,
+    soFar: 1400,
+    before: 0,
+    nr: 1,
+    who: 'Asha Rao'
+  },
+  {
+    _id: 103,
+    total: 1440,
+    soFar: 2840,
+    before: 1400,
+    nr: 2,
+    who: 'Asha Rao'
+  },
+  {
+    _id: 106,
+    total: 2620,
+    soFar: 5460,
+    before: 1440,
+    nr: 3,
+    who: 'Asha Rao'
+  },
+  {
+    _id: 105,
+    total: 1170,
+    soFar: 1170,
+    before: 0,
+    nr: 1,
+    who: 'Sara Khan'
+  },
+  {
+    _id: 108,
+    total: 2400,
+    soFar: 3570,
+    before: 1170,
+    nr: 2,
+    who: 'Sara Khan'
+  }
+]
+```
+
+A window can also go by value instead of number: `window: { range: [-6, 0], unit: "day" }` is a moving week.
+
+There's more in this family: `$rank`, `$denseRank`, `$derivative` and `$integral` for measurements, `$locf` and `$linearFill` for gaps, and `$densify` to create the missing days in the first place.
+
+## Several answers at once
+
+A search page needs the results, the number, and the filters at the side. `$facet` sends the same documents through several pipelines:
+
+```js mongo
+db.products.aggregate([
+  { $match: { price: { $lt: 2000 } } },
+  { $facet: {
+      cheapest: [{ $sort: { price: 1 } }, { $limit: 2 }, { $project: { name: 1, price: 1 } }],
+      perCategory: [{ $sortByCount: "$category" }, { $sort: { count: -1, _id: 1 } }],
+      prices: [{ $bucket: { groupBy: "$price", boundaries: [0, 100, 500, 2000], output: { n: { $sum: 1 } } } }],
+  } },
+]);
+```
+```text out
+[
+  {
+    cheapest: [
+      { _id: 7, name: 'Notebook, ruled', price: 90 },
+      { _id: 3, name: 'Steel tumbler', price: 150 }
+    ],
+    perCategory: [
+      { _id: 'grocery', count: 2 },
+      { _id: 'home', count: 2 },
+      { _id: 'kitchen', count: 1 },
+      { _id: 'office', count: 1 }
+    ],
+    prices: [ { _id: 0, n: 1 }, { _id: 100, n: 3 }, { _id: 500, n: 2 } ]
+  }
+]
+```
+
+All of it lands in **one** document, so 16 MB is the limit. And after `$facet` starts, no index helps any more.
+
+## Walking a tree
+
+Who works under Arjun, at whatever level?
+
+<Viz name="tables/recursive" />
+
+```js mongo
+db.employees.aggregate([
+  { $match: { name: "Arjun" } },
+  { $graphLookup: { from: "employees", startWith: "$_id", connectFromField: "_id", connectToField: "manager", as: "team", depthField: "level" } },
+  { $project: { name: 1, team: { $sortArray: { input: { $map: { input: "$team", in: { name: "$$this.name", level: { $toInt: "$$this.level" } } } }, sortBy: { level: 1, name: 1 } } } } },
+]);
+```
+```text out
+[
+  {
+    _id: 2,
+    name: 'Arjun',
+    team: [
+      { name: 'Farida', level: 0 },
+      { name: 'Kiran', level: 0 },
+      { name: 'Tom', level: 1 }
+    ]
+  }
+]
+```
+
+`maxDepth` limits it, and an index on `manager` makes it bearable. For more than a tree now and then, look at [graph databases](/learn/databases/graph-databases).
+
+## Lists without unpacking
+
+`$unwind` and `$group` to change a list and put it together again is the long way round. In the document itself:
+
+| | |
+|---|---|
+| `$filter` | Keep what fits |
+| `$map` | Do something with each |
+| `$reduce` | Turn all into one value |
+| `$size`, `$first`, `$slice`, `$in` | Length, the first, a part, is it in there |
+| `$sortArray`, `$setUnion`, `$setIntersection` | Sort, sets |
+| `$objectToArray`, `$arrayToObject` | Fields to a list and back |
+
+```js mongo
+db.orders.aggregate([
+  { $match: { _id: 105 } },
+  { $project: {
+      many: { $map: { input: { $filter: { input: "$items", cond: { $gte: ["$$this.quantity", 2] } } }, in: "$$this.name" } },
+      check: { $reduce: { input: "$items", initialValue: 0, in: { $add: ["$$value", { $multiply: ["$$this.quantity", "$$this.price"] }] } } },
+  } },
+]);
+```
+```text out
+[
+  {
+    _id: 105,
+    many: [ 'Steel tumbler', 'Notebook, ruled' ],
+    check: 1170
+  }
+]
+```
+
+`$$this` is the element, `$$value` what's been collected so far. Two dollars mean a variable, one dollar a field.
+
+## If, otherwise, convert
+
+```js mongo
+db.products.aggregate([
+  { $project: { _id: 0, name: 1,
+      state: { $switch: { branches: [{ case: { $eq: ["$stock", 0] }, then: "sold out" }, { case: { $lt: ["$stock", 20] }, then: "few left" }], default: "in stock" } },
+      material: { $ifNull: ["$specs.material", "–"] } } },
+  { $sort: { state: 1, name: 1 } }, { $limit: 4 },
+]);
+db.products.aggregate([{ $limit: 1 }, { $project: { _id: 0, number: { $convert: { input: "12x", to: "int", onError: -1 } }, date: { $dateToString: { date: ISODate("2026-12-30T20:00:00Z"), format: "%Y-%m-%d %H:%M", timezone: "Asia/Kolkata" } } } }]);
+```
+```text out
+[
+  { name: 'Desk lamp', state: 'few left', material: '–' },
+  {
+    name: 'Pressure cooker 5 L',
+    state: 'few left',
+    material: 'aluminium'
+  },
+  { name: 'Filter coffee 500 g', state: 'in stock', material: '–' },
+  { name: 'Masala tea 250 g', state: 'in stock', material: '–' }
+]
+[ { number: -1, date: '2026-12-31 01:30' } ]
+```
+
+Always give the **time zone** when you group by day. Otherwise an order at two in the morning in Bengaluru counts for the day before.
+
+## Keeping the result
+
+```js mongo
+db.orders.aggregate([
+  { $match: { status: { $ne: "cancelled" } } },
+  { $group: { _id: { $dateToString: { date: "$orderedOn", format: "%Y-%m" } }, total: { $sum: "$total" } } },
+  { $merge: { into: "sales", on: "_id", whenMatched: "replace", whenNotMatched: "insert" } },
+]);
+db.sales.find().sort({ _id: 1 });
+```
+```text out
+[
+  { _id: '2026-09', total: 3800 },
+  { _id: '2026-10', total: 2610 },
+  { _id: '2026-11', total: 3870 },
+  { _id: '2026-12', total: 2400 }
+]
+```
+
+Run it each night with a `$match` on the last few days, and only those are renewed. That's an **on-demand materialized view**: the page reads three documents instead of a million. `$out` replaces the whole collection instead.
+
+A normal **view** stores nothing. It's a pipeline with a name, computed at every read:
+
+```js mongo
+db.createView("openOrders", "orders", [{ $match: { status: "open" } }, { $project: { total: 1, who: "$customer.name" } }]).ok;
+db.openOrders.find();
+```
+```text out
+1
+[ { _id: 108, total: 2400, who: 'Sara Khan' } ]
+```
+
+## Others worth knowing
+
+- `$unionWith`: another collection under this one.
+- `$sample: { size: 5 }`: random documents.
+- `$geoNear`: the nearest shops, with the distance. Must be the first stage.
+- `$changeStream`: [listening to changes](/learn/databases/mongodb-apps).
+- `$function`: JavaScript of your own inside the server. It was deprecated in 8.0, and since 9.0 it isn't any more, because it now runs in a WebAssembly sandbox. Still much slower than the built-in operators.
+
+## Interview questions
+
+<Check q="$group or $setWindowFields?">
+`$group` makes one document per group. `$setWindowFields` keeps all of them and adds a value computed from the neighbours: running total, rank, difference to the one before.
+</Check>
+<Check q="How do you make a slow report fast?">
+Compute it beforehand with `$merge` into a collection of its own, regularly and only for the new part. Give it an index. The page then reads only finished results, which may be some minutes old.
+</Check>
+<Check q="What's the danger of $facet?">
+Everything becomes one document of at most 16 MB, and the parts can't use an index. For large quantities, run separate pipelines.
+</Check>
+
+## Try it yourself
+
+1. For each product, its share of the total sales. (Window over everything, without `partitionBy`.)
+2. A list of all days from 1 to 10 November with the number of orders, including the days with 0. `$densify` helps.
+3. Turn your report from the last lesson into a stored one.

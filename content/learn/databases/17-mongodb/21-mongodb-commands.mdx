@@ -1,0 +1,179 @@
+---
+title: "MongoDB: all commands"
+summary: "A reference to look things up: reading, writing, all operators, stages, administration, and the counterpart in SQL."
+needs: [mongodb-crud]
+goals: ["Find the right command or operator quickly", "Translate from SQL"]
+cover: { viz: documents/stages, step: 4 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Everything the shell does is a command underneath: `db.runCommand({ … })`.", "`db.collection.help()` lists what there is."]
+related: [mongodb-queries, mongodb-aggregation, postgresql-commands]
+sources: [["mongosh methods", "https://www.mongodb.com/docs/manual/reference/method/"], ["Database commands", "https://www.mongodb.com/docs/manual/reference/command/"], ["MQL reference", "https://www.mongodb.com/docs/manual/reference/mql/"]]
+---
+For one page to print, there's the [cheatsheet](/cheatsheets/mongodb).
+
+<Viz name="documents/stages" />
+
+## Reading
+
+| | |
+|---|---|
+| `find(filter, projection)` | A cursor |
+| `findOne(filter)` | A document or null |
+| `countDocuments(filter)` | Counts exactly |
+| `estimatedDocumentCount()` | From the statistics, immediately |
+| `distinct(field, filter)` | Different values |
+| `aggregate([…])` | [Pipeline](/learn/databases/mongodb-aggregation) |
+| `watch([…])` | [Changes](/learn/databases/mongodb-apps) |
+
+On the cursor: `.sort()`, `.limit()`, `.skip()`, `.hint()`, `.collation()`, `.maxTimeMS()`, `.batchSize()`, `.explain()`, `.toArray()`, `.forEach()`, `.readPref()`, `.comment()`.
+
+## Writing
+
+| | |
+|---|---|
+| `insertOne`, `insertMany(docs, { ordered })` | |
+| `updateOne`, `updateMany(filter, change, { upsert, arrayFilters, hint })` | |
+| `replaceOne(filter, document)` | |
+| `deleteOne`, `deleteMany(filter)` | |
+| `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete` | With the document as an answer: `{ returnDocument: "after", sort, projection }` |
+| `bulkWrite([…])` | Many at once |
+
+## Operators for searching
+
+| Group | |
+|---|---|
+| Compare | `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin` |
+| Combine | `$and` `$or` `$nor` `$not` |
+| Field | `$exists` `$type` |
+| List | `$all` `$elemMatch` `$size` |
+| Others | `$regex` `$expr` `$mod` `$jsonSchema` `$text` `$geoWithin` `$geoIntersects` `$near` `$bitsAllSet` |
+
+## Operators for changing
+
+| Group | |
+|---|---|
+| Field | `$set` `$unset` `$inc` `$mul` `$min` `$max` `$rename` `$currentDate` `$setOnInsert` `$bit` |
+| List | `$push` `$addToSet` `$pull` `$pullAll` `$pop` |
+| With `$push` | `$each` `$slice` `$sort` `$position` |
+| Which element | `$` `$[]` `$[name]` |
+
+## Stages
+
+| Group | |
+|---|---|
+| Choose | `$match` `$limit` `$skip` `$sample` `$sort` `$redact` |
+| Form | `$project` `$set` `$unset` `$unwind` `$replaceRoot` `$replaceWith` |
+| Put together | `$group` `$bucket` `$bucketAuto` `$count` `$sortByCount` `$facet` |
+| Windows and gaps | `$setWindowFields` `$densify` `$fill` |
+| Other collections | `$lookup` `$graphLookup` `$unionWith` |
+| Search | `$search` `$searchMeta` `$vectorSearch` `$rankFusion` `$scoreFusion` `$geoNear` |
+| Store | `$merge` `$out` |
+| About the server | `$indexStats` `$collStats` `$planCacheStats` `$currentOp` `$queryStats` `$listSessions` |
+
+## Expressions
+
+| Group | |
+|---|---|
+| Numbers | `$add` `$subtract` `$multiply` `$divide` `$mod` `$abs` `$round` `$ceil` `$floor` `$pow` |
+| Text | `$concat` `$toLower` `$toUpper` `$trim` `$split` `$substrCP` `$strLenCP` `$replaceAll` `$regexMatch` |
+| Date | `$dateToString` `$dateFromString` `$dateTrunc` `$dateAdd` `$dateDiff` `$year` `$dayOfWeek` |
+| List | `$filter` `$map` `$reduce` `$size` `$first` `$last` `$slice` `$in` `$sortArray` `$zip` `$range` |
+| Condition | `$cond` `$switch` `$ifNull` |
+| Type | `$type` `$convert` `$toInt` `$toString` `$toDate` `$toDecimal` |
+| Object | `$mergeObjects` `$objectToArray` `$arrayToObject` `$getField` `$setField` |
+
+Some of them in one go:
+
+```js mongo
+db.orders.aggregate([{ $match: { _id: 101 } }, { $project: { _id: 0,
+  short: { $toUpper: { $substrCP: ["$customer.name", 0, 4] } },
+  day: { $dateToString: { date: "$orderedOn", format: "%d.%m.%Y" } },
+  age: { $dateDiff: { startDate: "$orderedOn", endDate: ISODate("2026-12-30"), unit: "day" } },
+  names: { $reduce: { input: "$items.name", initialValue: "", in: { $concat: ["$$value", { $cond: [{ $eq: ["$$value", ""] }, "", ", "] }, "$$this"] } } },
+} }]);
+```
+```text out
+[
+  {
+    short: 'ASHA',
+    day: '03.09.2026',
+    age: Long('118'),
+    names: 'Filter coffee 500 g, Steel tumbler'
+  }
+]
+```
+
+## Structure
+
+| | |
+|---|---|
+| `db.createCollection(name, { validator, capped, timeseries, clusteredIndex, collation })` | |
+| `db.runCommand({ collMod: … })` | Change rules, TTL, hide indexes |
+| `createIndex(keys, options)`, `createIndexes([…])` | |
+| `getIndexes()`, `hideIndex()`, `dropIndex(name)` | |
+| `renameCollection(new)`, `drop()` | |
+| `db.createView(name, source, pipeline)` | |
+| `db.dropDatabase()` | |
+
+## Administration
+
+| | |
+|---|---|
+| `db.stats()`, `db.x.stats()` | Size |
+| `db.serverStatus()`, `db.hostInfo()`, `db.version()` | Server |
+| `db.currentOp()`, `db.killOp(id)` | What's running, end it |
+| `db.setProfilingLevel(1, { slowms: 100 })` | Note slow ones |
+| `rs.status()`, `rs.conf()`, `rs.stepDown()`, `rs.add()` | [Replica set](/learn/databases/mongodb-replication) |
+| `sh.status()`, `sh.shardCollection()`, `sh.balancerCollectionStatus()` | [Shards](/learn/databases/mongodb-sharding) |
+| `db.createUser()`, `db.createRole()`, `db.grantRolesToUser()` | [Rights](/learn/databases/mongodb-security) |
+| `db.adminCommand({ getParameter: "*" })`, `setParameter` | Settings |
+
+On the command line: `mongosh`, `mongodump`, `mongorestore`, `mongoexport` (JSON, CSV), `mongoimport`, `mongostat`, `mongotop`, `atlas`.
+
+## From SQL
+
+| SQL | MongoDB |
+|---|---|
+| `SELECT a, b FROM t WHERE c = 1` | `t.find({ c: 1 }, { a: 1, b: 1 })` |
+| `WHERE a = 1 OR b = 2` | `{ $or: [{ a: 1 }, { b: 2 }] }` |
+| `WHERE name LIKE 'As%'` | `{ name: /^As/ }` |
+| `WHERE a IS NULL` | `{ a: null }`, also finds "not there" |
+| `ORDER BY a DESC LIMIT 5 OFFSET 10` | `.sort({ a: -1 }).skip(10).limit(5)` |
+| `COUNT(*) … GROUP BY a` | `{ $group: { _id: "$a", n: { $sum: 1 } } }` |
+| `HAVING COUNT(*) > 5` | `{ $match: { n: { $gt: 5 } } }` after the `$group` |
+| `LEFT JOIN` | `$lookup` |
+| `UNION ALL` | `$unionWith` |
+| `ROW_NUMBER() OVER (…)` | `$setWindowFields` |
+| `CASE WHEN` | `$switch`, `$cond` |
+| `COALESCE` | `$ifNull` |
+| `EXPLAIN ANALYZE` | `.explain("executionStats")` |
+| `ALTER TABLE ADD COLUMN` | Nothing. Just write it |
+
+## Error codes
+
+| Code | Name | Usually |
+|---|---|---|
+| 11000 | DuplicateKey | Exists already |
+| 13 | Unauthorized | The role lacks something |
+| 18 | AuthenticationFailed | Password, or `authSource` |
+| 26 | NamespaceNotFound | Collection doesn't exist |
+| 50 | MaxTimeMSExpired | Your own time limit |
+| 112 | WriteConflict | Repeat |
+| 121 | DocumentValidationFailure | Look into `errInfo` |
+| 10107 | NotWritablePrimary | The primary has changed. The driver repeats |
+
+## Interview questions
+
+<Check q="countDocuments or estimatedDocumentCount?">
+The first counts exactly what fits the filter, and may take long. The second takes the number from the statistics: immediate, without a filter, and possibly a bit off after a crash or with shards.
+</Check>
+<Check q="What's behind the shell's methods?">
+Commands: documents such as `{ find: "orders", filter: {…} }`. All drivers send the same. In the shell: `db.runCommand(…)`.
+</Check>
+
+## Try it yourself
+
+1. Translate your three most frequent SQL queries.
+2. Run `db.runCommand({ find: "orders", limit: 1 })` and look at the answer in full.

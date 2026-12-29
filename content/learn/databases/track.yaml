@@ -11,6 +11,9 @@ groups:
   - title: Relational databases
     summary: Tables, rows and SQL. Pick the one you use, or read PostgreSQL first.
     parts: [11-postgresql, 12-mysql, 13-mariadb, 14-sqlite, 15-oracle, 16-sql-server]
+  - title: Document databases
+    summary: What belongs together is stored together.
+    parts: [17-mongodb]
   - title: Graph databases
     summary: When the connections matter more than the things.
     parts: [21-graph-databases, 22-neo4j]
@@ -60,6 +63,12 @@ parts:
     code: MS
     tone: clash
     summary: Microsoft's database, and the language T-SQL.
+  17-mongodb:
+    title: MongoDB
+    code: Mo
+    tone: done
+    summary: The best-known document database. Flexible documents, a powerful pipeline for questions, copies and shards built in.
+    see: [system-design/sql-or-nosql, system-design/sharding, system-design/replication]
   21-graph-databases:
     title: Thinking in graphs
     icon: net

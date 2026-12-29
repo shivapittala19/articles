@@ -1,0 +1,128 @@
+---
+title: "MongoDB"
+summary: "Store a thing the way your program sees it: as one document with everything that belongs to it. What that makes easy, and what it makes hard."
+needs: [what-is-a-database]
+goals: ["Explain what a document, a collection and a replica set are", "Say in which cases MongoDB fits and in which it doesn't", "Tell the editions apart"]
+cover: { viz: documents/together, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["What's read together is stored together. That's the whole idea.", "Flexible doesn't mean without a plan. The structure moves from the database into your head, and your code.", "Links between many things and sums over everything are where tables are better."]
+related: [system-design/sql-or-nosql, postgresql, graph-databases]
+sources: [["MongoDB Manual: Introduction", "https://www.mongodb.com/docs/manual/introduction/"], ["Release notes for MongoDB 9.0", "https://www.mongodb.com/docs/manual/release-notes/9.0/"], ["Server Side Public License", "https://www.mongodb.com/legal/licensing/server-side-public-license"]]
+---
+Your program has an object: an order, with a customer, an address and a few items. A relational database takes it apart into rows and puts it together again for each page. MongoDB just keeps it whole.
+
+<Viz name="documents/together" />
+
+## The words
+
+| MongoDB | What it is | In SQL, roughly |
+|---|---|---|
+| **Document** | A thing with fields. Fields can hold lists and other documents | Row |
+| **Collection** | Documents of one kind | Table |
+| **Database** | Collections that belong together | Database, schema |
+| `_id` | The key. Every document has one, and it's unique | Primary key |
+| **Embedding** | Putting it inside | A joined table |
+| **Reference** | Writing down only the `_id` of the other | Foreign key, but nobody checks it |
+
+Here's a real one:
+
+```js mongo
+db.orders.findOne({ _id: 101 })
+```
+```text out
+{
+  _id: 101,
+  customer: { _id: 1, name: 'Asha Rao' },
+  status: 'shipped',
+  orderedOn: ISODate('2026-09-03T00:00:00.000Z'),
+  items: [
+    {
+      product: 1,
+      name: 'Filter coffee 500 g',
+      quantity: 2,
+      price: 400
+    },
+    { product: 3, name: 'Steel tumbler', quantity: 4, price: 150 }
+  ],
+  total: 1400
+}
+```
+
+It looks like JSON. Inside it's **BSON**, a binary form with more types: whole numbers of 32 and 64 bits, exact decimals, dates, raw bytes. JSON has none of these.
+
+## Flexible, with a warning
+
+Documents in a collection may look different. A lamp has watts, a notebook has pages:
+
+```js mongo
+db.products.find({ _id: { $in: [5, 7] } }, { specs: 1 })
+```
+```text out
+[ { _id: 5, specs: { watts: 9 } }, { _id: 7, specs: { pages: 192 } } ]
+```
+
+In a table you'd need a column for every property that any product has, or a table of properties. Here it just works.
+
+<Note kind="trap" title={`"Without a schema" doesn't exist`}>
+If your program expects `customer.name`, that's a schema. The only question is who watches over it. Without rules, a typing mistake like `custmer` is stored without a word and shows up months later. [Validation](/learn/databases/mongodb-validation) puts the guard back.
+</Note>
+
+## How it's built
+
+```mermaid The driver knows all members of the replica set and finds the primary by itself.
+flowchart TD
+  A[Your app] --> D[Driver]
+  D --> P[(Primary)]
+  P --> S1[(Secondary)]
+  P --> S2[(Secondary)]
+  P --> W[WiredTiger: cache, journal, files]
+```
+
+- **mongod** is the server. Three of them make a [replica set](/learn/databases/mongodb-replication), and that's the normal case, not a luxury.
+- **mongos** is the router that you need when the data is [spread over shards](/learn/databases/mongodb-sharding).
+- **WiredTiger** is the [engine inside](/learn/databases/mongodb-inside) that stores the data.
+- **mongosh** is the shell in which you type commands. It speaks JavaScript.
+
+## Where it comes from
+
+In 2007 the company 10gen wanted to build a platform for web apps. The platform disappeared, the database stayed, and came out in 2009. The name is from *humongous*. Early versions had a reputation for losing data, since a write counted as done before it had been written anywhere. That's long past: today the default waits for a majority of the servers. The milestones: aggregation (2012), WiredTiger (2015), transactions (2018), time series and stable API (2021), and version 9.0 in September 2026.
+
+## Editions
+
+| | What | Cost |
+|---|---|---|
+| **Community** | The server itself. Under the SSPL, whose source is open, but which isn't recognised as open source. It matters if you want to offer MongoDB as a service to others | Free |
+| **Enterprise Advanced** | Plus encryption on disk, audit, LDAP and Kerberos, an engine in memory, tools for operation | Licence |
+| **Atlas** | Run by MongoDB, on AWS, Azure or Google Cloud. With search, vectors, backups | By use, with a free tier |
+
+There are also services that speak the same language but are something else inside, such as Amazon DocumentDB and Azure DocumentDB. Check which functions they have before you move.
+
+## Good and bad
+
+<Trade gain={["One read for a whole page", "Lists and nested things without extra tables", "Changing the structure without locking a table", "Copies and shards are built in"]} cost={["Copied data has to be corrected in many places", "No foreign keys. Orphans are your problem", "Joins and reports are possible, but harder", "Bad design is noticed late"]} />
+
+<Fit yes={["Catalogues in which each product has other properties", "Content, profiles, carts, settings: read and written as a whole", "Events and readings from many devices", "The data grows beyond one server"]} no={["Everything is connected with everything: tables, or a graph", "Bookkeeping with changes over many records", "New questions about everything all the time: a warehouse", "A small app with clear tables. PostgreSQL has JSON columns too"]} />
+
+<Note title="Against PostgreSQL with jsonb">
+PostgreSQL can store and index documents too. If you have mainly tables and a few flexible fields, that's the simpler way. MongoDB has the advantage when documents are the main thing: changes to single fields deep inside, indexes on lists, and shards without extra software.
+</Note>
+
+## Interview questions
+
+<Check q="What does it mean to store what's read together, together?">
+You design the documents by the pages and requests of the program, not by the things of the world. If a page always shows an order with its items, they're in one document. Then it needs one read and no join.
+</Check>
+<Check q="Is MongoDB schemaless?">
+The server doesn't demand a schema, but the program always expects one. It can be enforced with validation rules. The right word is "flexible".
+</Check>
+<Check q="Does MongoDB have transactions?">
+Yes. A change to one document has always been all or nothing, including everything inside. Since 4.0 there are transactions over several documents, since 4.2 also over shards.
+</Check>
+
+## Try it yourself
+
+1. Take a page of an app that you know. Draw the document that would fill it with a single read.
+2. Which part of it would stand in more than one document? What happens when it changes?
+3. Download the sample data at the top. You'll need it in the next lesson.

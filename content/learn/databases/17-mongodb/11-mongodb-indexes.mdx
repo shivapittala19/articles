@@ -1,0 +1,170 @@
+---
+title: "Indexes"
+summary: "Every kind of index in MongoDB, the rule for the order of the fields, and how to find out which ones you can throw away."
+needs: [mongodb-queries, b-trees]
+goals: ["Put the fields of an index in the right order", "Choose between multikey, partial, TTL, text, geo and wildcard", "Build one without disturbing anybody"]
+cover: { viz: documents/esr, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Equality, sort, range. In this order.", "An index on `{a, b}` also serves questions about `a`. So `{a}` is superfluous.", "Every index makes writing slower. Drop what nobody uses."]
+related: [mongodb-performance, b-trees, system-design/indexes, postgresql-indexes]
+sources: [["Indexes", "https://www.mongodb.com/docs/manual/indexes/"], ["The ESR guideline", "https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/"], ["Index types", "https://www.mongodb.com/docs/manual/core/indexes/index-types/"]]
+---
+Without an index the server reads **every document**. An index is a [sorted tree](/learn/databases/b-trees) that leads straight to the right ones. `_id` always has one.
+
+```js mongo
+db.orders.createIndex({ "customer._id": 1, orderedOn: -1 });
+db.orders.getIndexes();
+```
+```text out
+customer._id_1_orderedOn_-1
+[
+  { v: 2, key: { _id: 1 }, name: '_id_' },
+  {
+    v: 2,
+    key: { 'customer._id': 1, orderedOn: -1 },
+    name: 'customer._id_1_orderedOn_-1'
+  }
+]
+```
+
+`1` is ascending, `-1` descending. With a single field that makes no difference, since the tree can be read from both ends.
+
+## Several fields: the order decides
+
+<Viz name="documents/esr" />
+
+**E**quality, **S**ort, **R**ange. The query `{ status: "paid", total: { $gt: 500 } }` sorted by day wants `{ status: 1, orderedOn: 1, total: 1 }`.
+
+It's a rule of thumb. If the range leaves only five documents, sorting them is nothing, and the range may come earlier.
+
+An index on `{ a: 1, b: 1, c: 1 }` serves questions about `a`, about `a, b`, and about all three. Not about `b` alone. So a separate index on `{ a: 1 }` is unnecessary.
+
+## Lists: multikey
+
+<Viz name="documents/manyKeys" />
+
+You needn't say anything. As soon as the field is a list, the index has an entry for each element.
+
+## The kinds
+
+| Kind | How | For |
+|---|---|---|
+| **Unique** | `{ email: 1 }, { unique: true }` | No duplicates. A missing field counts as null, so only one may lack it, unless it's partial |
+| **Partial** | `{ partialFilterExpression: { status: "open" } }` | Only the few you ask about. Small and quick |
+| **TTL** | `{ createdAt: 1 }, { expireAfterSeconds: 3600 }` | Deletes by itself. Sessions, codes |
+| **Text** | `{ name: "text" }` | Simple [search by words](/learn/databases/mongodb-search). One per collection |
+| **2dsphere** | `{ place: "2dsphere" }` | Points and areas on the earth |
+| **Hashed** | `{ _id: "hashed" }` | Mostly as a [shard key](/learn/databases/mongodb-sharding). Only for "equal" |
+| **Wildcard** | `{ "specs.$**": 1 }` | Fields whose names you don't know in advance |
+| **Clustered** | When creating the collection | The documents themselves lie in the order of `_id`. Saves one tree |
+
+### Unique and partial
+
+```js mongo
+db.customers.createIndex({ email: 1 }, { unique: true });
+db.customers.createIndex({ phone: 1 }, { unique: true, partialFilterExpression: { phone: { $type: "string" } } });
+db.customers.updateOne({ _id: 1 }, { $set: { phone: "98450" } }).modifiedCount;
+```
+```text out
+email_1
+phone_1
+1
+```
+```js mongo error
+db.customers.updateOne({ _id: 2 }, { $set: { phone: "98450" } });
+```
+```text out
+MongoServerError: Plan executor error during update :: caused by :: E11000 duplicate key error collection: shop.customers index: phone_1 dup key: { phone: "98450" }
+```
+
+Without "partial", John (null) and Vikram (no phone) would already be two of the same.
+
+<Note kind="trap" title="A partial index that isn't used">
+The query has to **contain the condition**. `find({ phone: "98450" })` works, since the server sees that it's a string. With an index for `status: "open"` the query must also say `status: "open"`.
+</Note>
+
+### TTL
+
+A process looks once a minute and deletes. So something may live a bit longer than it says. For exact limits, also filter in the query. And it must be a **date**. With a text, nothing is ever deleted, without a word.
+
+### Nearby
+
+```js mongo
+db.shops.insertMany([
+  { _id: "Indiranagar", place: { type: "Point", coordinates: [77.6408, 12.9784] } },
+  { _id: "Whitefield", place: { type: "Point", coordinates: [77.7500, 12.9698] } },
+  { _id: "Kochi", place: { type: "Point", coordinates: [76.2673, 9.9312] } },
+]);
+db.shops.createIndex({ place: "2dsphere" });
+db.shops.aggregate([{ $geoNear: { near: { type: "Point", coordinates: [77.5946, 12.9716] }, distanceField: "metres", maxDistance: 30000 } }, { $project: { metres: { $round: "$metres" } } }]);
+```
+```text out
+{
+  acknowledged: true,
+  insertedIds: { '0': 'Indiranagar', '1': 'Whitefield', '2': 'Kochi' }
+}
+place_2dsphere
+[
+  { _id: 'Indiranagar', metres: 5068 },
+  { _id: 'Whitefield', metres: 16859 }
+]
+```
+
+**Longitude first**, then latitude. The other way round than in most maps, and a classic reason for shops in the sea.
+
+### Wildcard
+
+```js mongo
+db.products.createIndex({ "specs.$**": 1 });
+db.products.find({ "specs.watts": { $gte: 5 } }).explain().queryPlanner.winningPlan.inputStage.indexName;
+```
+```text out
+specs.$**_1
+specs.$**_1
+```
+
+Good for truly unknown fields. Not as a lazy substitute for thinking: it's large, and serves only one field per query.
+
+## Building one
+
+Since 4.2 building doesn't block the collection, only for a moment at the beginning and at the end. But it needs memory and processor, and the copies build along. On a large, busy system, do it when it's quiet.
+
+A unique index on data with duplicates fails. Find them first, with `$group` and `n > 1`.
+
+## Which ones are superfluous?
+
+```js mongo
+db.orders.aggregate([{ $indexStats: {} }, { $project: { _id: 0, name: 1, used: { $toInt: "$accesses.ops" } } }, { $sort: { name: 1 } }]);
+db.orders.hideIndex("customer._id_1_orderedOn_-1").ok;
+db.orders.unhideIndex("customer._id_1_orderedOn_-1").ok;
+```
+```text out
+[
+  { name: '_id_', used: 0 },
+  { name: 'customer._id_1_orderedOn_-1', used: 0 }
+]
+1
+1
+```
+
+`used` counts since the server was started, and **per server**: ask the secondaries too. Before you delete, **hide** it for a few days. If something gets slow, bring it back in a second instead of building for an hour.
+
+## Interview questions
+
+<Check q="What's the ESR rule?">
+In a compound index: first the fields with equality, then those for sorting, then ranges. That way the entries found are already sorted, and nothing has to be sorted in memory.
+</Check>
+<Check q="Why did my TTL index not delete anything?">
+The field isn't a date (or a list of dates), or the time is in the future, or you're looking at a secondary that lags behind. The process runs every 60 seconds.
+</Check>
+<Check q="What does a multikey index cost?">
+One entry per element. Long lists make it large and each change expensive. Two lists can't be in the same index.
+</Check>
+
+## Try it yourself
+
+1. Which index does "the ten newest open orders" need? Build it, and check with `explain`.
+2. A login code that's valid for ten minutes: index and query.
+3. Would `{ status: 1 }` be a good index for our orders with a million shipped ones? For which question yes?

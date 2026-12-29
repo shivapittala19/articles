@@ -1,0 +1,151 @@
+---
+title: "Validation: rules for documents"
+summary: "Required fields, types, allowed values. How to introduce rules in a collection that's been without any for years."
+needs: [mongodb-crud]
+goals: ["Write a $jsonSchema", "Choose between strict, moderate and constraint", "Find the documents that break the rules"]
+cover: { viz: documents/rules, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Start with `warn`, look into the log, then switch to `error`.", "`strict` also refuses changes to old wrong documents.", "The rules in the server are the last guard, not the only one."]
+related: [tables-and-keys, mongodb-patterns, mongodb-security]
+sources: [["Schema validation", "https://www.mongodb.com/docs/manual/core/schema-validation/"], ["Specify validation level", "https://www.mongodb.com/docs/manual/core/schema-validation/specify-validation-level/"], ["$jsonSchema", "https://www.mongodb.com/docs/manual/reference/operator/query/jsonSchema/"]]
+---
+```js mongo
+db.createCollection("members", { validator: { $jsonSchema: {
+  bsonType: "object",
+  required: ["name", "email", "joined"],
+  properties: {
+    name: { bsonType: "string", minLength: 1, maxLength: 80 },
+    email: { bsonType: "string", pattern: "^\\S+@\\S+$" },
+    joined: { bsonType: "date" },
+    level: { enum: ["free", "paid"] },
+    tags: { bsonType: "array", maxItems: 20, uniqueItems: true, items: { bsonType: "string" } },
+  },
+} } }).ok;
+db.members.insertOne({ _id: 1, name: "Asha", email: "asha@example.com", joined: ISODate("2026-12-30"), level: "paid" });
+```
+```text out
+1
+{ acknowledged: true, insertedId: 1 }
+```
+
+And something wrong:
+
+```js mongo error
+db.members.insertOne({ _id: 2, name: "Ravi", joined: "yesterday" });
+```
+```text out
+MongoServerError: Document failed validation
+```
+
+The message is short, but the details are in `errInfo`:
+
+```js mongo
+try { db.members.insertOne({ _id: 2, name: "Ravi", joined: "yesterday" }); }
+catch (e) { printjson(e.errInfo.details.schemaRulesNotSatisfied.map((r) => r.missingProperties ?? r.propertiesNotSatisfied.map((p) => p.propertyName))); }
+```
+```text out
+[
+  [
+    'joined'
+  ],
+  [
+    'email'
+  ]
+]
+```
+
+## What you can say
+
+| | |
+|---|---|
+| `bsonType` | `"string"`, `"int"`, `"long"`, `"double"`, `"decimal"`, `"bool"`, `"date"`, `"objectId"`, `"array"`, `"object"`. Or a list: `["string", "null"]` |
+| `required` | These fields must be there |
+| `enum` | Only these values |
+| `minimum`, `maximum`, `minLength`, `maxLength`, `pattern` | Limits |
+| `items`, `minItems`, `maxItems`, `uniqueItems` | For lists |
+| `additionalProperties: false` | Nothing else. Then don't forget `_id` |
+
+`maxItems` is the cheapest protection against [the list without an end](/learn/databases/mongodb-modelling).
+
+Rules between two fields go with `$expr`, next to the schema: `validator: { $jsonSchema: {…}, $expr: { $lte: ["$from", "$to"] } }`.
+
+What **isn't** possible: "this customer exists". There are no foreign keys. And "unique" is done by an [index](/learn/databases/mongodb-indexes).
+
+## Old documents
+
+<Viz name="documents/rules" />
+
+| `validationLevel` | New | Changes to correct ones | Changes to wrong ones |
+|---|---|---|---|
+| `strict` (default) | Checked | Checked | Checked |
+| `moderate` | Checked | Checked | Let through |
+| `constraint` (new in 9.0) | Checked | Checked | There are none |
+
+`validationAction` says what happens: `error` refuses, `warn` lets it in and writes to the log, `errorAndLog` (since 8.1) does both.
+
+## Introducing rules, step by step
+
+**1. Which documents would break them?**
+
+```js mongo
+const rule = { bsonType: "object", required: ["name", "address", "tags"] };
+db.customers.find({ $nor: [{ $jsonSchema: rule }] }, { name: 1 });
+```
+```text out
+[ { _id: 4, name: 'John Mathew' }, { _id: 6, name: 'Vikram Shah' } ]
+```
+
+**2. Only warn**, and look into the log for a week:
+
+```js mongo
+db.runCommand({ collMod: "customers", validator: { $jsonSchema: rule }, validationLevel: "moderate", validationAction: "warn" }).ok;
+db.customers.insertOne({ _id: 7, name: "Leela" }).acknowledged;
+```
+```text out
+1
+true
+```
+
+**3. Repair** the old ones: `updateMany({ tags: { $exists: false } }, { $set: { tags: [] } })`.
+
+**4. Switch to `error`**, and to `strict`.
+
+```js mongo
+db.customers.updateMany({ tags: { $exists: false } }, { $set: { tags: [] } }).modifiedCount;
+db.runCommand({ collMod: "customers", validator: { $jsonSchema: { bsonType: "object", required: ["name", "tags"] } }, validationLevel: "strict", validationAction: "error" }).ok;
+```
+```text out
+3
+1
+```
+```js mongo error
+db.customers.insertOne({ name: "Nobody" });
+```
+```text out
+MongoServerError: Document failed validation
+```
+
+## Where should the rules be?
+
+In **both** places. In the program (Mongoose, Pydantic, Zod), since a person needs a friendly message at the right field. In the server, since there's always a second program, a script, and somebody with a shell on a Friday evening.
+
+<Note kind="trap" title="Too strict">
+If you write `additionalProperties: false` everywhere, every new field needs a change to the rules before the new version of the program can start. Then you've got a table with a more complicated `ALTER TABLE`. Protect what's important: types, required fields, limits for lists.
+</Note>
+
+## Interview questions
+
+<Check q="What's the difference between strict and moderate?">
+Both check new documents. When a document that was already wrong is changed, `strict` refuses it unless it's right afterwards, `moderate` lets it through.
+</Check>
+<Check q="How do you introduce a rule in a live system?">
+Count what would break it, warn only, repair the old ones, then refuse. Never switch on `error` first: the program would fail with customers from years ago.
+</Check>
+
+## Try it yourself
+
+1. Write rules for `orders`: a status out of four, at least one item, total not negative.
+2. Try an order without items.
+3. Find all products in the shop that lack `specs.material`, with `$jsonSchema`.

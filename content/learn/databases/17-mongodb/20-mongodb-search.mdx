@@ -1,0 +1,153 @@
+---
+title: "Search: words and meaning"
+summary: "From a simple text index to typo-tolerant search and vectors. What the server can do by itself, and what needs the search process mongot."
+needs: [mongodb-indexes, mongodb-aggregation]
+goals: ["Choose the right kind of search", "Write a search with tolerance for typing errors", "Search by meaning and combine both"]
+cover: { viz: documents/nearest, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+untested: "$search and $vectorSearch need mongot, which wasn't available here. These examples follow the documentation and weren't run"
+checked: 2026-12-30
+takeaways: ["`$regex` isn't a search. It reads everything.", "The text index is simple, and one per collection. For a search field that people use, take `$search`.", "Words and meaning together beat either alone."]
+related: [system-design/search-indexes, system-design/search-engine, cloud/ai-platforms, neo4j-graphrag]
+sources: [["Text indexes on self-managed deployments", "https://www.mongodb.com/docs/manual/core/indexes/index-types/index-text/"], ["MongoDB Search", "https://www.mongodb.com/docs/search/"], ["Now GA: Search and Vector Search for Community Edition", "https://www.mongodb.com/products/updates/now-ga-mongodb-search-and-vector-search-for-community-edition/"]]
+---
+<Viz name="documents/nearest" />
+
+| | Good for | Needs |
+|---|---|---|
+| `$regex: /^desk/` | Beginning of a word, with an index | Nothing |
+| **Text index**, `$text` | Simple search for whole words | Nothing |
+| **`$search`** | Search fields: typing errors, suggestions, weights, facets | `mongot` |
+| **`$vectorSearch`** | Meaning, similar things, language models | `mongot`, and a model |
+
+`mongot` is a separate process next to the database. Atlas has it anyway. Since 2026 it's officially available for your own servers too, Community included.
+
+## The text index
+
+```js mongo
+db.products.createIndex({ name: "text", category: "text" }, { weights: { name: 5 } });
+db.products.find({ $text: { $search: "coffee notebooks" } }, { name: 1, score: { $meta: "textScore" } }).sort({ score: { $meta: "textScore" } });
+db.products.countDocuments({ $text: { $search: "coffe" } });
+```
+```text out
+name_text_category_text
+[
+  { _id: 7, name: 'Notebook, ruled', score: 3.75 },
+  { _id: 1, name: 'Filter coffee 500 g', score: 3.125 }
+]
+0
+```
+
+"notebooks" finds "Notebook", since endings are cut off. But "coffe", with a letter missing, finds **nothing**. And without spaces between words, as in Japanese or Chinese, it's no help.
+
+| | |
+|---|---|
+| `"coffee tea"` | One of them |
+| `"\"filter coffee\""` | Exactly in this order |
+| `"coffee -tea"` | Without tea |
+
+## $search
+
+First an index that says what's to be found how:
+
+```js
+db.products.createSearchIndex("default", { mappings: { dynamic: false, fields: {
+  name: [{ type: "string", analyzer: "lucene.english" }, { type: "autocomplete" }],
+  category: { type: "token" },
+  price: { type: "number" },
+} } })
+```
+
+Then as the **first stage** of a pipeline:
+
+```js
+db.products.aggregate([
+  { $search: { compound: {
+      must: [{ text: { query: "coffe", path: "name", fuzzy: { maxEdits: 1 } } }],
+      filter: [{ equals: { path: "category", value: "grocery" } }, { range: { path: "price", lte: 1000 } }],
+      should: [{ near: { path: "price", origin: 300, pivot: 200, score: { boost: { value: 0.3 } } } }],
+  } } },
+  { $limit: 10 },
+  { $project: { name: 1, score: { $meta: "searchScore" } } },
+])
+```
+
+| In `compound` | |
+|---|---|
+| `must` | Has to fit, and counts |
+| `filter` | Has to fit, doesn't count. Quicker |
+| `should` | Nice to have, moves it up |
+| `mustNot` | Mustn't fit |
+
+With `autocomplete` for suggestions while typing, `highlight` for bold words, and `$searchMeta` with `facet` for the numbers next to the filters.
+
+<Note kind="trap" title="Not immediately">
+The search index is filled a moment **after** the write, usually well under a second. Whoever saves and searches at once may not find it. For "show me my own thing", use a normal `find`.
+</Note>
+
+<Note kind="trap" title="$search and then $match">
+`$search` brings thousands of results, and `$match` throws most of them away: slow. Put the conditions into `filter`, inside `$search`.
+</Note>
+
+## By meaning
+
+A model turns every description into a **vector**, a list of, say, 1,024 numbers. It's stored in the document:
+
+```js
+db.products.createSearchIndex("meaning", "vectorSearch", { fields: [
+  { type: "vector", path: "embedding", numDimensions: 1024, similarity: "cosine", quantization: "scalar" },
+  { type: "filter", path: "category" },
+] })
+db.products.aggregate([
+  { $vectorSearch: { index: "meaning", path: "embedding", queryVector: question, numCandidates: 200, limit: 10, filter: { category: "home" } } },
+  { $project: { name: 1, score: { $meta: "vectorSearchScore" } } },
+])
+```
+
+- `numCandidates`: how many are looked at. 10 to 20 times `limit` is a good start. More means more accurate and slower.
+- `quantization` makes the numbers smaller and saves a lot of memory.
+- **Question and documents with the same model.** If you change it, compute everything anew.
+- MongoDB can also have the vectors made by itself (automated embedding with Voyage AI).
+
+## Both together
+
+`$rankFusion` runs both searches and mixes the two rankings. It looks only at the **places**, since the points of the two can't be compared:
+
+```js
+db.products.aggregate([
+  { $rankFusion: { input: { pipelines: {
+      words:   [{ $search: { text: { query: "lamp for reading in bed", path: "name" } } }, { $limit: 20 }],
+      meaning: [{ $vectorSearch: { index: "meaning", path: "embedding", queryVector: question, numCandidates: 200, limit: 20 } }],
+  } }, combination: { weights: { words: 1, meaning: 2 } } } },
+  { $limit: 10 },
+])
+```
+
+That's also the part of [RAG](/learn/cloud/ai-platforms) that decides about the quality of the answers.
+
+## Or a search engine of its own?
+
+| MongoDB search | Elasticsearch, OpenSearch |
+|---|---|
+| The data is in MongoDB anyway, no copying | Data from many sources |
+| One system to look after | Logs, very large amounts, special analysis of text |
+| Search is a part of your app | Search **is** your app |
+
+## Interview questions
+
+<Check q="Why isn't $regex a search?">
+Without `^` at the beginning, no index can lead to the place: every value is read. It doesn't know about word forms or typing errors, and gives no order by relevance.
+</Check>
+<Check q="What does numCandidates do?">
+Vector search is approximate. It looks at this many neighbours and takes the best of them. More of them raise the chance that the truly nearest are among them, and cost time.
+</Check>
+<Check q="Why combine words and vectors?">
+Vectors understand meaning, but are weak on exact names, numbers and codes. Words are exact, but don't know that "bed" and "blanket" have to do with each other.
+</Check>
+
+## Try it yourself
+
+1. Create the text index and search for "lamps". And "lmap"?
+2. Which fields of the shop should be searched how? Write the index.
+3. Collect ten real questions to your search field. How many does the text index answer well?

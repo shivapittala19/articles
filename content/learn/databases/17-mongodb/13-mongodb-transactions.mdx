@@ -1,0 +1,154 @@
+---
+title: "Transactions and consistency"
+summary: "One document is always all or nothing. When you need more, how transactions work, why they start again, and what read and write concern really promise."
+needs: [mongodb-updates, acid-and-base]
+goals: ["Decide whether you need a transaction at all", "Write one that survives conflicts", "Choose read and write concern knowingly"]
+cover: { viz: documents/clash, step: 2 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Design so that most changes touch one document.", "Use `withTransaction`. It repeats by itself.", "`w: \"majority\"` is the default, and what you want for everything that matters."]
+related: [system-design/transactions, isolation-levels, mongodb-replication, system-design/distributed-transactions]
+sources: [["Transactions", "https://www.mongodb.com/docs/manual/core/transactions/"], ["Production considerations", "https://www.mongodb.com/docs/manual/core/transactions-production-consideration/"], ["Read concern", "https://www.mongodb.com/docs/manual/reference/read-concern/"], ["Write concern", "https://www.mongodb.com/docs/manual/reference/write-concern/"]]
+---
+## One document: nothing to do
+
+A change to one document, including everything inside it, happens completely or not at all. Nobody sees half of it. That's why the [design](/learn/databases/mongodb-modelling) is so important: an order with its items **in one document** needs no transaction.
+
+And "only if there's enough" goes [into the filter](/learn/databases/mongodb-updates).
+
+## Several documents
+
+Move money from one account to another: two documents, both or neither.
+
+```js mongo
+db.accounts.insertMany([{ _id: "asha", balance: 500 }, { _id: "ravi", balance: 100 }]).acknowledged;
+const session = db.getMongo().startSession();
+session.withTransaction(() => {
+  const accounts = session.getDatabase("shop").accounts;
+  const r = accounts.updateOne({ _id: "asha", balance: { $gte: 200 } }, { $inc: { balance: -200 } });
+  if (r.matchedCount === 0) throw new Error("not enough money");
+  accounts.updateOne({ _id: "ravi" }, { $inc: { balance: 200 } });
+});
+db.accounts.find();
+```
+```text out
+true
+[ { _id: 'asha', balance: 300 }, { _id: 'ravi', balance: 300 } ]
+```
+
+If anything in there throws an error, everything is taken back:
+
+```js mongo error
+session.withTransaction(() => {
+  const accounts = session.getDatabase("shop").accounts;
+  accounts.updateOne({ _id: "ravi" }, { $inc: { balance: 1000 } });
+  throw new Error("something went wrong");
+});
+```
+```text out
+Error: something went wrong
+```
+```js mongo
+db.accounts.findOne({ _id: "ravi" }).balance;
+session.endSession();
+```
+```text out
+300
+```
+
+<Note kind="trap" title="Forgetting the session">
+Every command in there has to belong to the **session**: in the shell through `session.getDatabase(…)`, in Python as `session=session`, in Node as `{ session }`. Leave it out once, and this command runs outside, at once and for good. No error, no warning.
+</Note>
+
+## Conflicts
+
+<Viz name="documents/clash" />
+
+We tried it with two sessions on a real server. The second change to the same document fails at once:
+
+```text
+WriteConflict Caused by :: Write conflict during plan execution and yielding is disabled.
+Please retry your operation or multi-document transaction.        [ 'TransientTransactionError' ]
+```
+
+The label at the end tells the driver: *repeat everything*. `withTransaction` does. If you use `startTransaction` and `commitTransaction` by hand, it's your job.
+
+What this means for the code inside:
+
+- No emails, no calls to other services. It may run three times.
+- Read everything **inside** that the decision depends on.
+- Short. The snapshot from the beginning has to be kept until the end.
+
+### A gap to know about
+
+Transactions see a **snapshot**. Two of them can each read what the other changes, and both commit, as long as they write to **different** documents. The classic: two doctors on duty, each checks "is there another one?" and goes home. Both saw the other. The jargon is [write skew](/learn/databases/isolation-levels). The cure: let both write to a common document, for instance `$inc` on the shift's counter. Then there's a conflict, and one repeats.
+
+## Limits
+
+| | Default |
+|---|---|
+| How long it may take | 60 seconds, then it's ended |
+| Waiting for a lock | 5 ms |
+| Open at the same time | 10,000 (new in 9.0) |
+| How much | Rather fewer than 1,000 documents. More in portions |
+
+We read the first three from a running server with `getParameter`.
+
+## When does a write count?
+
+<Viz name="documents/concern" />
+
+**Write concern**: how many must have it before you hear "done".
+
+| | Fast | Safe |
+|---|---|---|
+| `w: 0` | Doesn't wait at all | You don't even hear about errors |
+| `w: 1` | Only the primary | Lost if it dies in this moment |
+| `w: "majority"` | A few ms more | **Default.** Survives the failure of a server |
+| `j: true` | | Written to the journal. With majority it's included |
+| `wtimeout: 5000` | | Give up waiting. The write **isn't** taken back! |
+
+**Read concern**: how certain must it be, what you read?
+
+| | You get |
+|---|---|
+| `local` (default) | The latest that this server has. Might still be rolled back |
+| `majority` | Only what a majority has. Never taken back |
+| `linearizable` | The very latest, for sure. Slow, only for one document |
+| `snapshot` | One moment, across everything |
+
+**Read preference** is a third thing: *which* server. More in [Replication](/learn/databases/mongodb-replication).
+
+## Read what you just wrote
+
+You save your profile, the page loads anew, and shows the old one, because it read from a secondary that wasn't ready. **Causal consistency** solves that: within one session, with `majority` for reading and writing, you always see your own writes. The session remembers the time of the last write, and the secondary waits until it's got there.
+
+It only helps within **the same session**. Over two requests from a browser, you'd have to pass on the time (`operationTime`) yourself. Or simply read from the primary, which is the default.
+
+## Repeating safely
+
+If the network breaks after the write, you don't know: did it arrive? Drivers repeat a write **once** by themselves (`retryWrites=true`, default), with a number by which the server recognises the repetition. It isn't carried out twice. This doesn't apply to `updateMany` and `deleteMany`.
+
+For everything beyond, make it repeatable yourself: a unique `_id` for each order, made by the client. The second attempt then fails with "duplicate key", and that means: it worked the first time. More: [Idempotency](/learn/system-design/idempotency).
+
+## Interview questions
+
+<Check q="Does MongoDB have ACID transactions?">
+Yes. For one document always, for several since 4.0, across shards since 4.2. With snapshot isolation. If you need them all the time, the design is probably too much like tables.
+</Check>
+<Check q="Why may the code in withTransaction run several times?">
+If two transactions change the same document, one is cancelled and started again. So nothing in there may have an effect outside the database.
+</Check>
+<Check q="What happens when wtimeout runs out?">
+You get an error, but the write remains on the primary and is still copied. The error only says that it wasn't confirmed in time.
+</Check>
+<Check q="What's the difference between write concern and read preference?">
+Write concern: how many servers must confirm a write. Read preference: from which server is read. One is about safety, the other about where the load goes and how fresh the data is.
+</Check>
+
+## Try it yourself
+
+1. Open two shells, start a transaction in each, and change the same document. Which one fails, and when?
+2. Write "place an order" (reduce the stock of three products, insert the order) with a transaction. Then think of a way without one.
+3. Build the example with the two doctors, first wrong, then right.

@@ -1,0 +1,123 @@
+---
+title: "Replica sets: when a server dies"
+summary: "Three servers, one list of changes, one vote. What really happens in the ten seconds of a failure, measured, and what your program has to do for it."
+needs: [mongodb-setup, mongodb-transactions]
+goals: ["Explain oplog, election and rollback", "Choose a read preference", "Plan a replica set over several zones"]
+cover: { viz: documents/oplog, step: 4 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Three members in three zones. Always an odd number of votes.", "Failure: about ten seconds without writes. Planned handover: hardly noticeable.", "Reading from a secondary means perhaps reading something old."]
+related: [system-design/replication, system-design/raft, mongodb-sharding, cloud/regions-and-zones]
+sources: [["Replication", "https://www.mongodb.com/docs/manual/replication/"], ["Replica set elections", "https://www.mongodb.com/docs/manual/core/replica-set-elections/"], ["Read preference", "https://www.mongodb.com/docs/manual/core/read-preference/"]]
+---
+<Viz name="documents/oplog" />
+
+## We pulled the plug
+
+Three servers on one computer, a Python program that inserts without a break, and after a few seconds `kill -9` for the primary:
+
+```text
+inserted 856, errors 0, found 856, longest insert 10.0 s
+```
+
+No write lost, no error in the program. One single insert had to wait ten seconds. The other server's log says why:
+
+```text
+Starting an election, since we've seen no PRIMARY in election timeout period   electionTimeoutPeriodMillis: 10000
+Election succeeded, assuming primary role                                       term: 2
+```
+
+The election itself took **3 milliseconds**. What takes time is being sure that the old one is really gone.
+
+Then the same with a planned handover, `rs.stepDown()`:
+
+```text
+inserted 1294, errors 0, found 1294, longest insert 0.0 s
+```
+
+So for maintenance: always hand over, never just switch off.
+
+Why no error? The driver looks for the new primary for up to 30 seconds (`serverSelectionTimeoutMS`) and [repeats the write once](/learn/databases/mongodb-transactions). With a limit of 2 seconds, as in the shell, the same test gave five errors.
+
+## The oplog
+
+The list of changes is a collection with a fixed size: `local.oplog.rs`. When it's full, the oldest go. Each entry can be repeated without harm: not "add 1" but "is now 13".
+
+If a member is away for longer than the oplog reaches back, it can't catch up and has to **copy everything anew**. That takes hours with large data. So look at how many hours it covers:
+
+```js
+rs.printReplicationInfo()            // log length start to end
+rs.printSecondaryReplicationInfo()   // how far is each one behind?
+rs.status()                          // who is what
+```
+
+At least 24 hours is a good aim, better a weekend. Changes to millions of documents at once shorten it a lot.
+
+## The vote
+
+- **A majority** of all votes is needed. With three, two. With two members, both: so if one fails, there's no primary any more. Two are **worse** than one.
+- One member left of three: it can't know whether the others are dead or only the network is cut. So it stays secondary, and can only be read. We tried it: `not primary`.
+- At most 50 members, of which 7 vote.
+
+| Special members | |
+|---|---|
+| `priority: 0` | Never becomes primary. For another region |
+| `hidden: true` | Drivers don't see it. For reports and backups |
+| `secondaryDelaySecs: 3600` | An hour behind, on purpose. Saves you from "deleted by mistake" |
+| **Arbiter** | Votes, but has no data. Cheap, but if one of the other two fails, `majority` can't be reached. Better a third real one |
+
+## Where to put them
+
+Three zones of one region, one member each. If a whole zone fails, two remain. For surviving the loss of a region: 2 + 2 + 1 over three regions. Two regions aren't enough: the one with the majority mustn't fail.
+
+## Reading from the copies
+
+| Read preference | |
+|---|---|
+| `primary` (default) | Always fresh |
+| `primaryPreferred` | A copy only if there's no primary |
+| `secondary`, `secondaryPreferred` | The copies |
+| `nearest` | Whoever answers fastest |
+
+`maxStalenessSeconds: 120` leaves out members that are too far behind. And with tags you can send reports to a certain one: `{ use: "reports" }`.
+
+<Note kind="trap" title="Copies aren't for scaling">
+Every secondary carries out **all writes** as well. If two of three servers each take half of the reads and one fails, the last one has to take everything, and falls over too. Use them for reports, for other regions, and for safety. If the load is too high for one, [shards](/learn/databases/mongodb-sharding) are the answer.
+</Note>
+
+## Rollback
+
+If the old primary had writes that never reached a majority, it takes them back when it returns. It puts them into files in the folder `rollback`, for you to look at. With `w: "majority"` that can't happen to anything that was confirmed.
+
+<Viz name="documents/concern" />
+
+## Changing something without stopping
+
+One after the other: secondary off, update, on, wait until it's caught up, the next. At the end `rs.stepDown()` and the old primary. That's how you [upgrade](/learn/databases/mongodb-operations), and build new servers too.
+
+```js
+rs.add({ host: "db4:27017", priority: 0, votes: 0 })   // let it copy first, then give it a vote
+rs.remove("db1:27017")
+```
+
+## Interview questions
+
+<Check q="Why an odd number of members?">
+A majority is needed. Four tolerate one failure, just as three do, but cost more and make a tie possible. So 3 or 5.
+</Check>
+<Check q="Two of three members fail. What can you still do?">
+Read, with a read preference that allows secondaries. Not write: the last one has no majority. If the others are gone for good, you can force a new configuration, with the risk of losing the latest writes.
+</Check>
+<Check q="How long is the outage when the primary fails?">
+About ten seconds until it's noticed, then milliseconds for the election. With a planned handover, hardly any. The driver should wait and repeat, then users only see a delay.
+</Check>
+<Check q="A secondary is falling further and further behind. Why?">
+Its disk or processor can't keep up with the writes, a heavy report runs on it, the network, or a huge change with `updateMany`. If the lag becomes larger than the oplog, it has to be copied anew.
+</Check>
+
+## Try it yourself
+
+1. Start three servers on your computer (ports 27601 to 27603) and do the test. How long does it take for you?
+2. Set `serverSelectionTimeoutMS` to 2000 in your program. What changes?
+3. How many hours does the oplog of your system cover?

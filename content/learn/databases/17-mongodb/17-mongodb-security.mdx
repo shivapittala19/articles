@@ -1,0 +1,171 @@
+---
+title: "Security"
+summary: "Login, roles, encryption, and the attack in which someone sends an object instead of a password. With a check on a server with access control."
+needs: [mongodb-setup]
+goals: ["Switch on access control and create users", "Write a role with only the necessary rights", "Prevent operator injection"]
+cover: { viz: documents/trick, step: 3 }
+documents: shop
+tested: ["MongoDB 9.0.9"]
+checked: 2026-12-30
+takeaways: ["Without `authorization: enabled`, anyone who reaches the port can do everything.", "One user per program, with a role of its own.", "Never put unchecked input from outside into a filter."]
+related: [system-design/api-security, mongodb-validation, cloud/identity-and-access]
+sources: [["Security checklist", "https://www.mongodb.com/docs/manual/administration/security-checklist/"], ["Role-based access control", "https://www.mongodb.com/docs/manual/core/authorization/"], ["Queryable Encryption", "https://www.mongodb.com/docs/manual/core/queryable-encryption/"], ["OWASP: NoSQL injection testing", "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/07-Input_Validation_Testing/05.6-Testing_for_NoSQL_Injection"]]
+---
+In 2017 tens of thousands of MongoDB servers were emptied, and a note with a demand for money was left behind. No clever attack: they were on the internet **without a password**. Since 3.6 the server only listens to its own computer by default. As soon as you change that, you have to take care of the rest.
+
+## 1. Close the door
+
+- `net.bindIp`: only the internal address.
+- Firewall or [security group](/learn/cloud/virtual-networks): port 27017 only for your app servers.
+- Atlas: the list of allowed addresses. `0.0.0.0/0` means "the whole world". Better a private endpoint.
+
+## 2. Switch on login
+
+First create an administrator, then:
+
+```yaml
+security:
+  authorization: enabled
+  keyFile: /etc/mongo/keyfile      # the members of the replica set prove to each other who they are
+net:
+  tls:
+    mode: requireTLS
+    certificateKeyFile: /etc/mongo/server.pem
+```
+
+```js
+use admin
+db.createUser({ user: "admin", pwd: passwordPrompt(), roles: ["userAdminAnyDatabase", "readWriteAnyDatabase"] })
+```
+
+`passwordPrompt()` asks, so that the password doesn't end up in the history.
+
+| Way to log in | |
+|---|---|
+| SCRAM-SHA-256 | Name and password. The default |
+| X.509 | Certificates. For servers among each other, too |
+| OIDC (Enterprise, Atlas) | Through the company's login, or the identity of a [cloud service](/learn/cloud/identity-and-access). No password at all |
+| LDAP, Kerberos (Enterprise) | Old company directories. LDAP has been deprecated since 8.0 |
+
+## 3. Only the necessary rights
+
+| Built-in role | |
+|---|---|
+| `read`, `readWrite` | On one database |
+| `dbAdmin` | Indexes, statistics, no reading of data |
+| `clusterMonitor` | For monitoring |
+| `backup`, `restore` | For just that |
+| `root` | Everything. For nobody in daily life |
+
+Our shop's program never needs to delete orders. So it can't:
+
+```js
+db.createRole({ role: "shopApp", roles: [], privileges: [
+  { resource: { db: "shop", collection: "orders" }, actions: ["find", "insert", "update"] },
+  { resource: { db: "shop", collection: "products" }, actions: ["find"] },
+] })
+db.createUser({ user: "api", pwd: passwordPrompt(), roles: ["shopApp"] })
+```
+
+Tried on a server with access control, logged in as `api`:
+
+```text
+insert into orders      true
+delete from orders      not authorized on shop to execute command { delete: "orders", …
+read customers          not authorized on shop to execute command { find: "customers", …
+without logging in      Command find requires authentication
+```
+
+### Only certain fields
+
+There are no rights for single fields. The way is a **view**: a role that may read the view, but not the collection.
+
+```js mongo
+db.createView("customersSafe", "customers", [{ $unset: ["email", "phone"] }]).ok;
+db.customersSafe.findOne();
+```
+```text out
+1
+{
+  _id: 1,
+  name: 'Asha Rao',
+  address: { city: 'Bengaluru', pin: '560001' },
+  joined: ISODate('2025-01-14T00:00:00.000Z'),
+  tags: [ 'coffee', 'books' ]
+}
+```
+
+## 4. Objects instead of texts
+
+<Viz name="documents/trick" />
+
+Try it:
+
+```js mongo
+db.users.insertOne({ name: "asha", code: "1234" }).acknowledged;
+const fromOutside = JSON.parse('{"name": "asha", "code": {"$ne": null}}');
+db.users.countDocuments(fromOutside);
+db.users.countDocuments({ name: String(fromOutside.name), code: String(fromOutside.code) });
+```
+```text out
+true
+1
+0
+```
+
+Without the check: found, so logged in. With `String(…)`: nobody.
+
+```js
+// Express: ?code[$ne]= becomes an object too, depending on the setting
+const { name, code } = z.object({ name: z.string(), code: z.string() }).parse(req.body);
+```
+
+- **Check the type** of everything that comes from outside. Zod, Pydantic, or `sanitizeFilter: true` in Mongoose.
+- **Never `$where`** or `$function` with text from users. That's JavaScript.
+- `$regex` with input: escape the special characters, otherwise `.*` finds everything and a nasty pattern keeps the processor busy.
+- In a filter with fixed parts, `$eq` helps: `{ code: { $eq: input } }`.
+
+## 5. Encryption
+
+| | Protects against | |
+|---|---|---|
+| **TLS** | Listening in on the network | Always |
+| **On disk** | A stolen disk | Enterprise and Atlas, or the operating system |
+| **Queryable Encryption** | Even the database administrator | The program encrypts single fields. The server never sees the content |
+
+Queryable Encryption can search all the same: for equality, for ranges, and since 9.0 officially also for the beginning, the end and parts of a text. It costs space and speed, so only for card numbers and the like, not for everything. **If the key is lost, the data is lost.**
+
+## 6. Keep watch
+
+- **Audit log** (Enterprise, Atlas): who did what?
+- **Updates.** 9.0.9 alone closed several security holes in December 2026. Subscribe to the security bulletins.
+- **Backups** contain everything as well. Encrypt them, and give them rights of their own.
+- Real data doesn't belong on developers' laptops.
+
+## Checklist
+
+1. Not reachable from the internet
+2. Login on, TLS on
+3. A user of its own for each program and each person
+4. Nobody works as `root`
+5. Inputs are checked for their type
+6. Backups encrypted, and restoring tried
+7. Somebody reads the security notices
+
+## Interview questions
+
+<Check q="What's NoSQL injection?">
+Someone sends an object with an operator, such as `{"$ne": null}`, where the program expects a text. If it goes into the filter unchecked, the condition is always true. The cure is checking the type.
+</Check>
+<Check q="How do you give a report access without showing email addresses?">
+A view without these fields, and a role that can read only the view. Or encrypt the fields in the program, so that the report couldn't read them anyway.
+</Check>
+<Check q="What does authorization: enabled not protect against?">
+Listening in on the network (TLS), a stolen disk (encryption), stolen login data, and a program that hands on what it's asked for.
+</Check>
+
+## Try it yourself
+
+1. Start a server with `--auth`, create two users, and try what each may do.
+2. Look in a project of yours for places where `req.body` goes straight into `find`.
+3. Write a role for a program that may only add to the collection `log`.
