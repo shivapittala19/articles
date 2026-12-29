@@ -1,49 +1,56 @@
 ---
 import Base from "@/layouts/Base.astro";
 import Viz from "@/components/Viz.astro";
-import Thumb from "@/components/Thumb.astro";
+import Icon from "@/components/Icon.astro";
+import Pic from "@/components/Pic.astro";
 import Row from "@/components/Row.astro";
-import { day, getPosts, getSheets, getTracks } from "@/content";
+import { day, findLessons, getPosts, getSheets, getTracks, platforms } from "@/content";
 import { site } from "@/site";
 const tracks = await getTracks(), sheets = await getSheets();
+const lessons = tracks.reduce((n, t) => n + t.lessons.length, 0);
+const tries = await findLessons(["system-design/cache-patterns", "dsa/binary-search", "databases/b-trees", "cloud/serverless"], "dsa", "The start page");
 const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(await getPosts("problems")).map((p) => ({ p, to: "problems" }))].sort((a, b) => +b.p.data.date - +a.p.data.date).slice(0, 5);
 ---
 <Base>
-  <div class="wrap">
-    <section class="hero">
+  <div class="wrap home">
+    <section class="welcome">
       <div>
-        <h1>{site.tagline}</h1>
-        <p class="summary">I'm <a href={site.home}>{site.name}</a>, a backend and infrastructure engineer. This is where I write down what I learn, with pictures that move so the idea sticks.</p>
-        <div class="actions"><a class="btn main" href={tracks[0].url}>Start learning DSA</a><button type="button" class="btn" data-search>Search</button></div>
+        <h1>Welcome. What would you like to learn?</h1>
+        <p class="summary">{lessons} lessons on algorithms, cloud, system design and databases. Each one explains its idea with a picture that moves, one step at a time, at your speed.</p>
+        <button type="button" class="ask" data-search><Icon name="search" /><span>Search for a topic</span><kbd>/</kbd></button>
+        <p class="tries">For example {tries.map((l, i) => <>{i > 0 && ", "}<a href={l.url}>{l.title}</a></>)}</p>
+        <a class="resume" data-resume href="/learn" hidden><Icon name="play" size={16} /><span>Continue with <strong></strong></span></a>
       </div>
       <Viz name="sorting/quick" title="Quicksort, sorting seven numbers" code={false} autoplay />
     </section>
     {tracks.map((t) => (
-      <section class="shelf" data-track={JSON.stringify(t.lessons.map((l) => l.url))}>
+      <section class="course" id={t.id} data-track={JSON.stringify(t.lessons.map((l) => l.url))}>
         <header>
+          <Pic icon={t.icon} tone={t.tone} />
           <h2><a href={t.url}>{t.title}</a></h2>
           <p>{t.summary}</p>
+          <p class="go"><a class="btn" data-continue href={t.url}>See all {t.lessons.length} lessons</a>{t.lessons.some((l) => l.entry.data.problems.length) && <a class="btn" href={`${t.url}/practice`}>Practice problems</a>}</p>
           <div class="meter"><i></i></div>
-          <p class="quiet-text" data-count>{t.lessons.length} lessons</p>
-          <a class="btn" data-continue href={t.url}>See all lessons</a>
         </header>
-        <ol class="parts">
-          {t.groups.map((g) => {
-            const c = g.parts.flatMap((p) => p.lessons).find((l) => l.entry.data.cover)?.entry.data.cover;
-            return <li><a href={`${t.url}#${g.parts[0].id.replace(/^\d+-/, "")}`}>{c && <Thumb {...c} />}<span class="what"><strong>{g.title}</strong><span>{g.parts.map((p) => p.title).join(", ")}</span></span></a></li>;
-          })}
-          {!t.groups.length && t.parts.map((p) => {
-            const c = p.lessons.find((l) => l.entry.data.cover)?.entry.data.cover;
-            return <li><a href={p.lessons[0].url}>{c && <Thumb {...c} />}<span class="what"><strong>{p.title}</strong><span>{p.lessons.map((l) => l.title).join(", ")}</span></span></a></li>;
-          })}
-        </ol>
+        <div class="topics">
+          {t.id === "cloud" && <>
+            <h3>Learn one platform</h3>
+            <ul class="big">{platforms.map((p) => <li><a href={p.url}><Pic code={p.code} tone={t.tone} /><span><strong>{p.name}</strong><span>{p.known.slice(0, 4).join(", ")}</span></span></a></li>)}</ul>
+            <h3>Or go by topic</h3>
+          </>}
+          {(t.groups.length ? t.groups : [{ title: "", parts: t.parts }]).map((g) => <>
+            {g.title && <h3>{g.title}</h3>}
+            <ul>{g.parts.map((p) => <li><a href={p.url}><Pic icon={p.icon} code={p.code} tone={p.code ? t.tone : undefined} /><span><strong>{p.title.replace(/^Level \d+: /, "")}</strong><span>{p.lessons.length} lessons</span></span></a></li>)}</ul>
+          </>)}
+        </div>
       </section>
     ))}
-    {posts.length > 0 && (
-      <section class="block"><h2>Latest writing</h2><ul class="entries">{posts.map(({ p, to }) => <Row href={`/${to}/${p.id}`} title={p.data.title} summary={p.data.summary} meta={day(p.data.date)} />)}</ul></section>
-    )}
     {sheets.length > 0 && (
-      <section class="block"><h2><a href="/cheatsheets">Cheatsheets</a></h2><ul class="entries">{sheets.map((s) => <Row href={`/cheatsheets/${s.id}`} title={s.data.title} summary={s.data.summary} />)}</ul></section>
+      <section class="course">
+        <header><Pic icon="sheet" /><h2><a href="/cheatsheets">Cheatsheets</a></h2><p>One page each, for when you know it and only need to look something up.</p></header>
+        <div class="topics"><ul>{sheets.map((s) => <li><a href={`/cheatsheets/${s.id}`}><Pic icon="sheet" /><span><strong>{s.data.title}</strong></span></a></li>)}</ul></div>
+      </section>
     )}
+    {posts.length > 0 && <section class="block"><h2>Latest writing</h2><ul class="entries">{posts.map(({ p, to }) => <Row href={`/${to}/${p.id}`} title={p.data.title} summary={p.data.summary} meta={day(p.data.date)} />)}</ul></section>}
   </div>
 </Base>

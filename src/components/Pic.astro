@@ -1,0 +1,7 @@
+---
+/** The small tile in menus and lists: a line drawing, or two letters for a product. */
+import { icon } from "@/viz/draw.ts";
+interface Props { icon?: string; code?: string; tone?: string }
+const { icon: name = "book", code, tone } = Astro.props;
+---
+<span class:list={["tile", tone && `t-${tone}`, { code }]} aria-hidden="true" set:html={code ?? icon(name)} />

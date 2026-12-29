@@ -122,6 +122,21 @@ const icons: Record<Icon, string> = {
   key: "M-3 4a3.500 3.500 0 1 0 0-7 3.500 3.500 0 0 0 0 7ZM.500.500H8M5 .500v3",
   cache: "M1-7-5 1H0l-1 6 6-8H0Z",
   gate: "M-7 6v-9L0-7l7 4v9M-3 6V0h6v6",
+  cloud: "M-4 5a3.500 3.500 0 0 1-.5-7A5 5 0 0 1 5-3a4 4 0 0 1-.5 8Z",
+  tree: "M0-3.500V0M-5 3V0H5v3M-2-7.500h4v4h-4ZM-7 3h4v4h-4ZM3 3h4v4H3Z",
+  array: "M-8-3h16v6h-16ZM-2.700-3v6M2.700-3v6",
+  chain: "M-8-2.500h5v5h-5ZM3-2.500h5v5H3ZM-3 0h6M1-2l2 2-2 2",
+  sort: "M-6 6V2M-2 6v-6M2 6v-9M6 6V-7",
+  net: "M-4.500-3.500-1 4M4.500-3.500 1 4M-3-5h6M-7-5a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM3-5a2 2 0 1 0 4 0 2 2 0 0 0-4 0ZM-2 5.500a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z",
+  path: "M-7 6h5V0h5v-6h4M4-8.500 7-6 4-3.500",
+  star: "M0-7l2 4.700 5 .5-3.800 3.300L4.400 7 0 4.200-4.400 7l1.200-5.500L-7-1.800l5-.5Z",
+  layers: "M0-7 7-3 0 1-7-3ZM-7 .500 0 4.500 7 .500M-7 3.800 0 7.800 7 3.800",
+  shield: "M0-7.500 6-5v5c0 4-3 6-6 7.500C-3 6-6 4-6 0v-5ZM-2.500 0-.5 2l3.500-4",
+  wave: "M-8 0h3l2-6 4 12 2-6h5",
+  book: "M0-5C-2-7-5-7-7-6v11c2-1 5-1 7 1 2-2 5-2 7-1V-6c-2-1-5-1-7 1ZM0-5V6",
+  flag: "M-5 8V-7H6L3-3l3 4H-5",
+  ruler: "M-8-3h16v6h-16ZM-5-3v3M-2-3v2M1-3v3M4-3v2",
+  sheet: "M-5-7.500h7l3 3V7.500H-5ZM-2-1h4M-2 2h4M-2 5h2",
 };
 /** One icon by itself, for lists. */
 export const icon = (name = "box") => `<svg viewBox="-9 -9 18 18" width="40" height="40"><path d="${icons[name as Icon] ?? icons.box}"/></svg>`;

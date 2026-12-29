@@ -19,7 +19,7 @@ export default defineConfig({
   site: "https://handbook.shivapittala.com",
   trailingSlash: "never",
   build: { format: "file" },
-  integrations: [mdx(), sitemap()],
+  integrations: [mdx(), sitemap({ filter: (url) => !url.endsWith("/menu") })],
   vite: { plugins: [mermaid] },
   markdown: { shikiConfig: { theme: "css-variables", transformers: [results] } },
 });

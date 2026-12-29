@@ -1,34 +1,47 @@
 title: System design
 summary: From your first web server to systems that survive losing a city. Every idea starts with a real problem, shows what happens inside, and is honest about what it costs. Ends with 20 complete designs.
 order: 3
+short: System design
+icon: layers
+tone: extra
 parts:
   01-foundations:
     title: "Level 1: Fundamentals"
+    icon: flag
     summary: The words, the goals and the sums behind every design.
   02-network:
     title: "Level 2: Networking"
+    icon: globe
     summary: How a request travels, and the ways programs talk to each other.
   03-databases:
     title: "Level 3: Databases and storage"
+    icon: db
     summary: What happens inside a database, and how to grow beyond one machine.
   04-caching:
     title: "Level 4: Caching and performance"
+    icon: cache
     summary: Making things fast, and the new problems that brings.
   05-distributed:
     title: "Level 5: Distributed systems"
+    icon: net
     summary: What to do when machines, networks and clocks can't be trusted.
   06-messaging:
     title: "Level 6: Messaging and events"
+    icon: queue
     summary: Queues, streams, and systems that react to what happened.
   07-architecture:
     title: "Level 7: Architecture"
+    icon: layers
     summary: How to divide code, teams, customers and regions.
   08-trust:
     title: "Level 8: Security and reliability"
+    icon: shield
     summary: Keeping attackers out, and noticing problems before your users do.
   09-advanced:
     title: "Level 9: Advanced design"
+    icon: star
     summary: The problems that only appear when a system is really big.
   10-cases:
     title: Case studies
+    icon: sheet
     summary: Twenty complete systems, from the first question to the final picture.

@@ -50,10 +50,16 @@ const tracks = defineCollection({
     title: z.string(),
     summary: z.string(),
     order: z.number().default(99),
+    /** For the header: a short name, a picture and a colour from the animations. */
+    short: z.string().optional(),
+    icon: z.string().default("book"),
+    tone: z.enum(["look", "range", "done", "extra", "clash"]).default("done"),
     parts: z.record(z.string(), z.object({
       title: z.string(),
       summary: z.string(),
       icon: z.string().optional(),
+      /** Two or three letters for a product, shown in place of the icon, such as Pg. */
+      code: z.string().optional(),
       /** Lessons of other courses that belong to this part: another-track/slug. */
       see: z.array(z.string()).default([]),
     })).default({}),

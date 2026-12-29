@@ -1,0 +1,39 @@
+---
+/** The cloud course through the eyes of one platform. Opening it also switches every picture and example to that platform. */
+import Base from "@/layouts/Base.astro";
+import Pic from "@/components/Pic.astro";
+import { rich } from "@/viz/draw.ts";
+import Icon from "@/components/Icon.astro";
+import { anchor, getTracks, platforms, servicesOf, type Platform } from "@/content";
+export const getStaticPaths = () => platforms.map((p) => ({ params: { platform: p.url.split("/").at(-1) }, props: { p } }));
+const { p } = Astro.props as { p: Platform };
+const track = (await getTracks()).find((t) => t.id === "cloud")!;
+const others = platforms.filter((x) => x !== p);
+---
+<Base title={p.name} description={`${p.full}: which service solves which problem, with pictures and examples.`}>
+  <div class="wrap">
+    <header class="track-head" data-track={JSON.stringify(track.lessons.map((l) => l.url))}>
+      <p class="crumbs"><a href={track.url}>{track.title}</a></p>
+      <h1>{p.full === p.name ? p.name : <>{p.full}</>}</h1>
+      <p class="summary">{p.summary} Here is what each service is for. Every picture and example in the lessons now shows {p.name}.</p>
+      <div class="actions"><a class="btn main" data-continue href={track.lessons[0].url}>Start with lesson 1</a>{others.map((o) => <a class="btn" href={o.url}>{o.name} instead</a>)}</div>
+    </header>
+    {track.parts.map((part) => (
+      <section class="part" id={anchor(part.id)}>
+        <header><Pic icon={part.icon} tone="range" /><h2>{part.title}</h2><p>{part.summary}</p></header>
+        <ol class="names">
+          {part.lessons.map((l) => {
+            const list = servicesOf(l, p.id);
+            return (
+              <li data-lesson={l.url}>
+                <a href={l.url}><strong>{l.title}</strong><Icon name="check" size={18} /></a>
+                <p>{l.summary}</p>
+                {list.length > 0 && <dl>{list.map(([need, name]) => <div><dt set:html={rich(need)} /><dd set:html={rich(name)} /></div>)}</dl>}
+              </li>
+            );
+          })}
+        </ol>
+      </section>
+    ))}
+  </div>
+</Base>

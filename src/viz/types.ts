@@ -45,7 +45,9 @@ export interface Spans { type: "spans"; label?: string; max: number; items: { fr
 
 /** Services, the areas they sit in, and requests moving between them. x runs from 0 to 340. */
 export interface Part { id: string; x: number; y: number; text: string; icon?: Icon; tone?: Tone; note?: string; w?: number }
-export type Icon = "user" | "server" | "db" | "bucket" | "queue" | "fn" | "lock" | "globe" | "split" | "box" | "bell" | "chart" | "brain" | "key" | "cache" | "gate";
+export type Icon = "user" | "server" | "db" | "bucket" | "queue" | "fn" | "lock" | "globe" | "split" | "box" | "bell" | "chart" | "brain" | "key" | "cache" | "gate"
+  // Only for menus and lists.
+  | "cloud" | "tree" | "array" | "chain" | "sort" | "net" | "path" | "star" | "layers" | "shield" | "wave" | "book" | "flag" | "ruler" | "sheet";
 export interface Area { x: number; y: number; w: number; h: number; text: string; tone?: Tone }
 export interface Link { a: string; b: string; tone?: Tone; text?: string; both?: boolean; dash?: boolean }
 /** A request. It slides when `at` changes to another part. */

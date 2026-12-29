@@ -3,6 +3,12 @@ const read = (k: string): string[] => { try { return JSON.parse(localStorage.get
 const write = (k: string, v: string[]) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 const flip = (k: string, id: string, on: boolean) => write(k, on ? [...new Set([...read(k), id])] : read(k).filter((x) => x !== id));
 
+// The lesson that was open last, so that the start page can lead back to it.
+const finish = document.querySelector<HTMLElement>("[data-finish]");
+if (finish) try { localStorage.setItem("last", JSON.stringify([finish.dataset.finish, document.querySelector("h1")!.textContent])); } catch {}
+const resume = document.querySelector<HTMLAnchorElement>("[data-resume]");
+if (resume) try { const [url, title] = JSON.parse(localStorage.getItem("last") ?? "[]"); if (url) (resume.href = url), (resume.querySelector("strong")!.textContent = title), (resume.hidden = false); } catch {}
+
 function paint() {
   const done = new Set(read("done")), solved = new Set(read("solved"));
   document.querySelectorAll<HTMLElement>("[data-lesson]").forEach((el) => el.classList.toggle("is-done", done.has(el.dataset.lesson!)));

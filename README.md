@@ -82,6 +82,10 @@ They mean the same thing in every picture.
 | `extra` | A second group |
 | `out` | Ruled out |
 
+### The header, the start page and the menus
+
+They're built from each course's `track.yaml`, so a new part shows up everywhere by itself. A course has a `short` name, an `icon` and a `tone` (colour). A part has an `icon`, or a `code` of two or three letters if it's about one product, such as `Pg`. The names of the icons are in `src/viz/draw.ts`. All links live in one file, `/menu`, which the header loads when a menu is opened. The pages for AWS, Azure and Google Cloud collect their service names from the `<Services>` tables in the lessons.
+
 ### Add an animation
 
 An animation is a small function in `src/viz/algos` that runs the algorithm and takes a "shot" at each step. Copy a short one, such as `binary` in `search.ts`, and change it. `src/viz/types.ts` lists everything you can draw: rows, grids, graphs, stacks, chips, time spans and systems (boxes joined by arrows).

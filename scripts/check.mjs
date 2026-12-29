@@ -27,7 +27,7 @@ for (const f of readdirSync("src/viz/algos")) {
 }
 
 const pages = readdirSync("content", { recursive: true }).filter((f) => f.endsWith(".mdx"));
-const urls = new Set(["/learn", "/blog", "/problems", "/cheatsheets"]);
+const urls = new Set(["/learn/cloud/aws", "/learn/cloud/azure", "/learn/cloud/google-cloud", "/learn", "/blog", "/problems", "/cheatsheets"]);
 for (const p of pages) {
   const parts = p.replace(".mdx", "").split("/");
   urls.add(parts[0] === "learn" ? `/learn/${parts[1]}/${parts[3].replace(/^\d+-/, "")}` : `/${parts.join("/")}`);

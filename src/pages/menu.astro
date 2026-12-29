@@ -1,0 +1,46 @@
+---
+/** Everything there is, as one list. The header loads it when a menu is opened, so that ordinary pages stay small. The search uses it too. */
+import Pic from "@/components/Pic.astro";
+import Icon from "@/components/Icon.astro";
+import { getMore, getSheets, getTracks, platforms } from "@/content";
+export const partial = true;
+const tracks = await getTracks(), more = await getMore(), sheets = await getSheets();
+---
+{tracks.map((t) => {
+  const groups = t.groups.length ? t.groups : [{ title: "", parts: t.parts }];
+  const problems = t.lessons.some((l) => l.entry.data.problems.length);
+  return (
+    <section data-course={t.id} data-name={t.short}>
+      <button type="button" class="m-course" data-fold aria-expanded="false"><Pic icon={t.icon} tone={t.tone} /><strong>{t.short}</strong><span>{t.lessons.length} lessons</span><Icon name="next" size={18} /></button>
+      <div class="m-body">
+        <ul class="m-parts">
+          <li class="m-all"><a href={t.url}>The whole course</a>{problems && <a href={`${t.url}/practice`}>Practice problems</a>}</li>
+          {t.id === "cloud" && <>
+            <li class="m-label">One platform only</li>
+            {platforms.map((p) => <li><a class="m-part" href={p.url} data-hit={p.full}><Pic code={p.code} tone={t.tone} /><span>{p.name}</span></a></li>)}
+            <li class="m-label">By topic</li>
+          </>}
+          {groups.map((g) => <>
+            {g.title && <li class="m-label">{g.title}</li>}
+            {g.parts.map((p) => (
+              <li>
+                <button type="button" class="m-part" data-part aria-expanded="false"><Pic icon={p.icon} code={p.code} /><span>{p.title.replace(/^Level \d+: /, "")}</span><small>{p.lessons.length}</small></button>
+                <div class="m-lessons">
+                  <p><a href={p.url} data-hit={p.title.replace(/^Level \d+: /, "")}>{p.title}</a></p>
+                  <p>{p.summary}</p>
+                  <ul>{p.lessons.map((l) => <li><a href={l.url}>{l.title}</a></li>)}</ul>
+                </div>
+              </li>
+            ))}
+          </>)}
+        </ul>
+      </div>
+    </section>
+  );
+})}
+<section data-course="more" data-name="More">
+  <div class="m-more">
+    {more.map((m) => <a class="m-course" href={m.href}><Pic icon={m.icon} /><strong>{m.label}</strong></a>)}
+    <ul>{sheets.map((s) => <li><a href={`/cheatsheets/${s.id}`}>{s.data.title}</a></li>)}</ul>
+  </div>
+</section>

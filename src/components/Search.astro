@@ -4,18 +4,19 @@ import Icon from "./Icon.astro";
 <dialog id="search" aria-label="Search">
   <form method="dialog"><Icon name="search" /><input type="search" placeholder="Search everything" aria-label="Search everything" autocomplete="off" /><button aria-label="Close search"><Icon name="close" /></button></form>
   <ul></ul>
-  <p>Type a topic, such as “sliding window” or “heap”.</p>
+  <p>Type a topic, such as “caching”, “S3” or “heap”.</p>
 </dialog>
 <script>
+  import { menuHits, type Hit } from "./menu.ts";
   const box = document.querySelector<HTMLDialogElement>("#search")!, input = box.querySelector("input")!, list = box.querySelector("ul")!, hint = box.querySelector("p")!;
   const start = hint.textContent!;
   let engine: any, turn = 0;
   const open = async () => {
     box.showModal();
     input.select();
+    menuHits().catch(() => {});
     const at = "/pagefind/pagefind.js";
     engine ??= await import(/* @vite-ignore */ at).catch(() => null);
-    if (!engine) hint.textContent = "Search works on the published site. Run npm run build to create it here.";
   };
   document.querySelectorAll("[data-search]").forEach((b) => b.addEventListener("click", open));
   addEventListener("keydown", (e) => {
@@ -23,27 +24,46 @@ import Icon from "./Icon.astro";
     if ((e.key === "k" && (e.metaKey || e.ctrlKey)) || (e.key === "/" && !typing)) (e.preventDefault(), open());
   });
   box.addEventListener("click", (e) => e.target === box && box.close());
+  const add = (url: string, title: string, fill: (s: HTMLElement) => void) => {
+    const li = document.createElement("li"), a = document.createElement("a"), b = document.createElement("strong"), s = document.createElement("span");
+    a.href = url;
+    b.textContent = title;
+    fill(s);
+    a.append(b, s);
+    li.append(a);
+    list.append(li);
+  };
+  const head = (text: string) => { const li = document.createElement("li"); li.className = "s-head"; li.textContent = text; list.append(li); };
+  /** Titles first: every word typed has to begin a word of the title. */
+  const byTitle = (all: Hit[], q: string) => {
+    const ws = q.toLowerCase().split(/\s+/);
+    return all.map((h) => {
+      const t = h.title.toLowerCase(), parts = t.split(/[^\p{L}\p{N}+#]+/u);
+      return { h, n: ws.every((w) => parts.some((p) => p.startsWith(w))) ? (t === q.toLowerCase() ? 3 : t.startsWith(ws[0]) ? 2 : 1) : 0 };
+    }).filter((x) => x.n).sort((a, b) => b.n - a.n || a.h.title.length - b.h.title.length).slice(0, 6).map((x) => x.h);
+  };
   input.addEventListener("input", async () => {
     const q = input.value.trim(), mine = ++turn;
-    if (!engine) return;
     if (!q) return void ((list.innerHTML = ""), (hint.textContent = start));
-    const found = await engine.search(q);
-    const top = await Promise.all(found.results.slice(0, 8).map((r: any) => r.data()));
+    const titles = byTitle(await menuHits().catch(() => []), q);
+    const found = engine ? await engine.search(q) : { results: [] };
+    const top = (await Promise.all(found.results.slice(0, 8).map((r: any) => r.data()))).map((r: any) => ({ ...r, url: r.url.replace(/\.html$/, "") })).filter((r: any) => !titles.some((t) => t.url === r.url));
     if (mine !== turn) return;
-    hint.textContent = top.length ? "" : `Nothing found for “${q}”. Try a shorter word.`;
+    hint.textContent = titles.length || top.length ? "" : `Nothing found for “${q}”. Try a shorter word.`;
     list.innerHTML = "";
-    for (const r of top) {
-      const li = document.createElement("li"), a = document.createElement("a"), b = document.createElement("strong"), s = document.createElement("span");
-      a.href = r.url.replace(/\.html$/, "");
-      b.textContent = r.meta.title;
-      s.innerHTML = r.excerpt; // Pagefind escapes the page's text and adds only <mark>.
-      a.append(b, s);
-      li.append(a);
-      list.append(li);
-    }
+    if (titles.length) head("Go to");
+    for (const t of titles) add(t.url, t.title, (s) => (s.textContent = t.where));
+    if (top.length && titles.length) head("Also mentioned in");
+    for (const r of top) add(r.url, r.meta.title, (s) => (s.innerHTML = r.excerpt)); // Pagefind escapes the page's text and adds only <mark>.
   });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") (e.preventDefault(), list.querySelector("a")?.click());
     if (e.key === "ArrowDown") (e.preventDefault(), list.querySelector("a")?.focus());
   });
+  list.addEventListener("keydown", (e) => {
+    const all = [...list.querySelectorAll("a")], i = all.indexOf(document.activeElement as HTMLAnchorElement);
+    if (e.key === "ArrowDown") (e.preventDefault(), all[Math.min(i + 1, all.length - 1)]?.focus());
+    if (e.key === "ArrowUp") (e.preventDefault(), i > 0 ? all[i - 1].focus() : input.focus());
+  });
+  list.addEventListener("click", (e) => (e.target as Element).closest("a") && box.close());
 </script>
