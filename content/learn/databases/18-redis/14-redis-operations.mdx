@@ -1,0 +1,131 @@
+---
+title: "Security and operation"
+summary: "Doors shut, rights narrow, the seven numbers to watch, upgrades without a break, and what to do in an emergency."
+needs: [redis-replication, redis-memory]
+goals: ["Create users with only the necessary rights", "Set up monitoring", "Upgrade without downtime"]
+cover: { viz: servers/triage, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Never on the internet. Not even with a password.", "One user for each program, with a pattern for its keys.", "Watch the memory, the hit rate, and the lag."]
+related: [system-design/api-security, redis-persistence, cloud/caching]
+sources: [["Security", "https://redis.io/docs/latest/operate/oss_and_stack/management/security/"], ["ACL", "https://redis.io/docs/latest/operate/oss_and_stack/management/security/acl/"], ["INFO", "https://redis.io/docs/latest/commands/info/"]]
+---
+## Security
+
+Redis was made for a network in which everybody is trusted. Open servers on the internet are found within minutes and used for attacks: with `CONFIG SET dir` and `SAVE`, files can be written on your computer.
+
+1. `bind` to the internal address, a firewall in front.
+2. **Protected mode** on (default): without a password, only the computer itself may connect.
+3. **TLS**: `tls-port 6379`, `port 0`.
+4. Users with rights:
+
+```redis
+ACL SETUSER shop on >s3cret ~shop:* +@read +@write +@connection -@dangerous
+ACL SETUSER stats on >other %R~shop:stats:* +@read
+AUTH shop s3cret
+SET shop:a 1
+SET private:a 1
+FLUSHALL
+ACL WHOAMI
+```
+```text out
+> ACL SETUSER shop on >s3cret ~shop:* +@read +@write +@connection -@dangerous
+OK
+> ACL SETUSER stats on >other %R~shop:stats:* +@read
+OK
+> AUTH shop s3cret
+OK
+> SET shop:a 1
+OK
+> SET private:a 1
+(error) NOPERM No permissions to access a key
+> FLUSHALL
+(error) NOPERM User shop has no permissions to run the 'flushall' command
+> ACL WHOAMI
+(error) NOPERM User shop has no permissions to run the 'acl|whoami' command
+```
+
+| | |
+|---|---|
+| `on`, `>password` | Active, with this password |
+| `~shop:*` | Only keys that begin like that. `%R~` for reading only |
+| `&room:*` | Only these Pub/Sub channels |
+| `+@read`, `-@dangerous`, `+get` | Groups of commands, or single ones |
+
+`ACL CAT` shows the groups, `ACL LOG` who was refused. Switch off the user `default`, or give it a long password: Redis is so quick that somebody can try a million passwords a second.
+
+And never build commands or [scripts](/learn/databases/redis-atomic) from text that comes from outside. With a driver that sends the parts separately, an attack like in SQL isn't possible, but a **key** built from user input can hit something it shouldn't.
+
+## What to watch
+
+<Viz name="servers/triage" />
+
+| Number (`INFO`) | Worrying |
+|---|---|
+| `used_memory` / `maxmemory` | Over 90% with data that mustn't go |
+| `evicted_keys` | Rising, if it isn't a pure cache |
+| Hit rate from `keyspace_hits`, `keyspace_misses` | Suddenly lower |
+| `connected_clients`, `rejected_connections` | Rising without end: somebody isn't closing |
+| `master_link_status`, difference of the offsets | `down`, or growing |
+| `rdb_last_bgsave_status`, `aof_last_write_status` | Not `ok` |
+| `instantaneous_ops_per_sec`, processor | One core at 80% is the limit |
+| `mem_fragmentation_ratio` | Over 1.5, or below 1 |
+
+`redis_exporter` brings them to Prometheus. The most useful alarm: **the hit rate of the cache**. If it falls, the database gets more in a moment.
+
+## Settings for a real system
+
+```text
+maxmemory 6gb
+maxmemory-policy allkeys-lfu          # or noeviction, if it's data
+timeout 300                           # close idle connections
+tcp-keepalive 60
+appendonly yes                        # if it's data
+repl-backlog-size 256mb
+latency-monitor-threshold 100
+```
+
+On Linux: `vm.overcommit_memory = 1`, huge pages off, `net.core.somaxconn` up.
+
+## Upgrading without a break
+
+1. A new replica with the new version, wait until it's in sync.
+2. Hand over: `SENTINEL FAILOVER shop`, in a cluster `CLUSTER FAILOVER` on the replica. That's a planned change. Nothing is lost.
+3. Replace the old one.
+
+A newer replica can follow an older primary, but not the other way round. So replicas first. And read the notes: with 8.0 the rights groups changed, with 8.12 the [internal port of a cluster](/learn/databases/redis-cluster).
+
+**From Redis to Valkey**: up to 7.2, simply swap the program, the files fit. From 7.4 on they don't. Then copy through a tool such as RIOT or `valkey-cli --cluster import`, or for a cache: start empty.
+
+## What to do if…
+
+| | First | Then |
+|---|---|---|
+| `OOM command not allowed` | `--memkeys`: what's so large? | Expiry, a rule for throwing out, more memory |
+| `MISCONF … RDB snapshots` | Disk full? Rights? | Free it, `BGSAVE` |
+| `max number of clients reached` | `CLIENT LIST`: from where? | Pool in the program, `timeout` |
+| `BUSY … running a script` | `SCRIPT KILL` | Shorten the script |
+| `READONLY You can't write against a read only replica` | The primary has changed | Ask Sentinel for the address |
+| `LOADING` | It's reading its file after the start | Wait |
+| `NOAUTH`, `NOPERM` | Password, rights | `ACL LOG` |
+| Someone ran `FLUSHALL` | AOF on? **Stop** Redis, take the last line out of the log, start | Otherwise the last snapshot |
+| Cache empty, database groans | Let only part of the traffic through | Fill it slowly beforehand |
+
+## In the cloud
+
+Convenient, but look closely: which version, is persistence included, how long does a failover take, does the endpoint for reading follow, what does traffic between zones cost? AWS and Google recommend Valkey, which is also cheaper there. Azure has its own offer with Redis.
+
+## Interview questions
+
+<Check q="How do you secure Redis?">
+Reachable only internally, TLS, users with ACL that see only their keys and only the commands they need, dangerous ones like `CONFIG`, `FLUSHALL` and `KEYS` taken away. And updates.
+</Check>
+<Check q="Which number tells you the most about a cache?">
+The hit rate. If it falls from 95 to 90%, the database gets **twice** as many requests.
+</Check>
+
+## Try it yourself
+
+1. Create a user that can only read `stats:*`, and try to write with it.
+2. What's the hit rate and the largest key of your server?
+3. Write down what happens in your system if Redis is gone for ten minutes.

@@ -1,0 +1,154 @@
+---
+title: "Project: the ticket sale"
+summary: "10,000 people want 100 tickets in the same second. Waiting room, stock, reservation and payment, in 60 lines, tested with 500 people."
+needs: [redis-atomic, redis-patterns, redis-streams]
+goals: ["Put several types together into a solution", "Never sell too many", "Give back what isn't paid"]
+cover: { viz: servers/race, step: 3 }
+tested: ["Redis 8.12.2", "redis-py 8.2"]
+checked: 2026-12-30
+takeaways: ["Redis decides quickly who gets one. The database notes who paid.", "Every reservation has an end.", "Test it with many at the same time, not one after the other."]
+related: [system-design/ticket-booking, cloud/ticket-sale, redis-atomic]
+sources: [["Redis documentation", "https://redis.io/docs/latest/"], ["Sorted sets", "https://redis.io/docs/latest/develop/data-types/sorted-sets/"]]
+---
+**The task.** 100 tickets go on sale at ten o'clock. Nobody may get more than two. Whoever reserves has ten minutes to pay, then the ticket goes back. And never may the 101st be sold.
+
+<Viz name="servers/race" />
+
+## The design
+
+| What | Key | Type |
+|---|---|---|
+| Free tickets | `show:7:free` | Set with the numbers of the seats |
+| Reservations with an end | `show:7:held` | Sorted set, number = end |
+| Whose seat is it? | `show:7:owner` | Hash seat → person |
+| How many does a person have? | `show:7:count` | Hash person → number |
+| Sold, for the database | `show:7:sold` | Stream |
+
+In a cluster, `{show:7}:free`, so that all are in one slot and a script can use them.
+
+## Reserve
+
+Check, take, note: three keys, one decision. So a script:
+
+```py
+reserve = r.register_script("""
+-- KEYS free held owner count   ARGV person end max
+if tonumber(redis.call('HGET', KEYS[4], ARGV[1]) or 0) >= tonumber(ARGV[3]) then return {'too many'} end
+local seat = redis.call('SPOP', KEYS[1])
+if not seat then return {'sold out'} end
+redis.call('ZADD', KEYS[2], ARGV[2], seat)
+redis.call('HSET', KEYS[3], seat, ARGV[1])
+redis.call('HINCRBY', KEYS[4], ARGV[1], 1)
+return {'ok', seat}
+""")
+```
+
+`SPOP` takes one out by chance. If somebody wants a certain seat: `SREM`, and look whether 1 comes back.
+
+## Pay
+
+```py
+pay = r.register_script("""
+-- KEYS held owner sold   ARGV person seat
+if redis.call('HGET', KEYS[2], ARGV[2]) ~= ARGV[1] then return 'not yours' end
+if redis.call('ZREM', KEYS[1], ARGV[2]) == 0 then return 'already paid' end
+redis.call('XADD', KEYS[3], '*', 'seat', ARGV[2], 'person', ARGV[1])
+return 'ok'
+""")
+```
+
+`ZREM` returns 1 only once. So a second click changes nothing. The stream is read by a worker that writes to PostgreSQL. The truth about money is **there**, not here.
+
+## Give back
+
+```py
+give_back = r.register_script("""
+-- KEYS free held owner count   ARGV now
+local late = redis.call('ZRANGE', KEYS[2], '-inf', ARGV[1], 'BYSCORE', 'LIMIT', 0, 100)
+for _, seat in ipairs(late) do
+  local who = redis.call('HGET', KEYS[3], seat)
+  redis.call('ZREM', KEYS[2], seat); redis.call('HDEL', KEYS[3], seat)
+  redis.call('HINCRBY', KEYS[4], who, -1); redis.call('SADD', KEYS[1], seat)
+end
+return #late
+""")
+```
+
+Runs every second. An expiry on keys (`EXPIRE`) wouldn't do: when a key disappears, nobody puts the seat back.
+
+## Tried out
+
+```py
+K = lambda *names: [f"show:7:{n}" for n in names]
+
+def visitor(i):
+    person = f"p{i % 400}"                                   # 400 people, some of them try twice
+    got = reserve(keys=K("free", "held", "owner", "count"), args=[person, time.time() + 600, 2])
+    if got[0] == "ok" and i % 3:                             # a third doesn't pay
+        pay(keys=K("held", "owner", "sold"), args=[person, got[1]])
+        pay(keys=K("held", "owner", "sold"), args=[person, got[1]])      # clicks twice
+    return got[0]
+```
+
+500 visitors in 50 threads, 100 seats:
+
+```text
+got one 100, sold out 400, too many 0
+sold 65 + held 35 + free 0 = 100
+seats sold twice: 0
+```
+
+Not one too many, no matter in which order. Then ten minutes later (we moved the clock instead of waiting):
+
+```text
+given back 35
+sold 65 + held 0 + free 35 = 100
+```
+
+The seats that weren't paid for are free again. Free, held and sold always add up to 100. That's the test you should have running in the background, also in the real system.
+
+## And 10,000 at the same moment?
+
+A script like this takes a few hundredths of a millisecond. So one Redis manages tens of thousands a second. What gets into trouble earlier are your web servers. So put a **waiting room** in front:
+
+```redis
+ZADD {show:7}:queue NX 1000 p1 1001 p2 1002 p3
+ZRANK {show:7}:queue p3
+ZPOPMIN {show:7}:queue 2
+```
+```text out
+> ZADD {show:7}:queue NX 1000 p1 1001 p2 1002 p3
+(integer) 3
+> ZRANK {show:7}:queue p3
+(integer) 2
+> ZPOPMIN {show:7}:queue 2
+1) "p1"
+2) "1000"
+3) "p2"
+4) "1001"
+```
+
+The number is the time of arrival, `ZRANK` says "there are 2 people in front of you", and every second as many are let in as the rest can stand. More in [Ticket booking](/learn/system-design/ticket-booking).
+
+## What's missing for real life
+
+- [x] Never too many, no double payment, giving back
+- [ ] Persistence with `everysec` and a [replica](/learn/databases/redis-replication). What if the last second is lost? Compare with the database when starting
+- [ ] Who's a person? One per account, not per browser
+- [ ] The worker for the stream, repeatable with a unique key on the seat
+- [ ] A test in which Redis dies in the middle of the sale
+
+## Interview questions
+
+<Check q="Why not simply DECR for the number of tickets?">
+For tickets without seats that's a good solution: below zero means sold out, and `INCR` gives it back. As soon as there are seats, limits per person and reservations with an end, several things have to change together.
+</Check>
+<Check q="Is the sale safe if Redis crashes?">
+No too many are sold as long as the database has a unique key on the seat. Redis is the quick doorman, the database the notary. After a crash, the free seats are computed anew from the database.
+</Check>
+
+## Try it yourself
+
+1. Add "I want seat 17".
+2. Extend a reservation by two minutes, but only once.
+3. What changes if the show has 50,000 seats in blocks with different prices?

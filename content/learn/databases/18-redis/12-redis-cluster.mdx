@@ -1,0 +1,125 @@
+---
+title: "Redis Cluster"
+summary: "Data over several servers: 16,384 slots, MOVED, curly brackets. With a test in which a replica took over, and one in which it wasn't allowed to."
+needs: [redis-replication]
+goals: ["Find out which server a key belongs to", "Keep things that belong together together", "Set up a cluster and take one server away"]
+cover: { viz: keyvalue/slots, step: 1 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["CRC16 of the key, modulo 16,384. Only what's in `{}` counts.", "Several keys in one command: only within one slot.", "One very busy key isn't spread by a cluster."]
+related: [system-design/consistent-hashing, system-design/hot-partitions, system-design/sharding, redis-replication]
+sources: [["Scale with Redis Cluster", "https://redis.io/docs/latest/operate/oss_and_stack/management/scaling/"], ["Cluster specification", "https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/"]]
+---
+<Viz name="keyvalue/slots" />
+
+## Set up
+
+Three primaries, each with a replica: six servers at least.
+
+```bash
+for p in 7001 7002 7003 7004 7005 7006; do
+  redis-server --port $p --cluster-enabled yes --cluster-node-timeout 5000 --daemonize yes --dir /data/$p
+done
+redis-cli --cluster create db1:7001 db2:7002 db3:7003 db1:7004 db2:7005 db3:7006 --cluster-replicas 1
+redis-cli --cluster check db1:7001
+```
+
+The servers talk to each other through a **second port** (10,000 higher), so 17001 has to be open between them, and only between them.
+
+<Note title="New in 8.12: it doesn't start?">
+`cluster-bus-port-protected-mode is enabled but tls-cluster is disabled`. This internal port has no password: whoever reaches it can join the cluster. So 8.12 refuses to start until you either switch on TLS for it (`tls-cluster yes`), or confirm that only your own servers can reach it (`cluster-bus-port-protected-mode no`). The first is better. For the second you need a firewall.
+</Note>
+
+## Asking in the wrong place
+
+On our test cluster, always asked at the first server:
+
+```text
+SET user:1 x       MOVED 10778 127.0.0.1:7002
+SET user:2 x       MOVED 6777 127.0.0.1:7002
+SET user:3 x       OK
+MSET a 1 b 2       CROSSSLOT Keys in request don't hash to the same slot
+```
+
+`redis-cli -c` follows by itself, and so do the cluster versions of the drivers. An ordinary client doesn't:
+
+```py
+from redis.cluster import RedisCluster
+r = RedisCluster(host="db1", port=7001)
+```
+
+## Together or apart
+
+`MGET`, `MULTI`, `SINTER` and scripts need all their keys in the same slot. So write what belongs together in curly brackets:
+
+```text
+{user:1}:profile     slot 10778
+{user:1}:cart        slot 10778
+user:1               slot 10778
+```
+
+<Note kind="trap" title="Too much of a good thing">
+`{shop}:user:1`, `{shop}:user:2`, … puts **everything** into one slot, and the cluster is one server again. The brackets go around what's different: the user, the order, the room.
+</Note>
+
+## One dies
+
+`cluster-node-timeout 3000`, and we kill the primary that has `user:2`:
+
+```text
+1–4 s   no connection
+5 s     the value is there again, from the replica
+```
+
+An earlier attempt went differently. Right after setting up, before the replica had finished its **first copy**, we did the same:
+
+```text
+1–4 s   no connection
+5–9 s   CLUSTERDOWN The cluster is down
+```
+
+It wasn't allowed to take over, since it had nothing. And the rest of the cluster stopped too, although two thirds of the slots were fine. That's the default: `cluster-require-full-coverage yes`. For a cache, `no` is better.
+
+Two lessons: after building or replacing a server, wait for `master_link_status:up`. And put primary and replica **never on the same machine**.
+
+## Growing
+
+```bash
+redis-cli --cluster add-node db4:7007 db1:7001
+redis-cli --cluster reshard db1:7001          # move slots over
+redis-cli --cluster rebalance db1:7001 --cluster-use-empty-masters
+```
+
+While running. Since 8.4 a slot is moved as a whole (`CLUSTER MIGRATION`), before that key by key, and a client may get `ASK` in between: *just this once, ask over there*.
+
+## What a cluster doesn't solve
+
+- **One very busy key** is in one slot, so on one server. Ten servers don't help. Spread it yourself: `views:12:0` to `views:12:9`, and add up when reading. Or keep it in the program's memory for a second.
+
+<Viz name="stores/hotKeys" />
+
+- **One very large key**: the same.
+- **Losses**: copying is [asynchronous](/learn/databases/redis-replication), here too.
+- **Pub/Sub** goes to all servers. Use `SSUBSCRIBE`.
+
+## Do you need it?
+
+Up to about 50 GB and 100,000 commands a second, one server with a replica is simpler. A cluster is for more data or more writes. For more **reading**, replicas are enough.
+
+## Interview questions
+
+<Check q="Why 16,384 slots and not consistent hashing?">
+Slots are a fixed table in between: key to slot is always the same, slot to server can change. So single slots can be moved on purpose, and the table is small enough (2 KB) to be sent along with every heartbeat.
+</Check>
+<Check q="What does MOVED mean, what ASK?">
+`MOVED`: this slot now belongs there, remember that. `ASK`: the slot is just moving, ask there for this one command, but don't change your table.
+</Check>
+<Check q="How do you use MULTI in a cluster?">
+Only over keys in one slot. So put the common part in curly brackets: `{order:7}:items` and `{order:7}:total`.
+</Check>
+
+## Try it yourself
+
+1. `CLUSTER KEYSLOT` for five of your keys. Do the ones that belong together match?
+2. Set up a cluster on your computer, and take one primary away.
+3. Which of your commands use several keys?

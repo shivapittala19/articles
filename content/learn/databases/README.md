@@ -156,6 +156,33 @@ The best-known document database. Flexible documents, a powerful pipeline for qu
 - [Project: a shop with reviews](17-mongodb/22-mongodb-project.mdx)
 - [MongoDB: interview preparation](17-mongodb/23-mongodb-interview.mdx)
 
+## Key-value databases
+
+A name, a value, and an answer in a fraction of a millisecond.
+
+### [Redis](18-redis/README.md)
+
+Data structures in memory, shared by all your servers. Cache, counter, queue, lock and leaderboard.
+
+- [Redis](18-redis/01-redis.mdx)
+- [Setting up Redis, and keys](18-redis/02-redis-setup.mdx)
+- [Strings and hashes](18-redis/03-redis-types.mdx)
+- [Lists, sets and sorted sets](18-redis/04-redis-collections.mdx)
+- [Pub/Sub and streams](18-redis/05-redis-streams.mdx)
+- [Bitmaps, HyperLogLog, places, vectors and arrays](18-redis/06-redis-more-types.mdx)
+- [All or nothing: MULTI, WATCH and scripts](18-redis/07-redis-atomic.mdx)
+- [Patterns: cache, lock, limit, session](18-redis/08-redis-patterns.mdx)
+- [Memory: small, full, and thrown out](18-redis/09-redis-memory.mdx)
+- [Persistence: what survives a restart](18-redis/10-redis-persistence.mdx)
+- [Replicas and Sentinel](18-redis/11-redis-replication.mdx)
+- [Redis Cluster](18-redis/12-redis-cluster.mdx)
+- [Making Redis fast, and keeping it fast](18-redis/13-redis-performance.mdx)
+- [Security and operation](18-redis/14-redis-operations.mdx)
+- [Redis in your program](18-redis/15-redis-apps.mdx)
+- [Redis: all commands](18-redis/16-redis-commands.mdx)
+- [Project: the ticket sale](18-redis/17-redis-project.mdx)
+- [Redis: interview preparation](18-redis/18-redis-interview.mdx)
+
 ## Graph databases
 
 When the connections matter more than the things.
@@ -203,8 +230,8 @@ The best-known graph database and its language Cypher, from the first pattern to
 | 2 | Fundamentals, design, inside the engine | Done |
 | 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
 | 4 | NoSQL: graph databases and Neo4j | Done |
-| 4 | NoSQL: MongoDB | Done |
-| 4 | NoSQL: Redis, Cassandra, DynamoDB, CouchDB, Firestore | Next |
+| 4 | NoSQL: MongoDB, Redis | Done |
+| 4 | NoSQL: Cassandra, DynamoDB, CouchDB, Firestore | Next |
 | 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
 | 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
 | 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |

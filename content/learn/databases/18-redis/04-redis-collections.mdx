@@ -1,0 +1,206 @@
+---
+title: "Lists, sets and sorted sets"
+summary: "Queues, likes, leaderboards, and everything that's due at some time. With what each command costs."
+needs: [redis-types]
+goals: ["Build a leaderboard", "Choose between list, set and sorted set", "Know which commands get slow"]
+cover: { viz: keyvalue/shapes, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["List: order of arrival. Set: is it in there? Sorted set: who's first?", "A sorted set with the time as its number solves surprisingly many problems.", "At the ends quick, everything at once slow."]
+related: [redis-streams, redis-patterns, dsa/heaps]
+sources: [["Lists", "https://redis.io/docs/latest/develop/data-types/lists/"], ["Sets", "https://redis.io/docs/latest/develop/data-types/sets/"], ["Sorted sets", "https://redis.io/docs/latest/develop/data-types/sorted-sets/"], ["More room for your data in Redis 8.12", "https://redis.io/blog/more-room-for-your-data-and-simpler-application-workflows-in-redis-812/"]]
+---
+Choose what you want to see:
+
+<Viz name="keyvalue/shapes" />
+
+## Lists
+
+```redis
+RPUSH jobs "mail 1" "mail 2" "mail 3"
+LPOP jobs
+LRANGE jobs 0 -1
+LPUSH seen:7 coffee cup lamp tea
+LTRIM seen:7 0 2
+LRANGE seen:7 0 -1
+```
+```text out
+> RPUSH jobs "mail 1" "mail 2" "mail 3"
+(integer) 3
+> LPOP jobs
+"mail 1"
+> LRANGE jobs 0 -1
+1) "mail 2"
+2) "mail 3"
+> LPUSH seen:7 coffee cup lamp tea
+(integer) 4
+> LTRIM seen:7 0 2
+OK
+> LRANGE seen:7 0 -1
+1) "tea"
+2) "lamp"
+3) "cup"
+```
+
+`LPUSH` and `LTRIM` together: "the last three things looked at". `-1` is the last element.
+
+As a **queue**: one side puts in (`RPUSH`), the other takes out. `BLPOP jobs 5` waits up to 5 seconds for something, instead of asking again and again. But if the worker dies after taking, the job is gone. `LMOVE jobs working LEFT RIGHT` puts it into a second list in the same step, and for real queues there are [streams](/learn/databases/redis-streams).
+
+`LINDEX` and `LINSERT` in the middle of a long list are slow: it has to be walked through.
+
+## Sets
+
+```redis
+SADD likes:12 asha ravi sara
+SADD likes:12 asha
+SISMEMBER likes:12 ravi
+SCARD likes:12
+SADD likes:13 sara john ravi
+SINTER likes:12 likes:13
+SDIFF likes:12 likes:13
+```
+```text out
+> SADD likes:12 asha ravi sara
+(integer) 3
+> SADD likes:12 asha
+(integer) 0
+> SISMEMBER likes:12 ravi
+(integer) 1
+> SCARD likes:12
+(integer) 3
+> SADD likes:13 sara john ravi
+(integer) 3
+> SINTER likes:12 likes:13
+1) "ravi"
+2) "sara"
+> SDIFF likes:12 likes:13
+1) "asha"
+```
+
+Who likes both? `SINTER`. Both together: `SUNION`. How many in common, stopping at 10: `SINTERCARD 2 a b LIMIT 10`. By chance: `SRANDMEMBER`, or `SPOP` to draw the winner and take them out.
+
+Since 8.12, single members can expire. "Who's online?" becomes simple:
+
+```redis
+SADD online asha ravi
+SPEXPIRE online 200 MEMBERS 1 asha
+SCARD online
+~300
+SMEMBERS online
+```
+```text out
+> SADD online asha ravi
+(integer) 2
+> SPEXPIRE online 200 MEMBERS 1 asha
+1) (integer) 1
+> SCARD online
+(integer) 2
+> SMEMBERS online
+1) "ravi"
+```
+
+Older versions and Valkey do it with a sorted set, as below.
+
+## Sorted sets
+
+Every member has a **number**, and it's always sorted by it.
+
+```redis
+ZADD scores 90 ravi 70 asha 65 sara 65 john
+ZINCRBY scores 30 asha
+ZRANGE scores 0 2 REV WITHSCORES
+ZREVRANK scores ravi
+ZSCORE scores sara
+ZCOUNT scores 60 80
+```
+```text out
+> ZADD scores 90 ravi 70 asha 65 sara 65 john
+(integer) 4
+> ZINCRBY scores 30 asha
+"100"
+> ZRANGE scores 0 2 REV WITHSCORES
+1) "asha"
+2) "100"
+3) "ravi"
+4) "90"
+5) "sara"
+6) "65"
+> ZREVRANK scores ravi
+(integer) 1
+> ZSCORE scores sara
+"65"
+> ZCOUNT scores 60 80
+(integer) 2
+```
+
+`ZREVRANK` says 1: second place, since counting starts at 0. With equal numbers, it's sorted by name.
+
+| | |
+|---|---|
+| `ZRANGE key 0 9 REV` | The best ten |
+| `ZRANGE key 60 80 BYSCORE LIMIT 0 10` | By number |
+| `ZRANGE key [a [b BYLEX` | By name, if all have the same number |
+| `ZPOPMIN`, `BZPOPMIN` | Take out the smallest, wait for it |
+| `ZADD key GT 95 ravi` | Only if it's higher: high score |
+| `ZUNION 2 mon tue AGGREGATE SUM` | Weekly results from daily ones |
+| `ZMOVEMEMBER a b MEMBERS 1 x` | Move into another one (since 8.12) |
+
+### The number is a time
+
+That's the trick behind half of all Redis solutions:
+
+```redis
+ZADD due 1000 "mail 1" 2000 "mail 2" 5000 "mail 3"
+ZRANGE due -inf 2500 BYSCORE
+ZREMRANGEBYSCORE due -inf 2500
+```
+```text out
+> ZADD due 1000 "mail 1" 2000 "mail 2" 5000 "mail 3"
+(integer) 3
+> ZRANGE due -inf 2500 BYSCORE
+1) "mail 1"
+2) "mail 2"
+> ZREMRANGEBYSCORE due -inf 2500
+(integer) 2
+```
+
+- **Do later**: number = when it's due. A worker asks every second for everything up to now.
+- **Who's online**: number = last seen. Older than a minute: throw away.
+- **At most 5 a minute**: number = time of the request. [Sliding window](/learn/databases/redis-patterns).
+- **Newest first**: number = time of the message.
+
+The number is a floating-point one: whole numbers are exact up to 2⁵³. Milliseconds are fine.
+
+## What does it cost?
+
+| Quick, whatever the size | Grows with the size | |
+|---|---|---|
+| `LPUSH`, `LPOP`, `SADD`, `SISMEMBER`, `HGET` | | |
+| `ZADD`, `ZRANK`, `ZRANGE … 0 9` | Hardly: with the logarithm | A million: 20 steps |
+| | `SMEMBERS`, `LRANGE 0 -1`, `HGETALL`, `ZRANGE 0 -1` | **Everything**. Better `SSCAN`, `ZSCAN` |
+| | `SINTER` | With the smallest set |
+| | `LINDEX`, `LREM`, `LINSERT` | In the middle of a list |
+
+With 500,000 members, the best ten took 0.6 milliseconds in our test, including the way there and back.
+
+<Note title="No more skip list">
+Books and interviews say that a sorted set is a skip list. Up to 8.10 that's right, and in Valkey it still is. **Redis 8.12** uses a tightly packed B+ tree instead. `OBJECT ENCODING` answers `btree`. It needs less memory, and nothing changes for you.
+</Note>
+
+## Interview questions
+
+<Check q="How do you build a leaderboard for ten million players?">
+One sorted set. `ZADD … GT` for new results, `ZRANGE 0 9 REV` for the best ten, `ZREVRANK` for your own place. All in logarithmic time. For days and weeks one set each, with an expiry.
+</Check>
+<Check q="List or stream as a queue?">
+A list is enough if a lost job is no drama. A stream remembers what was handed out and not confirmed, and several groups can read the same thing.
+</Check>
+<Check q="What's the danger of SMEMBERS?">
+It returns everything in one go. With large sets it blocks the only thread and fills the network. `SSCAN` goes step by step.
+</Check>
+
+## Try it yourself
+
+1. A leaderboard with three players. Who's in second place after `ZINCRBY`?
+2. "Reminders": put in three, fetch all that are due.
+3. Two people: which friends do they have in common, and whom could you suggest to the first?

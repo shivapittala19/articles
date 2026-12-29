@@ -1,0 +1,152 @@
+---
+title: "Redis: interview preparation"
+summary: "Thirty questions with short answers, small tasks with commands, and design questions in which Redis is part of the solution."
+needs: [redis, redis-patterns, redis-replication]
+goals: ["Answer the usual questions in your own words", "Choose the right type quickly", "Name the limits as well"]
+cover: { viz: keyvalue/slots, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Name the type, the command and the key.", "Then say what happens if Redis fails."]
+related: [postgresql-interview, mongodb-interview, redis-commands]
+sources: [["Redis University", "https://university.redis.io/"], ["Redis documentation", "https://redis.io/docs/latest/"]]
+---
+Cover the answer, say yours aloud, compare.
+
+## The basics
+
+<Check q="Which types are there?">String, hash, list, set, sorted set, stream. Plus bitmaps, HyperLogLog, places, vectors, arrays, and in the large package JSON, search, time series and Bloom filters.</Check>
+<Check q="Why is Redis quick?">Memory, simple commands, one thread without locks.</Check>
+<Check q="What does TTL answer?">Seconds left. −1: no expiry. −2: not there.</Check>
+<Check q="What happens to the expiry with SET?">It's gone, unless you write `KEEPTTL` or a new one.</Check>
+<Check q="DEL or UNLINK?">`UNLINK` frees the memory in the background.</Check>
+<Check q="How large may a value be?">512 MB. Good ones are below 100 KB.</Check>
+<Check q="What does SET NX EX do?">Sets only if it isn't there, with an expiry, in one step. The basis of a lock.</Check>
+
+## For daily work
+
+<Check q="How do you invalidate a cache?">Delete when something changes, with an expiry as a safety net.</Check>
+<Check q="What's a cache stampede?">A popular entry expires, and all compute it at once. Lock, compute early, or serve the old one.</Check>
+<Check q="Why a random part in the expiry?">So that not everything expires in the same second.</Check>
+<Check q="Which commands are dangerous?">`KEYS`, `SMEMBERS` and `HGETALL` with large ones, long scripts, `FLUSHALL`.</Check>
+<Check q="What does a pipeline save?">Trips. The commands stay the same, and others may get in between.</Check>
+<Check q="Is there a rollback after MULTI?">No.</Check>
+<Check q="What's WATCH for?">`EXEC` does nothing if a watched key was changed.</Check>
+<Check q="List, Pub/Sub or stream?">Simple queue. Shouting. A log with groups and confirmation.</Check>
+<Check q="What does maxmemory-policy do?">Says what's thrown out when it's full. Default: nothing, writes fail.</Check>
+<Check q="LRU or LFU?">Longest unused, or least often used.</Check>
+
+## For experts
+
+<Check q="RDB or AOF?">Snapshot: small, but with a gap. Log: at most about a second lost.</Check>
+<Check q="Why does Redis need spare memory for a snapshot?">Copy-on-write after `fork()`: changed pages exist twice.</Check>
+<Check q="Can confirmed writes be lost?">Yes, copying comes after the answer.</Check>
+<Check q="What does WAIT do?">Waits until so many replicas have it. Less likely to be lost, no guarantee.</Check>
+<Check q="What does Sentinel do?">Watch, agree, make a replica the primary, tell the programs where.</Check>
+<Check q="How does a cluster find the server?">CRC16 of the key modulo 16,384, slots are assigned to servers.</Check>
+<Check q="What are the curly brackets for?">Only what's inside counts for the slot. So related keys lie together.</Check>
+<Check q="Does a cluster help with a hot key?">No. It's on one server. Several copies, or a cache in the program.</Check>
+<Check q="Is a Redis lock safe?">Safe enough to save double work. Not after pauses or a failover. For correctness, the target has to check a rising number.</Check>
+<Check q="How is a sorted set stored?">Small: tightly packed. Large: a skip list plus a hash table, since Redis 8.12 a B+ tree.</Check>
+<Check q="What's in a listpack?">Everything in a row without pointers. For small hashes, sets, lists and sorted sets.</Check>
+<Check q="Redis or Valkey?">Same roots, same basic commands. Valkey is BSD-licensed and recommended by AWS and Google. Redis has more types built in, under AGPL or its own licences.</Check>
+
+The question about the cluster comes nearly always. Here's the answer as a picture:
+
+<Viz name="keyvalue/slots" />
+
+## Write it
+
+**1. The three best, with points, from a running game.**
+
+```redis
+ZADD game 10 ann 30 bob 20 cem 25 dia
+ZINCRBY game 15 ann
+ZRANGE game 0 2 REV WITHSCORES
+```
+```text out
+> ZADD game 10 ann 30 bob 20 cem 25 dia
+(integer) 4
+> ZINCRBY game 15 ann
+"25"
+> ZRANGE game 0 2 REV WITHSCORES
+1) "bob"
+2) "30"
+3) "dia"
+4) "25"
+5) "ann"
+6) "25"
+```
+
+**2. A one-time code that works exactly once.**
+
+```redis
+SET code:9921 asha EX 600
+GETDEL code:9921
+GETDEL code:9921
+```
+```text out
+> SET code:9921 asha EX 600
+OK
+> GETDEL code:9921
+"asha"
+> GETDEL code:9921
+(nil)
+```
+
+**3. Who likes both posts, but hasn't seen the third?**
+
+```redis
+SADD l1 a b c d
+SADD l2 b c d e
+SADD s3 c
+SINTERSTORE tmp l1 l2
+SDIFF tmp s3
+```
+```text out keep
+> SADD l1 a b c d
+(integer) 4
+> SADD l2 b c d e
+(integer) 4
+> SADD s3 c
+(integer) 1
+> SINTERSTORE tmp l1 l2
+(integer) 3
+> SDIFF tmp s3
+1) "d"
+2) "b"
+```
+
+**4. Take a job so that it isn't lost.**
+
+```redis
+RPUSH todo job1 job2
+LMOVE todo doing LEFT RIGHT
+LRANGE doing 0 -1
+LREM doing 1 job1
+```
+```text out
+> RPUSH todo job1 job2
+(integer) 2
+> LMOVE todo doing LEFT RIGHT
+"job1"
+> LRANGE doing 0 -1
+1) "job1"
+> LREM doing 1 job1
+(integer) 1
+```
+
+## Design questions
+
+**"Who's online?", for a million people.** Sorted set `online`, number = last sign of life, `ZADD` every 30 seconds. Online: `ZCOUNT online now-60 +inf`. Tidy up with `ZREMRANGEBYSCORE`. If the names of friends are needed: `ZMSCORE online ravi sara …`.
+
+**Limit for an API with ten servers.** One counter in Redis for all, `INCREX` per key and minute. If Redis fails: a rough limit in each server. To save trips: each server fetches 50 permits at once.
+
+**News feed.** For each person a list or a sorted set with the numbers of the latest 500 posts, `ZADD` on posting for all followers. For stars with millions of followers not: their posts are mixed in when reading. The posts themselves are in the database, and the most frequent ones in a cache.
+
+**"We want to use Redis as our main database."** How much data, does it fit into memory, at what price? What if the last second is missing? How do you ask questions that you don't know yet? For most cases the better answer is: PostgreSQL as the truth, Redis next to it.
+
+## Try it yourself
+
+1. The four tasks again tomorrow, without looking.
+2. Explain to someone why a lock with Redis isn't a guarantee.
+3. For your last project: which three things would you give to Redis, and which not?

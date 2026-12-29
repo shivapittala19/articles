@@ -54,5 +54,5 @@ export default defineConfig({
   build: { format: "file" },
   integrations: [mdx(), sitemap({ filter: (url) => !url.endsWith("/menu") })],
   vite: { plugins: [cards, mermaid] },
-  markdown: { shikiConfig: { theme: "css-variables", transformers: [results] } },
+  markdown: { shikiConfig: { theme: "css-variables", langAlias: { redis: "shellscript" }, transformers: [results] } },
 });

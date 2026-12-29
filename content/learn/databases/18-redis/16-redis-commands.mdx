@@ -1,0 +1,140 @@
+---
+title: "Redis: all commands"
+summary: "A reference by type, with cost and version, so that you find the right command, or learn that there's one."
+needs: [redis-setup]
+goals: ["Find the right command", "Know from which version it's available"]
+cover: { viz: keyvalue/shapes, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Before you write a script: look here.", "`COMMAND DOCS name` explains each one on the server itself."]
+related: [redis-types, redis-collections, redis-atomic]
+sources: [["Commands", "https://redis.io/docs/latest/commands/"], ["Valkey commands", "https://valkey.io/commands/"]]
+---
+One page to print: the [cheatsheet](/cheatsheets/redis). In brackets: the version since when, if it's newer than 7.0. N is the number of elements.
+
+<Viz name="keyvalue/shapes" />
+
+Our server knows this many:
+
+```redis
+COMMAND COUNT
+```
+```text out
+(integer) 316
+```
+
+## Keys
+
+| | |
+|---|---|
+| `EXISTS`, `TYPE`, `DEL`, `UNLINK` | |
+| `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `TTL`, `PTTL`, `EXPIRETIME`, `PERSIST` | Expiry |
+| `SCAN cursor MATCH p COUNT n TYPE t` | Go through |
+| `RENAME`, `COPY`, `TOUCH`, `RANDOMKEY` | |
+| `OBJECT ENCODING`, `OBJECT FREQ`, `OBJECT IDLETIME` | What's inside |
+| `DUMP`, `RESTORE` | Take a value along to another server |
+| `BLESS SET`, `BLESS CLEAR` (8.12) | Protect from being thrown out |
+
+## Strings
+
+| | |
+|---|---|
+| `SET key value [NX \| XX \| IFEQ v] [GET] [EX s \| PX ms \| EXAT t \| KEEPTTL]` | |
+| `GET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX` | |
+| `MSETEX n k v … EX s` (8.4) | Several with an expiry |
+| `INCR`, `DECR`, `INCRBY`, `INCRBYFLOAT` | |
+| `INCREX key [BYINT n] [LBOUND] [UBOUND] [EX s] [ENX]` (8.8) | With limits and expiry |
+| `APPEND`, `GETRANGE`, `SETRANGE`, `STRLEN` | Parts |
+| `DELEX key IFEQ v` (8.4) | Only if it's this value |
+| `LCS a b` | Longest common part |
+| `SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD` | Bits |
+
+## Hashes
+
+| | |
+|---|---|
+| `HSET`, `HSETNX`, `HGET`, `HMGET`, `HGETALL` (N) | |
+| `HDEL`, `HEXISTS`, `HLEN`, `HKEYS` (N), `HVALS` (N), `HSTRLEN` | |
+| `HINCRBY`, `HINCRBYFLOAT`, `HRANDFIELD`, `HSCAN` | |
+| `HEXPIRE`, `HPEXPIRE`, `HTTL`, `HPERSIST` (7.4) | Expiry of fields |
+| `HGETDEL`, `HGETEX`, `HSETEX` (8.0) | Two in one |
+
+## Lists
+
+| | |
+|---|---|
+| `LPUSH`, `RPUSH`, `LPUSHX`, `LPOP`, `RPOP` | At the ends |
+| `BLPOP`, `BRPOP`, `BLMOVE` | Wait |
+| `LMOVE a b LEFT RIGHT`, `LMPOP` | |
+| `LRANGE`, `LTRIM`, `LLEN` | |
+| `LINDEX`, `LSET`, `LINSERT`, `LREM`, `LPOS` (N) | In the middle |
+
+## Sets
+
+| | |
+|---|---|
+| `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SCARD`, `SMOVE` | |
+| `SMEMBERS` (N), `SSCAN`, `SRANDMEMBER`, `SPOP` | |
+| `SINTER`, `SUNION`, `SDIFF`, with `STORE`, `SINTERCARD` | |
+| `SEXPIRE`, `STTL` (8.12) | Expiry of members |
+
+## Sorted sets
+
+| | |
+|---|---|
+| `ZADD key [NX \| XX] [GT \| LT] [CH] [INCR] n m` | |
+| `ZRANGE key a b [BYSCORE \| BYLEX] [REV] [LIMIT o n] [WITHSCORES]` | |
+| `ZRANK`, `ZREVRANK`, `ZSCORE`, `ZMSCORE`, `ZCARD`, `ZCOUNT` | |
+| `ZINCRBY`, `ZREM`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE` | |
+| `ZPOPMIN`, `ZPOPMAX`, `BZPOPMIN`, `ZMPOP` | Take out |
+| `ZUNION`, `ZINTER`, `ZDIFF`, with `STORE` | |
+| `ZMOVE`, `ZMOVEMEMBER` (8.12) | Into another |
+
+## Streams
+
+| | |
+|---|---|
+| `XADD key [MAXLEN ~ n] * field value`, `XLEN`, `XTRIM`, `XDEL` | |
+| `XRANGE`, `XREVRANGE`, `XREAD [BLOCK ms]` | |
+| `XGROUP CREATE`, `XREADGROUP`, `XACK`, `XPENDING`, `XAUTOCLAIM`, `XCLAIM` | Groups |
+| `XACKDEL`, `XDELEX` (8.2), `XNACK` (8.8) | |
+| `XINFO STREAM`, `XINFO GROUPS` | |
+
+## Others
+
+| | |
+|---|---|
+| `PFADD`, `PFCOUNT`, `PFMERGE` | [HyperLogLog](/learn/databases/redis-more-types) |
+| `GEOADD`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEODIST`, `GEOPOS` | Places |
+| `VADD`, `VSIM`, `VREM`, `VCARD`, `VSETATTR` (8.0, only Redis) | Vectors |
+| `ARSET`, `ARGET`, `ARGETRANGE`, `ARRING`, `ARGREP` (8.8, only Redis) | Arrays |
+| `PUBLISH`, `SUBSCRIBE`, `PSUBSCRIBE`, `SPUBLISH`, `SSUBSCRIBE` | Pub/Sub |
+| `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` | [Together](/learn/databases/redis-atomic) |
+| `EVAL`, `EVALSHA`, `EVAL_RO`, `FUNCTION LOAD`, `FCALL`, `SCRIPT KILL` | Scripts |
+
+## The server
+
+| | |
+|---|---|
+| `INFO [section]`, `DBSIZE`, `MEMORY USAGE key`, `MEMORY DOCTOR` | |
+| `CONFIG GET pattern`, `CONFIG SET`, `CONFIG REWRITE` | |
+| `CLIENT LIST`, `CLIENT KILL`, `CLIENT NO-EVICT` | |
+| `SLOWLOG GET`, `LATENCY LATEST`, `MONITOR` | |
+| `BGSAVE`, `BGREWRITEAOF`, `LASTSAVE`, `SHUTDOWN` | |
+| `REPLICAOF`, `ROLE`, `WAIT`, `WAITAOF`, `FAILOVER` | |
+| `CLUSTER INFO`, `CLUSTER NODES`, `CLUSTER KEYSLOT`, `CLUSTER FAILOVER` | |
+| `ACL SETUSER`, `ACL LIST`, `ACL LOG`, `ACL WHOAMI` | |
+
+## Try it yourself
+
+1. Which command makes one of your scripts unnecessary?
+2. `COMMAND DOCS GETEX` on your server. Since when does it exist?
+
+## Interview questions
+
+<Check q="Which commands would you forbid in a live system?">
+`KEYS`, `FLUSHALL`, `FLUSHDB`, `CONFIG`, `DEBUG`, `SHUTDOWN`, `MONITOR` for normal users. With an ACL: `-@dangerous`, and then allow single ones.
+</Check>
+<Check q="Name three commands that replace a script.">
+`SET key v NX EX 30` for a lock, `GETDEL` for a one-time code, `LMOVE` for a safe queue. Newer ones: `INCREX` for a limit, `DELEX … IFEQ` for releasing.
+</Check>

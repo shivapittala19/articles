@@ -1,0 +1,99 @@
+---
+title: "Replicas and Sentinel"
+summary: "A copy that takes over when the first one dies. What Sentinel does, how long it takes, and why some writes are lost all the same."
+needs: [redis-persistence]
+goals: ["Set up a replica", "Explain how Sentinel decides", "Limit what can be lost"]
+cover: { viz: keyvalue/takeOver, step: 4 }
+tested: ["Redis 8.12.2", "redis-py 8.2"]
+checked: 2026-12-30
+takeaways: ["Copies come after the confirmation. A failure can cost the last moments.", "Three Sentinels on three machines.", "The program asks Sentinel for the address, not a fixed one."]
+related: [redis-cluster, system-design/replication, mongodb-replication, system-design/failure-detection]
+sources: [["Replication", "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"], ["Sentinel", "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"], ["WAIT", "https://redis.io/docs/latest/commands/wait/"]]
+---
+## A copy
+
+```text
+replicaof db1 6379           # in the file of the second server, or as a command: REPLICAOF db1 6379
+```
+
+First it fetches a complete snapshot, then every change as it happens. If the connection breaks for a short time, it only gets what it missed, from a buffer (`repl-backlog-size`, 1 MB by default. For busy systems set it to some hundred, or each hiccup means copying **everything** again).
+
+Replicas can be read, but not written. What you read there may be a moment old.
+
+## When the first one dies
+
+<Viz name="keyvalue/takeOver" />
+
+```text
+sentinel monitor shop 10.0.0.1 6379 2           # 2 have to agree
+sentinel down-after-milliseconds shop 5000      # after this time without an answer
+sentinel failover-timeout shop 60000
+```
+
+Three Sentinels, on **three different machines**. Two aren't enough: if one fails, there's no majority left.
+
+## Tried out
+
+One primary, two replicas, three Sentinels. A program writes, we kill the primary:
+
+```text
+primary before   127.0.0.1:6421
+written          2512        errors in between: 1108
+gap              6.3 seconds
+primary after    127.0.0.1:6422, with all 2512 keys
+```
+
+5 of the 6.3 seconds were waiting to be sure. This time nothing was lost, since both copies were on the same computer and up to date. That's **luck**, not a guarantee.
+
+The program asks the Sentinels for the address:
+
+```py
+from redis.sentinel import Sentinel
+s = Sentinel([("s1", 26379), ("s2", 26379), ("s3", 26379)], socket_timeout=0.5)
+r = s.master_for("shop", socket_timeout=0.5)       # finds the new primary by itself
+```
+
+But unlike with [MongoDB](/learn/databases/mongodb-replication), the driver doesn't simply wait: the 1,108 errors landed in the program. Repeat with short pauses.
+
+## What gets lost
+
+Redis answers "OK" **before** the copy has it. If the primary dies in between, the write is gone. And worse: if only the network is cut, the old primary goes on accepting writes that nobody will ever see.
+
+| | |
+|---|---|
+| `min-replicas-to-write 1`, `min-replicas-max-lag 10` | Refuse writes if no copy has reported for 10 seconds. Limits the damage |
+| `WAIT 1 100` | After an important write: wait until one copy has it, 100 ms at most |
+| `WAITAOF 1 1 100` | Until it's on disk here and there |
+
+`WAIT` lowers the chance of a loss, but it isn't a guarantee either: the choice of the new primary doesn't take it into account strictly.
+
+<Note kind="trap" title="The primary starts empty">
+Primary without persistence, but with automatic restart. It crashes, is back in a second, **empty**, before Sentinel notices anything. The replicas copy the state of the primary: empty as well. Everything gone. So either persistence, or no automatic restart.
+</Note>
+
+## Sentinel, cluster, or cloud?
+
+| | For |
+|---|---|
+| One server | Cache that may be missing for a minute |
+| **Sentinel** | Everything fits into one server, but it shall not fail |
+| [**Cluster**](/learn/databases/redis-cluster) | More data or more writes than one server can take |
+| **Cloud** (ElastiCache, Memorystore, Azure, Redis Cloud) | You don't want to do it yourself. For most the best choice |
+
+## Interview questions
+
+<Check q="Can Redis lose confirmed writes?">
+Yes. Copying is asynchronous. If the primary dies before the copy has it, it's gone. `WAIT` and `min-replicas-to-write` reduce it, they don't exclude it.
+</Check>
+<Check q="How does Sentinel avoid two primaries?">
+A single Sentinel only suspects. Only when enough agree does it count, and then a majority chooses the one that carries it out. The old one becomes a replica when it's back. For a moment, two can still accept writes. `min-replicas-to-write` limits that.
+</Check>
+<Check q="Why three Sentinels?">
+A majority must remain when one fails. With three it's two.
+</Check>
+
+## Try it yourself
+
+1. Start a second server as a replica, write into the first, read in the second.
+2. Look at `INFO replication`. What's the lag?
+3. Stop the primary without Sentinel. What does the replica do? (Nothing. It waits.)

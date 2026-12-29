@@ -12,7 +12,8 @@
     "readmes": "node scripts/readmes.mjs",
     "check:sql": "python3 scripts/check_sql.py",
     "check:cypher": "python3 scripts/check_cypher.py",
-    "check:mongo": "node scripts/check_mongo.mjs"
+    "check:mongo": "node scripts/check_mongo.mjs",
+    "check:redis": "python3 scripts/check_redis.py"
   },
   "dependencies": {
     "@astrojs/mdx": "^8.2.1",

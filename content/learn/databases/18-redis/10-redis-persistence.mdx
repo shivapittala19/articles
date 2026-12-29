@@ -1,0 +1,107 @@
+---
+title: "Persistence: what survives a restart"
+summary: "Snapshot, log, both or neither. We pulled the plug four times and counted what was missing."
+needs: [redis]
+goals: ["Choose between RDB and AOF", "Say how much can be lost", "Back up and restore"]
+cover: { viz: keyvalue/survives, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Pure cache: nothing, or a snapshot for a warm start.", "Data: AOF with `everysec`, and snapshots as backups.", "Saving needs spare memory."]
+related: [write-ahead-log, redis-replication, system-design/backup-and-recovery]
+sources: [["Redis persistence", "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"], ["BGSAVE", "https://redis.io/docs/latest/commands/bgsave/"]]
+---
+<Viz name="keyvalue/survives" />
+
+## Tried out
+
+A program writes as fast as it can. After three seconds: `kill -9`. Start again, count.
+
+| Setting | Confirmed | Still there | Lost | Writes per second |
+|---|---|---|---|---|
+| Nothing | 43,681 | 0 | **everything** | 14,560 |
+| Snapshot every second | 45,390 | 43,569 | 1,821 | 15,130 |
+| AOF, `everysec` | 42,092 | 42,083 | 9 | 14,030 |
+| AOF, `always` | 15,617 | 15,617 | **0** | 5,206 |
+
+One program, one connection, one small computer. Your numbers will differ, the proportions hardly.
+
+An honest addition: only the **program** died here, not the power. What Redis had already handed to the system was still written by Linux. With a real power cut, `everysec` can lose about a second.
+
+## Snapshot: RDB
+
+```text
+save 3600 1 300 100 60 10000     # after an hour if 1 change, after 5 min if 100, after 1 min if 10,000
+```
+
+That's the default. By hand: `BGSAVE`. (`SAVE` without BG blocks everybody.)
+
+**How can Redis save while everything's changing?** It splits itself: `fork()`. The child sees the memory exactly as it was at this moment and writes it down in peace. Parent and child share the memory, and only what's **changed** meanwhile is copied.
+
+- With many writes, up to twice the memory is needed.
+- Splitting takes a moment itself, some 10 to 20 ms per GB, in which everybody waits. `latest_fork_usec` in `INFO` says how long.
+- Linux has to allow it: `vm.overcommit_memory = 1`. Otherwise: *Can't save in background: fork: Cannot allocate memory*.
+
+<Note kind="trap" title="MISCONF">
+If a snapshot fails (disk full), Redis refuses **all writes** by default: `MISCONF Redis is configured to save RDB snapshots…`. Annoying, but well meant. Free the disk. Switching off `stop-writes-on-bgsave-error` only makes the message go away.
+</Note>
+
+## Log: AOF
+
+```text
+appendonly yes
+appendfsync everysec       # always | everysec | no
+```
+
+Every writing command is added to a file. If it gets too long, Redis writes a new, short version in the background. Since 7.0 it consists of several files:
+
+```text
+appendonlydir/
+  appendonly.aof.1.base.rdb      the state at the last tidying
+  appendonly.aof.1.incr.aof      what has come since
+  appendonly.aof.manifest        which belong together
+```
+
+Switch it on while running with `CONFIG SET appendonly yes`, then in the file too. **Not** by changing the file and restarting: then Redis looks for the empty log and starts **empty**.
+
+If the end of the log is torn, Redis cuts it off when starting. If something in the middle is broken: `redis-check-aof --fix`, after making a copy.
+
+## Which one?
+
+| | |
+|---|---|
+| Pure cache | Nothing. Or snapshots, so that it's warm after a restart |
+| Sessions, counters | AOF `everysec` |
+| Queues, things that matter | AOF `everysec`, a [replica](/learn/databases/redis-replication), and snapshots elsewhere |
+| Nothing may be lost, ever | Another database. Or `always` and `WAITAOF`, with the speed that's left |
+
+Both together is quite usual. When starting, the log is used, since it's more complete.
+
+## Backup
+
+The snapshot is one finished file that nobody changes any more. So simply copy it:
+
+```bash
+redis-cli BGSAVE && redis-cli LASTSAVE
+cp /data/dump.rdb /backup/redis-$(date +%F-%H).rdb
+redis-cli --rdb /backup/now.rdb          # or fetch it over the network
+```
+
+To restore: stop Redis, put the file in its place, with AOF: switch it off for the first start. Then switch it on again with `CONFIG SET`.
+
+## Interview questions
+
+<Check q="RDB or AOF?">
+RDB: small, quick to load, good for backups, but you lose the time since the last one. AOF: at most about a second, larger, slower to load. For data both, for a cache neither.
+</Check>
+<Check q="How does Redis save without stopping?">
+With `fork()`. The child process has a frozen view of the memory and writes it. The system copies only pages that the parent changes meanwhile (copy-on-write).
+</Check>
+<Check q="Why does Redis sometimes need twice the memory?">
+During a snapshot or when rewriting the log, every changed page exists twice. With many writes that can be nearly all of them. So leave room.
+</Check>
+
+## Try it yourself
+
+1. Do the test on your computer, with and without `appendonly`.
+2. How old is the last snapshot of your Redis? `LASTSAVE`.
+3. What would really be lost if your Redis were empty tomorrow? Write a list.

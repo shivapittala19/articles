@@ -1,0 +1,200 @@
+---
+title: "All or nothing: MULTI, WATCH and scripts"
+summary: "Several commands as one step. Three ways, what each can do, and why a transaction in Redis isn't what you know from SQL."
+needs: [redis-types]
+goals: ["Tell pipeline, MULTI and script apart", "Write a small Lua script", "Know what happens after an error in the middle"]
+cover: { viz: keyvalue/watch, step: 3 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Look for a single command first. There often is one.", "`MULTI` has no rollback.", "Read, decide, write: that's a script."]
+related: [redis-patterns, acid-and-base, system-design/locks-and-leases]
+sources: [["Transactions", "https://redis.io/docs/latest/develop/using-commands/transactions/"], ["Scripting with Lua", "https://redis.io/docs/latest/develop/programmability/eval-intro/"], ["Functions", "https://redis.io/docs/latest/develop/programmability/functions-intro/"]]
+---
+A single command is always one step. The question is what to do if it takes several.
+
+| | Together? | Can it decide? | |
+|---|---|---|---|
+| **A better command** | Yes | A bit | `SET … NX GET`, `ZADD … GT`, `INCREX`, `HGETDEL` |
+| **Pipeline** | No, others may get in between | No | Only saves [trips](/learn/databases/redis-performance) |
+| **MULTI / EXEC** | Yes | No | Fixed list of commands |
+| **WATCH + MULTI** | Yes | Yes, in your program | Starts again if someone was quicker |
+| **Script** | Yes | Yes, on the server | The strongest |
+
+## MULTI and EXEC
+
+```redis
+MSET asha 500 ravi 100
+MULTI
+DECRBY asha 200
+INCRBY ravi 200
+EXEC
+MGET asha ravi
+```
+```text out
+> MSET asha 500 ravi 100
+OK
+> MULTI
+OK
+> DECRBY asha 200
+QUEUED
+> INCRBY ravi 200
+QUEUED
+> EXEC
+1) (integer) 300
+2) (integer) 300
+> MGET asha ravi
+1) "300"
+2) "300"
+```
+
+Until `EXEC`, everything is only collected (`QUEUED`). Then it runs in one go, and nobody gets in between.
+
+### There's no way back
+
+```redis
+SET name Asha
+MULTI
+INCRBY ravi 50
+INCR name
+INCRBY ravi 50
+EXEC
+GET ravi
+```
+```text out
+> SET name Asha
+OK
+> MULTI
+OK
+> INCRBY ravi 50
+QUEUED
+> INCR name
+QUEUED
+> INCRBY ravi 50
+QUEUED
+> EXEC
+1) (integer) 350
+2) (error) ERR value is not an integer or out of range
+3) (integer) 400
+> GET ravi
+"400"
+```
+
+The command in the middle fails, and **the others are carried out all the same**. No rollback. Only if a command is spelled wrong is the whole block refused. So it's "all together", not "all or nothing" as in [SQL](/learn/databases/acid-and-base).
+
+And you can't use a result within the block: until `EXEC`, there is none.
+
+## WATCH
+
+<Viz name="keyvalue/watch" />
+
+```redis
+SET stock 5
+WATCH stock
+GET stock
+@2 DECRBY stock 2
+MULTI
+SET stock 4
+EXEC
+GET stock
+```
+```text out
+> SET stock 5
+OK
+> WATCH stock
+OK
+> GET stock
+"5"
+other> DECRBY stock 2
+(integer) 3
+> MULTI
+OK
+> SET stock 4
+QUEUED
+> EXEC
+(nil)
+> GET stock
+"3"
+```
+
+`(nil)`: nothing was carried out, since somebody else was there. Your program has to begin again. That's good when it's rarely contested.
+
+## Scripts
+
+A script runs on the server, as one step. It can read, decide and write:
+
+```redis
+SET stock:lamp 5
+EVAL "local n = tonumber(redis.call('GET', KEYS[1]) or 0) if n < tonumber(ARGV[1]) then return -1 end return redis.call('DECRBY', KEYS[1], ARGV[1])" 1 stock:lamp 3
+EVAL "local n = tonumber(redis.call('GET', KEYS[1]) or 0) if n < tonumber(ARGV[1]) then return -1 end return redis.call('DECRBY', KEYS[1], ARGV[1])" 1 stock:lamp 3
+GET stock:lamp
+```
+```text out
+> SET stock:lamp 5
+OK
+> EVAL "local n = tonumber(redis.call('GET', KEYS[1]) or 0) if …
+(integer) 2
+> EVAL "local n = tonumber(redis.call('GET', KEYS[1]) or 0) if …
+(integer) -1
+> GET stock:lamp
+"2"
+```
+
+The same, readable:
+
+```lua
+local n = tonumber(redis.call('GET', KEYS[1]) or 0)
+if n < tonumber(ARGV[1]) then return -1 end      -- not enough
+return redis.call('DECRBY', KEYS[1], ARGV[1])    -- what's left
+```
+
+- **Names of keys go into `KEYS`**, everything else into `ARGV`. In a [cluster](/learn/databases/redis-cluster), Redis has to know beforehand which keys you want, and all must be in the same slot.
+- **Short.** While it's running, everyone waits. After 5 seconds Redis begins to answer others with `BUSY`. `SCRIPT KILL` ends it, but only if it hasn't written anything yet.
+- An error in the middle doesn't undo what's been done. Check first, then write.
+- `EVALSHA` sends only the fingerprint instead of the whole text. The drivers do that for you:
+
+```py
+take = r.register_script(open("take.lua").read())
+left = take(keys=["stock:lamp"], args=[3])
+```
+
+### Functions
+
+Since 7.0 you can store scripts under a name. They're saved and copied with the data:
+
+```redis
+FUNCTION LOAD "#!lua name=shop\nredis.register_function('take', function(k, a) local n = tonumber(redis.call('GET', k[1]) or 0) if n < tonumber(a[1]) then return -1 end return redis.call('DECRBY', k[1], a[1]) end)"
+FCALL take 1 stock:lamp 1
+```
+```text out
+> FUNCTION LOAD "#!lua name=shop\nredis.register_function('tak …
+"shop"
+> FCALL take 1 stock:lamp 1
+(integer) 1
+```
+
+Sensible if several programs share the same logic. With one program, a script next to its code is easier to look after.
+
+## Which one?
+
+1. Is there **a command** for it? Look at the options of `SET`, `ZADD`, `GETEX`, `LMOVE`, `HSETEX`.
+2. Fixed changes, no decision: **MULTI**.
+3. A decision: **script**.
+4. The decision needs something outside Redis: **WATCH**.
+
+## Interview questions
+
+<Check q="Does Redis have transactions?">
+`MULTI`/`EXEC` carries out several commands without interruption. But there's no rollback: if one fails, the others remain. With `WATCH` it's optimistic locking.
+</Check>
+<Check q="Why is a Lua script atomic?">
+There's one thread for all commands, and the script occupies it from beginning to end. That's also the danger: a long script stops everybody.
+</Check>
+<Check q="What's the difference between a pipeline and MULTI?">
+A pipeline only sends several commands at once and saves waiting. Others may get in between. `MULTI` guarantees that nobody does. They're often used together.
+</Check>
+
+## Try it yourself
+
+1. Transfer 100 from Asha to Ravi, but only if she has that much.
+2. Try the `WATCH` example in two shells.
+3. Which command could replace your last script?

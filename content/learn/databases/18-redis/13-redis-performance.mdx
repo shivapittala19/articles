@@ -1,0 +1,121 @@
+---
+title: "Making Redis fast, and keeping it fast"
+summary: "Usually it isn't Redis that's slow, but the way there, or one command that stops everybody. How to find it."
+needs: [redis-types]
+goals: ["Save trips with pipelines", "Find slow commands and busy keys", "Tell whether the network, a command or the system is to blame"]
+cover: { viz: keyvalue/oneTrip, step: 3 }
+tested: ["Redis 8.12.2", "redis-py 8.2"]
+checked: 2026-12-30
+takeaways: ["Count trips, not commands.", "One slow command is a problem for all.", "Look into the slow log before you change settings."]
+related: [redis-memory, system-design/hot-partitions, system-design/latency-and-throughput]
+sources: [["Pipelining", "https://redis.io/docs/latest/develop/using-commands/pipelining/"], ["Diagnosing latency issues", "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/latency/"], ["Client-side caching", "https://redis.io/docs/latest/develop/reference/client-side-caching/"]]
+---
+## The trips
+
+<Viz name="keyvalue/oneTrip" />
+
+10,000 values from a Python program, on the same computer:
+
+| How | Time |
+|---|---|
+| 10,000 × `SET` | 0.70 s |
+| A pipeline with 10,000 `SET` | 0.05 s |
+| One `MSET` with 10,000 | 0.02 s |
+
+Between two data centres of a region, each trip costs about a millisecond on top. The first way would take ten seconds, the others hardly longer than here.
+
+```py
+with r.pipeline(transaction=False) as p:
+    for id in ids: p.hgetall(f"user:{id}")
+    users = p.execute()
+```
+
+Some hundred to a few thousand commands in each. With a million at once, Redis has to keep all the answers in memory.
+
+## What stops everybody
+
+<Viz name="keyvalue/stroll" />
+
+| Command | Better |
+|---|---|
+| `KEYS *` | `SCAN` |
+| `SMEMBERS`, `HGETALL`, `LRANGE 0 -1` with large ones | `SSCAN`, `HSCAN`, only a part |
+| `DEL` with a huge key | `UNLINK` |
+| `SORT`, `SUNION`, `ZUNION` over large ones | On a replica, or prepare |
+| Long scripts | Shorter, in portions |
+| `FLUSHALL` | `FLUSHALL ASYNC` |
+
+## Finding them
+
+```redis
+CONFIG SET slowlog-log-slower-than 10000
+SLOWLOG RESET
+SLOWLOG LEN
+CONFIG SET latency-monitor-threshold 100
+LATENCY LATEST
+```
+```text out
+> CONFIG SET slowlog-log-slower-than 10000
+OK
+> SLOWLOG RESET
+OK
+> SLOWLOG LEN
+(integer) 0
+> CONFIG SET latency-monitor-threshold 100
+OK
+> LATENCY LATEST
+(empty array)
+```
+
+- `SLOWLOG GET 10`: the ten last ones over 10,000 **micro**seconds, so 10 ms. Set it to 1,000. The time counts only the command itself, not the waiting before. Since 8.12 it also shows how much of it was real computing time: much less than the total means that the computer was busy with something else.
+- `INFO commandstats`: number and average time of each command.
+- `INFO latencystats`: how long 50%, 99% and 99.9% take.
+- `redis-cli --latency`: time for the way there and back. `--intrinsic-latency 30` on the server: how much the computer itself hesitates, without Redis.
+
+## Where's it slow?
+
+1. **`--latency` high, slow log empty**: network, or a full processor on the client's side.
+2. **Slow log full**: see the table above.
+3. **Regular hiccups**: snapshots. `latest_fork_usec`. Or many keys expiring in the same second.
+4. **Everything a bit slow, processor at 100%**: too much for one thread. Pipelines, fewer commands, replicas for reading, `io-threads`, then a [cluster](/learn/databases/redis-cluster).
+5. **Really slow, for seconds**: swap. `mem_fragmentation_ratio` below 1.
+6. **Transparent huge pages** on? Off for Redis: `echo never > /sys/kernel/mm/transparent_hugepage/enabled`.
+
+## Busy keys
+
+One key gets half of all requests: the home page, the star of the day.
+
+<Viz name="stores/hotKeys" />
+
+Find it: `redis-cli --hotkeys` (needs an LFU rule), or `HOTKEYS START` since 8.6. Then:
+
+- Keep it **in the program** for a second. A thousand requests become one.
+- Several copies: `page:home:1` to `:5`, read by chance.
+- **Client-side caching**: Redis notes who has read what, and tells them when it changes. In redis-py: `cache_config=CacheConfig()` with `protocol=3`.
+
+## Several threads
+
+`io-threads 4` lets more threads read and write on the network, while the commands remain on one. It pays from about four cores, if the processor really is the limit. Since Redis 8 and Valkey 8, this part has become much better.
+
+## Measuring
+
+```bash
+redis-benchmark -t get,set -n 1000000 -c 50 -P 16 -q
+```
+
+`-P 16` means pipelines of 16. Without it you're measuring your network. And always from **another** computer, otherwise the benchmark takes away Redis's processor.
+
+## Interview questions
+
+<Check q="Redis is slow. What do you look at first?">
+Whether it's Redis at all: `--latency` from the client's computer. Then the slow log, then memory (swap, fork), then the number of commands per request. Most often it's too many trips or one large key.
+</Check>
+<Check q="How does a pipeline make it faster if the commands stay the same?">
+It saves the waiting between them. A trip through the network takes a hundred times longer than a command. In our test on one computer it was thirteen times faster.
+</Check>
+
+## Try it yourself
+
+1. Read 1,000 keys one by one, with `MGET`, and with a pipeline.
+2. How many Redis commands does one page of your app need? `MONITOR` for a second on a test system.
+3. Set the slow log to 1 ms and look at it tomorrow.

@@ -1,0 +1,200 @@
+---
+title: "Bitmaps, HyperLogLog, places, vectors and arrays"
+summary: "The special types: small, clever, and just right for one thing each. With a million visitors in 14 KB, measured."
+needs: [redis-collections]
+goals: ["Count different visitors in a few KB", "Find what's near", "Know which types are only in Redis or only as modules"]
+cover: { viz: keyvalue/guess, step: 4 }
+tested: ["Redis 8.12.2"]
+untested: "JSON, search, time series and Bloom filters weren't in this build, so their commands weren't run"
+checked: 2026-12-30
+takeaways: ["Exactly, or nearly? \"Nearly\" often needs a hundredth of the memory.", "Bitmaps need numbers that are close together.", "Not every Redis has every type. Look at what yours can do."]
+related: [redis-memory, cloud/ai-platforms, mongodb-search]
+sources: [["HyperLogLog", "https://redis.io/docs/latest/develop/data-types/probabilistic/hyperloglogs/"], ["Bitmaps", "https://redis.io/docs/latest/develop/data-types/strings/bitmaps/"], ["Geospatial", "https://redis.io/docs/latest/develop/data-types/geospatial/"], ["Vector sets", "https://redis.io/docs/latest/develop/data-types/vector-sets/"], ["Redis 8.8 release notes", "https://redis.io/docs/latest/operate/oss_and_stack/stack-with-enterprise/release-notes/redisce/redisos-8.8-release-notes/"]]
+---
+## HyperLogLog: how many different ones?
+
+<Viz name="keyvalue/guess" />
+
+```redis
+PFADD visitors:mon asha ravi sara asha
+PFADD visitors:tue sara john
+PFCOUNT visitors:mon
+PFCOUNT visitors:mon visitors:tue
+```
+```text out
+> PFADD visitors:mon asha ravi sara asha
+(integer) 1
+> PFADD visitors:tue sara john
+(integer) 1
+> PFCOUNT visitors:mon
+(integer) 3
+> PFCOUNT visitors:mon visitors:tue
+(integer) 4
+```
+
+Never more than about 12 KB plus a little around it, with an error of 0.81% on average. And days can be put together without counting anybody twice. What it **can't** do: say whether Asha was there.
+
+## Bitmaps: yes or no for everybody
+
+<Viz name="keyvalue/days" />
+
+```redis
+SETBIT mon 0 1
+SETBIT mon 2 1
+SETBIT mon 6 1
+SETBIT tue 2 1
+SETBIT tue 5 1
+BITCOUNT mon
+BITOP AND both mon tue
+BITCOUNT both
+GETBIT mon 5
+```
+```text out
+> SETBIT mon 0 1
+(integer) 0
+> SETBIT mon 2 1
+(integer) 0
+> SETBIT mon 6 1
+(integer) 0
+> SETBIT tue 2 1
+(integer) 0
+> SETBIT tue 5 1
+(integer) 0
+> BITCOUNT mon
+(integer) 3
+> BITOP AND both mon tue
+(integer) 1
+> BITCOUNT both
+(integer) 1
+> GETBIT mon 5
+(integer) 0
+```
+
+Since 8.12, bitmaps with large gaps can be stored compressed (`bitmap-default-roaring yes`). It's off by default.
+
+## Places
+
+```redis
+GEOADD shops 77.6408 12.9784 Indiranagar 77.7500 12.9698 Whitefield 76.2673 9.9312 Kochi
+GEOSEARCH shops FROMLONLAT 77.5946 12.9716 BYRADIUS 30 km ASC WITHDIST
+GEODIST shops Indiranagar Kochi km
+```
+```text out
+> GEOADD shops 77.6408 12.9784 Indiranagar 77.7500 12.9698 Whitefield 76.2673 9.9312 Kochi
+(integer) 3
+> GEOSEARCH shops FROMLONLAT 77.5946 12.9716 BYRADIUS 30 km ASC WITHDIST
+1) 1) "Indiranagar"
+   2) "5.0645"
+2) 1) "Whitefield"
+   2) "16.8447"
+> GEODIST shops Indiranagar Kochi km
+"370.5194"
+```
+
+Longitude first. Inside, it's a sorted set: the place is squeezed into one number, so that places close together mostly have numbers close together. That's why `ZREM` deletes one. The same shops in [MongoDB](/learn/databases/mongodb-indexes) were 5,068 and 16,859 metres away.
+
+## Vector sets: what's similar?
+
+New since 8.0, in Redis only:
+
+```redis
+VADD fruit VALUES 3 0.9 0.1 0.0 apple
+VADD fruit VALUES 3 0.8 0.2 0.1 pear
+VADD fruit VALUES 3 0.0 0.1 0.9 chilli
+VSIM fruit ELE apple COUNT 2 WITHSCORES
+VCARD fruit
+```
+```text out
+> VADD fruit VALUES 3 0.9 0.1 0.0 apple
+(integer) 1
+> VADD fruit VALUES 3 0.8 0.2 0.1 pear
+(integer) 1
+> VADD fruit VALUES 3 0.0 0.1 0.9 chilli
+(integer) 1
+> VSIM fruit ELE apple COUNT 2 WITHSCORES
+1) "apple"
+2) "0.9999521672725677"
+3) "pear"
+4) "0.9919387996196747"
+> VCARD fruit
+(integer) 3
+```
+
+Real vectors come from a [language model](/learn/cloud/ai-platforms) and have hundreds of numbers. With `VSETATTR` and `FILTER`, properties can be asked for as well: only things under 500. Redis stores the numbers as 8-bit values by default, so scores are a bit rounded.
+
+A nice use is a **cache by meaning**: has somebody asked nearly the same question before? Then no expensive call to the model.
+
+## Arrays
+
+New since 8.8: values at numbered places, with gaps allowed. Unlike in a list, number 50,000 is reached immediately.
+
+```redis
+ARSET temps 0 21 22 24
+ARSET temps 100000 19
+ARGET temps 100000
+ARGETRANGE temps 0 2
+ARCOUNT temps
+ARRING last 3 a b c d
+ARGETRANGE last 0 2
+```
+```text out
+> ARSET temps 0 21 22 24
+(integer) 3
+> ARSET temps 100000 19
+(integer) 1
+> ARGET temps 100000
+"19"
+> ARGETRANGE temps 0 2
+1) "21"
+2) "22"
+3) "24"
+> ARCOUNT temps
+(integer) 4
+> ARRING last 3 a b c d
+(integer) 0
+> ARGETRANGE last 0 2
+1) "d"
+2) "b"
+3) "c"
+```
+
+`ARRING` is a ring: with size 3, the fourth value overwrites the first.
+
+## In the large package
+
+These belong to Redis since 8.0. In Valkey some are modules, and some packages leave them out (ours did):
+
+| | For | Example |
+|---|---|---|
+| **JSON** | Nested documents | `JSON.SET user:7 $ '{"name": "Asha"}'` |
+| **Search** | Finding by content, over hashes and JSON | `FT.SEARCH products "@price:[0 500] coffee"` |
+| **Time series** | Measurements with averages per hour | `TS.ADD temp:1 * 21.5` |
+| **Bloom filter** | "Surely not in there" or "probably" | `BF.EXISTS names asha` |
+| **Count-min sketch, top-k** | About how often? What's most frequent? | `TOPK.ADD words coffee` |
+| **t-digest** | Percentiles | `TDIGEST.QUANTILE times 0.99` |
+
+`MODULE LIST` shows what your server has.
+
+### With an index, Redis can search
+
+```redis show
+FT.CREATE products ON HASH PREFIX 1 product: SCHEMA name TEXT price NUMERIC SORTABLE category TAG
+FT.SEARCH products "@category:{kitchen} @price:[100 500]" SORTBY price LIMIT 0 10
+```
+
+Every hash whose name begins with `product:` is found from then on, without your doing anything. The index costs memory, often as much as the data.
+
+## Interview questions
+
+<Check q="How do you count the different visitors of a month?">
+A HyperLogLog for each day, 14 KB at most, and `PFCOUNT` over 30 of them. The error is under 1%. If it has to be exact, or you need the names: sets, or bitmaps with numbered users.
+</Check>
+<Check q="What can a Bloom filter promise?">
+"Not in there" is certain. "In there" is only probable. Good for avoiding expensive questions: is this name taken? If the filter says no, you needn't ask the database.
+</Check>
+
+## Try it yourself
+
+1. Who was there on Monday or on Tuesday? (`BITOP OR`)
+2. Put five places in your town in, and find the nearest.
+3. Measure `MEMORY USAGE` of a set and a HyperLogLog with 10,000 names.

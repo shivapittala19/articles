@@ -1,0 +1,195 @@
+---
+title: "Patterns: cache, lock, limit, session"
+summary: "The recipes that everybody needs, in a version that also holds when something goes wrong. Each one run on a server."
+needs: [redis-atomic, redis-collections]
+goals: ["Build a cache that survives a rush", "Take and release a lock correctly", "Limit requests per person"]
+cover: { viz: keyvalue/window, step: 3 }
+tested: ["Redis 8.12.2", "redis-py 8.2"]
+checked: 2026-12-30
+takeaways: ["Every key in a cache has an expiry, with some chance in it.", "A lock: `SET NX EX` with a random value, released only by its owner.", "A Redis lock saves double work. It isn't a guarantee of correctness."]
+related: [system-design/cache-patterns, system-design/cache-failures, system-design/rate-limiting, system-design/locks-and-leases]
+sources: [["Distributed locks", "https://redis.io/docs/latest/develop/clients/patterns/distributed-locks/"], ["Martin Kleppmann: How to do distributed locking", "https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html"], ["INCREX", "https://redis.io/docs/latest/commands/increx/"]]
+---
+## Cache
+
+<Viz name="stores/aside" />
+
+```py
+def product(id):
+    key = f"product:{id}"
+    if (hit := r.get(key)) is not None:
+        return json.loads(hit)
+    p = load_from_database(id)                                  # slow
+    r.set(key, json.dumps(p), ex=300 + random.randrange(60))    # 5 to 6 minutes
+    return p
+
+def save(p):
+    write_to_database(p)
+    r.delete(f"product:{p['id']}")                              # delete, don't overwrite
+```
+
+- **Chance in the expiry**, so that a thousand keys don't expire in the same second.
+- **Delete, don't write**, when something changes: two writers at the same time could leave the older state behind.
+- **"Doesn't exist" is an answer too.** Store it for a short time, or someone keeps asking your database for product 999999.
+
+### A thousand at the same moment
+
+The most popular page expires, and a thousand requests compute it anew at the same time.
+
+<Viz name="flows/stampede" />
+
+Two cures. Only one computes (lock, below), the others wait or get the old one. Or compute it anew **before** it expires. More in [When caches fail](/learn/system-design/cache-failures).
+
+## Lock
+
+Only one server may send the monthly invoices:
+
+```redis
+SET lock:invoices r4nd0m-a NX EX 30
+SET lock:invoices r4nd0m-b NX EX 30
+DELEX lock:invoices IFEQ r4nd0m-b
+DELEX lock:invoices IFEQ r4nd0m-a
+```
+```text out
+> SET lock:invoices r4nd0m-a NX EX 30
+OK
+> SET lock:invoices r4nd0m-b NX EX 30
+(nil)
+> DELEX lock:invoices IFEQ r4nd0m-b
+(integer) 0
+> DELEX lock:invoices IFEQ r4nd0m-a
+(integer) 1
+```
+
+Four things have to be right:
+
+1. **`NX`**: only if nobody has it.
+2. **`EX`**: if the owner dies, it's free again after 30 seconds. In the **same** command.
+3. **A random value**: so that you only release your own. If your work took 35 seconds, somebody else has it already.
+4. **Compare and delete in one step.** `DELEX … IFEQ` exists since 8.4, `DELIFEQ` in Valkey 9. Before, a script:
+
+```lua
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0
+```
+
+<Note kind="trap" title="What it can't do">
+Your program stops for 40 seconds (the memory is being tidied up, the computer sleeps). The lock has expired, somebody else has it, and yours wakes up and **writes all the same**. Or the primary dies before the lock was copied. For saving double work that's fine. For money, the database itself must refuse: a [rising number](/learn/system-design/locks-and-leases) that it checks, or a unique key.
+</Note>
+
+<Viz name="agree/fence" />
+
+The method *Redlock* with five independent servers makes the second case rarer, not the first one.
+
+## Limit
+
+At most 5 a minute for each person:
+
+<Viz name="keyvalue/window" />
+
+**Fixed window**, since 8.8 one command. The key expires with the first request's minute:
+
+```redis
+INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+```
+```text out
+> INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+1) (integer) 1
+2) (integer) 1
+> INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+1) (integer) 2
+2) (integer) 1
+> INCREX hits:asha BYINT 1 UBOUND 2 EX 60 ENX
+1) (integer) 2
+2) (integer) 0
+```
+
+The second number is 0: refused. In older versions and Valkey: `INCR`, and `EXPIRE` with `NX`, in a `MULTI`.
+
+**Sliding window**, as a script, since it reads and decides:
+
+```lua
+-- KEYS[1] the person   ARGV: now in ms, window in ms, limit, a unique name for the request
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1] - ARGV[2])
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+```
+
+We ran it with a limit of 5 in 60 seconds, requests at second 50, 52, 54, 56, 58, 61, 63, 111:
+
+```text
+50 ok   52 ok   54 ok   56 ok   58 ok   61 refused   63 refused   111 ok
+```
+
+And if Redis is down? Decide beforehand: let everyone through (usual) or nobody (login).
+
+## Session
+
+```redis
+HSET session:9f2c user 7 role admin
+EXPIRE session:9f2c 1800
+HGET session:9f2c user
+EXPIRE session:9f2c 1800
+SADD sessions:7 9f2c
+```
+```text out
+> HSET session:9f2c user 7 role admin
+(integer) 2
+> EXPIRE session:9f2c 1800
+(integer) 1
+> HGET session:9f2c user
+"7"
+> EXPIRE session:9f2c 1800
+(integer) 1
+> SADD sessions:7 9f2c
+(integer) 1
+```
+
+Each request extends it by half an hour. The set `sessions:7` is for "log out everywhere". The number of the session must be long and random, **never** 1, 2, 3.
+
+## Do later
+
+```py
+r.zadd("due", {json.dumps(job): time.time() + 3600})                  # in an hour
+
+take_due = r.register_script("""
+local jobs = redis.call('ZRANGE', KEYS[1], '-inf', ARGV[1], 'BYSCORE', 'LIMIT', 0, 10)
+if #jobs > 0 then redis.call('ZREM', KEYS[1], unpack(jobs)) end
+return jobs""")
+for job in take_due(keys=["due"], args=[time.time()]): work(json.loads(job))
+```
+
+Taking out in one step, so that two workers don't get the same job. If the worker dies after that, the job is lost. For important ones, put them into a [stream](/learn/databases/redis-streams) instead of returning them.
+
+## Others in one line
+
+| | |
+|---|---|
+| Leaderboard | `ZADD board GT 95 ravi`, `ZRANGE board 0 9 REV` |
+| Last ten seen | `LPUSH`, `LTRIM 0 9` |
+| Different visitors | `PFADD day:30 asha` |
+| Has already voted | `SADD voted:12 asha` → 0 means yes |
+| Handle each request once | `SET done:abc 1 NX EX 86400` |
+| Draw a winner | `SRANDMEMBER players 1` |
+| Friends in common | `SINTER friends:1 friends:2` |
+
+## Interview questions
+
+<Check q="How do you build a lock with Redis?">
+`SET key random NX EX 30`. To release, compare the value and delete, in one step. For work that takes longer: extend it while you're at it. And say that it's no guarantee: after a pause or a failover two can believe that they have it.
+</Check>
+<Check q="Why delete from the cache when something changes, instead of writing the new value?">
+With two changes at the same time, the writes to the cache can arrive in another order than those to the database. Then the old state stays. After deleting, the next reader simply loads the current one.
+</Check>
+<Check q="What's wrong with a fixed window as a limit?">
+At the change of the minute, twice as many get through in a short time. A sliding window counts exactly the last 60 seconds, but stores more.
+</Check>
+
+## Try it yourself
+
+1. Run the cache for a function of your own and count how often the database is asked.
+2. Take a lock for 5 seconds and work for 8. What does a second program see?
+3. Which behaviour do you want for your login if Redis fails?

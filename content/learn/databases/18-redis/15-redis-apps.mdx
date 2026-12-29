@@ -1,0 +1,130 @@
+---
+title: "Redis in your program"
+summary: "Python, Django, Node and Go: one pool, short time limits, repeating with sense, and a plan for when it's not there."
+needs: [redis-patterns]
+goals: ["Connect with a pool and limits", "Build a decorator for caching", "Handle a failure without falling over"]
+cover: { viz: servers/borrow, step: 2 }
+tested: ["Redis 8.12.2", "redis-py 8.2"]
+untested: "The examples for Django, Celery, Node and Go weren't run"
+checked: 2026-12-30
+takeaways: ["One client for the whole program.", "Time limits of some hundred milliseconds. A cache that's slower than the database is useless.", "If it's a cache, a failure must not be an error for the user."]
+related: [redis-patterns, system-design/connection-pools, system-design/circuit-breakers, system-design/rabbitmq-and-celery]
+sources: [["redis-py", "https://redis.io/docs/latest/develop/clients/redis-py/"], ["node-redis", "https://redis.io/docs/latest/develop/clients/nodejs/"], ["Django: Redis cache", "https://docs.djangoproject.com/en/stable/topics/cache/#redis"]]
+---
+## Connect
+
+```py
+import redis
+from redis.backoff import ExponentialBackoff
+from redis.retry import Retry
+
+r = redis.Redis(
+    host="localhost", port=6399, decode_responses=True,     # text instead of bytes
+    socket_connect_timeout=0.5, socket_timeout=0.3,
+    max_connections=50, health_check_interval=30,
+    retry=Retry(ExponentialBackoff(cap=0.2, base=0.01), 3),
+    retry_on_error=[redis.ConnectionError, redis.TimeoutError],
+)
+```
+
+The object contains a [pool](/learn/system-design/connection-pools). **One** for the program, not one per request.
+
+<Viz name="servers/borrow" />
+
+Without `socket_timeout`, a request waits for ever if the server is hanging. With web servers that means: all workers are waiting, and your whole site is down because of the cache.
+
+Repeating is only harmless with commands that may run twice. `SET` yes, `INCR` no.
+
+## A cache as a decorator
+
+```py
+import functools, json, random
+
+def cached(seconds, name=None):
+    def wrap(f):
+        prefix = name or f.__qualname__
+        @functools.wraps(f)
+        def inner(*args):
+            key = f"cache:{prefix}:" + ":".join(map(str, args))
+            try:
+                if (hit := r.get(key)) is not None: return json.loads(hit)
+            except redis.RedisError: return f(*args)              # no Redis? Then without
+            value = f(*args)
+            try: r.set(key, json.dumps(value), ex=int(seconds * random.uniform(0.9, 1.1)))
+            except redis.RedisError: pass
+            return value
+        inner.forget = lambda *args: r.delete(f"cache:{prefix}:" + ":".join(map(str, args)))
+        return inner
+    return wrap
+
+@cached(300)
+def price(product):
+    print("asking the database"); return {"product": product, "price": 420}
+```
+
+Run: the first call prints *asking the database*, the second doesn't, after `price.forget(1)` it does again. And with Redis switched off, it answers all the same, just without the cache. We tried that as well.
+
+Use JSON, not `pickle`. Whoever can write into your Redis could otherwise run code in your program.
+
+## Django
+
+```py
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.redis.RedisCache", "LOCATION": "redis://redis:6379"}}
+SESSION_ENGINE = "django.contrib.sessions.backends.cache"
+
+from django.core.cache import cache
+cache.get_or_set("menu", build_menu, 300)
+```
+
+Sessions only in the cache means: everybody's logged out when it's emptied. `cached_db` stores them in the database too. For Channels: `channels_redis`. For **Celery** as a broker: `visibility_timeout` has to be longer than your longest task, or it's started twice.
+
+Rather a second Redis for Celery than one shared with the cache: the cache may throw things out, the queue mustn't.
+
+## Node and Go
+
+```js
+import { createClient } from "redis";
+const r = await createClient({ url: process.env.REDIS_URL, socket: { connectTimeout: 500, reconnectStrategy: (n) => Math.min(n * 50, 2000) } })
+  .on("error", (e) => console.error("redis", e.message))      // without this line, an error ends the process
+  .connect();
+await r.set("code:asha", "4417", { EX: 300 });
+```
+
+Commands that are sent at the same time (`Promise.all`) go into one pipeline by themselves. For Valkey there's also GLIDE.
+
+```go
+r := redis.NewClient(&redis.Options{Addr: "redis:6379", ReadTimeout: 300 * time.Millisecond, PoolSize: 50})
+v, err := r.Get(ctx, "page:home").Result()
+if errors.Is(err, redis.Nil) { /* isn't there, that's not an error */ }
+```
+
+## If it isn't there
+
+| Used as | What to do |
+|---|---|
+| Cache | Go on without it. But **protect the database**: a limit, or [a breaker](/learn/system-design/circuit-breakers), since it's getting everything now |
+| Limit | Let through, and note it |
+| Session | Sorry, try again later |
+| Lock | Don't do the work |
+| Queue | Store the job in the database first ([outbox](/learn/system-design/outbox-and-cdc)) |
+
+Try it once: switch Redis off while your test system is running. That tells you more than any plan.
+
+## Testing
+
+A real Redis in a container, `FLUSHDB` before each test. Or `fakeredis` for simple things. It doesn't know everything, above all scripts.
+
+## Interview questions
+
+<Check q="Why short time limits for a cache?">
+Because it's meant to save time. If the database answers in 50 ms, waiting 2 seconds for the cache makes no sense. Rather give up after 100 to 300 ms and ask the database.
+</Check>
+<Check q="Your cache fails, and a minute later the database too. What happened?">
+All requests went to the database at once. Protection: limit the requests at the same time, a breaker, a small cache in the program itself, and fill the cache slowly before everything's let through again.
+</Check>
+
+## Try it yourself
+
+1. Put the decorator on a slow function of yours.
+2. Switch off Redis. What does the user see?
+3. How long are the time limits in your project now? (Many have none.)

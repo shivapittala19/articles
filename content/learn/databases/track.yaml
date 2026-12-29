@@ -14,6 +14,9 @@ groups:
   - title: Document databases
     summary: What belongs together is stored together.
     parts: [17-mongodb]
+  - title: Key-value databases
+    summary: A name, a value, and an answer in a fraction of a millisecond.
+    parts: [18-redis]
   - title: Graph databases
     summary: When the connections matter more than the things.
     parts: [21-graph-databases, 22-neo4j]
@@ -69,6 +72,12 @@ parts:
     tone: done
     summary: The best-known document database. Flexible documents, a powerful pipeline for questions, copies and shards built in.
     see: [system-design/sql-or-nosql, system-design/sharding, system-design/replication]
+  18-redis:
+    title: Redis
+    code: Re
+    tone: clash
+    summary: Data structures in memory, shared by all your servers. Cache, counter, queue, lock and leaderboard.
+    see: [system-design/cache-patterns, system-design/redis-inside, system-design/eviction, system-design/distributed-cache, system-design/rate-limiting]
   21-graph-databases:
     title: Thinking in graphs
     icon: net

@@ -6,8 +6,8 @@
 | 2 | Fundamentals, design, inside the engine | Done |
 | 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
 | 4 | NoSQL: graph databases and Neo4j | Done |
-| 4 | NoSQL: MongoDB | Done |
-| 4 | NoSQL: Redis, Cassandra, DynamoDB, CouchDB, Firestore | Next |
+| 4 | NoSQL: MongoDB, Redis | Done |
+| 4 | NoSQL: Cassandra, DynamoDB, CouchDB, Firestore | Next |
 | 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
 | 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
 | 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |

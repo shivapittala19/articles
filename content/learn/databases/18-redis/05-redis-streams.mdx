@@ -1,0 +1,226 @@
+---
+title: "Pub/Sub and streams"
+summary: "Shout it out, or write it down? Messages that nobody may miss, workers that share the work, and what happens when one of them dies."
+needs: [redis-collections]
+goals: ["Choose between Pub/Sub and a stream", "Process a stream with a group of workers", "Deal with messages that get stuck"]
+cover: { viz: keyvalue/pending, step: 3 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Pub/Sub forgets at once. A stream keeps.", "Work first, then `XACK`. So a message can come twice.", "Limit the length: `MAXLEN ~`."]
+related: [system-design/queues-or-streams, system-design/kafka, system-design/ordering-and-retries, redis-patterns]
+sources: [["Streams", "https://redis.io/docs/latest/develop/data-types/streams/"], ["Pub/Sub", "https://redis.io/docs/latest/develop/pubsub/"], ["XREADGROUP", "https://redis.io/docs/latest/commands/xreadgroup/"], ["XNACK", "https://redis.io/docs/latest/commands/xnack/"]]
+---
+<Viz name="keyvalue/heard" />
+
+## Pub/Sub
+
+One subscribes, another sends:
+
+```redis show
+SUBSCRIBE room:7                # connection 1, waits
+PUBLISH room:7 "Asha is typing" # connection 2
+```
+
+`PUBLISH` answers with the number of listeners. If it says 0, nobody heard it. The most frequent use: many servers with [WebSockets](/learn/system-design/realtime) tell each other what's happening. In a cluster take `SSUBSCRIBE` and `SPUBLISH`, otherwise each message goes to all servers.
+
+A client that reads too slowly is **cut off** when 32 MB are waiting for it.
+
+## Streams
+
+Each entry has a number and fields:
+
+```redis
+XADD orders 1-0 id 101 total 1400
+XADD orders 2-0 id 102 total 2400
+XADD orders 3-0 id 103 total 1440
+XLEN orders
+XRANGE orders - + COUNT 2
+XREAD COUNT 10 STREAMS orders 2-0
+```
+```text out
+> XADD orders 1-0 id 101 total 1400
+"1-0"
+> XADD orders 2-0 id 102 total 2400
+"2-0"
+> XADD orders 3-0 id 103 total 1440
+"3-0"
+> XLEN orders
+(integer) 3
+> XRANGE orders - + COUNT 2
+1) 1) "1-0"
+   2) 1) "id"
+      2) "101"
+      3) "total"
+      4) "1400"
+2) 1) "2-0"
+   2) 1) "id"
+      2) "102"
+      3) "total"
+      4) "2400"
+> XREAD COUNT 10 STREAMS orders 2-0
+1) 1) "orders"
+   2) 1) 1) "3-0"
+         2) 1) "id"
+            2) "103"
+            3) "total"
+            4) "1440"
+```
+
+In real life you write `*` instead of a number, and Redis takes the time: `1798581600123-0`. So `XRANGE` can also ask by time. `XREAD BLOCK 5000 … $` waits for new ones.
+
+## Sharing the work
+
+<Viz name="keyvalue/pending" />
+
+```redis
+XGROUP CREATE orders mailers 0
+XREADGROUP GROUP mailers worker-a COUNT 2 STREAMS orders >
+XREADGROUP GROUP mailers worker-b COUNT 2 STREAMS orders >
+XACK orders mailers 1-0
+XPENDING orders mailers
+```
+```text out
+> XGROUP CREATE orders mailers 0
+OK
+> XREADGROUP GROUP mailers worker-a COUNT 2 STREAMS orders >
+1) 1) "orders"
+   2) 1) 1) "1-0"
+         2) 1) "id"
+            2) "101"
+            3) "total"
+            4) "1400"
+      2) 1) "2-0"
+         2) 1) "id"
+            2) "102"
+            3) "total"
+            4) "2400"
+> XREADGROUP GROUP mailers worker-b COUNT 2 STREAMS orders >
+1) 1) "orders"
+   2) 1) 1) "3-0"
+         2) 1) "id"
+            2) "103"
+            3) "total"
+            4) "1440"
+> XACK orders mailers 1-0
+(integer) 1
+> XPENDING orders mailers
+1) (integer) 2
+2) "2-0"
+3) "3-0"
+4) 1) 1) "worker-a"
+      2) "1"
+   2) 1) "worker-b"
+      2) "1"
+```
+
+`>` means "what nobody has had yet". Two are open now: number 2 with A, number 3 with B.
+
+Suppose A has died. After a while B collects what's lying around:
+
+```redis
+XAUTOCLAIM orders mailers worker-b 0 0 COUNT 10
+XPENDING orders mailers - + 10
+```
+```text out keep
+> XAUTOCLAIM orders mailers worker-b 0 0 COUNT 10
+1) "0-0"
+2) 1) 1) "2-0"
+      2) 1) "id"
+         2) "102"
+         3) "total"
+         4) "2400"
+   2) 1) "3-0"
+      2) 1) "id"
+         2) "103"
+         3) "total"
+         4) "1440"
+3) (empty array)
+> XPENDING orders mailers - + 10
+1) 1) "2-0"
+   2) "worker-b"
+   3) (integer) 0
+   4) (integer) 2
+2) 1) "3-0"
+   2) "worker-b"
+   3) (integer) 0
+   4) (integer) 2
+```
+
+The third `0` is the minimum time it must have been lying there. In real life 60,000 milliseconds, clearly longer than the work ever takes. The last number of each entry counts **how often** it's been handed out.
+
+### Poisonous messages
+
+If a message makes every worker crash, it goes round for ever. So: handed out more than five times? Into another stream (`orders:failed`), confirm it here, tell somebody. Since 8.8 a worker can also give a message back on purpose: `XNACK orders mailers FAIL IDS 1 2-0`.
+
+## A worker
+
+```py
+def work(name):
+    while True:
+        _, stuck, _ = r.xautoclaim("orders", "mailers", name, min_idle_time=60_000, count=10)
+        fresh = r.xreadgroup("mailers", name, {"orders": ">"}, count=10, block=5000)
+        for id, fields in stuck + (fresh[0][1] if fresh else []):
+            send_mail(fields)                       # may happen twice: make it repeatable
+            r.xack("orders", "mailers", id)         # only now
+```
+
+## Limiting the length
+
+```redis
+XADD orders MAXLEN ~ 1000 4-0 id 104 total 1150
+XTRIM orders MINID 3-0
+XRANGE orders - +
+```
+```text out
+> XADD orders MAXLEN ~ 1000 4-0 id 104 total 1150
+"4-0"
+> XTRIM orders MINID 3-0
+(integer) 2
+> XRANGE orders - +
+1) 1) "3-0"
+   2) 1) "id"
+      2) "103"
+      3) "total"
+      4) "1440"
+2) 1) "4-0"
+   2) 1) "id"
+      2) "104"
+      3) "total"
+      4) "1150"
+```
+
+`~` means "about". It's much quicker, since Redis can throw away whole blocks. By time: `MINID` with the time in milliseconds.
+
+<Note kind="trap" title="XACK doesn't delete">
+Confirming takes a message off the list of open ones. It **stays** in the stream. Without a limit, the stream grows until the memory is full. Since 8.2, `XACKDEL` does both at once.
+</Note>
+
+## Which one?
+
+| | List | Pub/Sub | Stream | [Kafka](/learn/system-design/kafka) |
+|---|---|---|---|---|
+| Stored | Until it's taken | No | Until it's trimmed | Days, on disk |
+| Several groups | No | All hear it | Yes | Yes |
+| Worker dies | Lost | Lost | Comes again | Comes again |
+| Amount | Memory | – | Memory | Terabytes |
+| Effort | None | None | Small | Large |
+
+For some thousand jobs an hour next to an app that has Redis anyway, streams are exactly right.
+
+## Interview questions
+
+<Check q="What's the difference between Pub/Sub and streams?">
+Pub/Sub delivers to those who are listening right now, and stores nothing. A stream keeps messages, every reader has a position, and with groups the work is shared and confirmed.
+</Check>
+<Check q="Which guarantee do consumer groups give?">
+At least once. If a worker dies between the work and `XACK`, somebody else gets the message again. So the work has to be repeatable without harm.
+</Check>
+<Check q="A stream grows and grows although everything is confirmed. Why?">
+`XACK` doesn't delete. You need `MAXLEN` or `MINID` when adding, `XTRIM`, or `XACKDEL`.
+</Check>
+
+## Try it yourself
+
+1. Two shells: one with `SUBSCRIBE`, the other with `PUBLISH`. Close the first, send, open it again.
+2. Create a group, fetch a message, don't confirm it. Get it back with another name.
+3. What happens in your app if a mail goes out twice? And a payment?

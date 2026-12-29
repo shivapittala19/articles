@@ -1,0 +1,142 @@
+---
+title: "Memory: small, full, and thrown out"
+summary: "What a key really costs, the tight form for small things, and what Redis does when the memory is full. With measured numbers."
+needs: [redis-collections]
+goals: ["Estimate how much memory you need", "Keep hashes and sets in the small form", "Choose a rule for throwing out"]
+cover: { viz: keyvalue/packed, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Always set `maxmemory`. Otherwise the system ends Redis some day.", "Many small hashes are cheaper than many single keys.", "Without `maxmemory-policy`, writes fail when it's full."]
+related: [system-design/eviction, redis-performance, system-design/redis-inside]
+sources: [["Memory optimization", "https://redis.io/docs/latest/operate/oss_and_stack/management/optimization/memory-optimization/"], ["Key eviction", "https://redis.io/docs/latest/develop/reference/eviction/"], ["BLESS", "https://redis.io/docs/latest/commands/bless/"]]
+---
+## What does a key cost?
+
+We put a million keys in, `user:0` to `user:999999`, each with a number: **45 MB**. That's about 45 bytes each, of which only a few are your data. The rest: the name, pointers, the place in the table.
+
+```redis
+SET n 5
+SET s "hello"
+SET long "This is a sentence with more than forty-four characters."
+MEMORY USAGE n
+MEMORY USAGE s
+OBJECT ENCODING n
+OBJECT ENCODING s
+OBJECT ENCODING long
+```
+```text out
+> SET n 5
+OK
+> SET s "hello"
+OK
+> SET long "This is a sentence with more than forty-four characters."
+OK
+> MEMORY USAGE n
+(integer) 20
+> MEMORY USAGE s
+(integer) 32
+> OBJECT ENCODING n
+"int"
+> OBJECT ENCODING s
+"embstr"
+> OBJECT ENCODING long
+"raw"
+```
+
+## Small things are packed tightly
+
+<Viz name="keyvalue/packed" />
+
+| Type | Small form up to | After that | Setting |
+|---|---|---|---|
+| Hash | 512 fields, 64 bytes each | `hashtable` | `hash-max-listpack-entries`, `-value` |
+| Sorted set | 128 members | `btree` (before 8.12 `skiplist`) | `zset-max-listpack-entries` |
+| Set of whole numbers | 512 | `hashtable` | `set-max-intset-entries` |
+| Set of texts | 128 | `hashtable` | `set-max-listpack-entries` |
+| List | 8 KB per block | More blocks | `list-max-listpack-size` |
+
+Read from our server with `CONFIG GET`. Older versions switch hashes at 128.
+
+```redis
+SADD ids 1 2 3
+OBJECT ENCODING ids
+SADD ids four
+OBJECT ENCODING ids
+```
+```text out
+> SADD ids 1 2 3
+(integer) 3
+> OBJECT ENCODING ids
+"intset"
+> SADD ids four
+(integer) 1
+> OBJECT ENCODING ids
+"listpack"
+```
+
+**The trick with buckets**: a million small values as single keys, or as 10,000 hashes with 100 fields each? `HSET user:42 17 …` for user 4217. In the hash, the name and pointers of each key are saved. That's often half the memory. The price: no simple expiry, and more complicated code. And since 8.10 Redis can store the field names of similar hashes only once (*compact hashes*, `HIMPORT`).
+
+## When it's full
+
+<Viz name="flows/evict" />
+
+```text
+maxmemory 4gb
+maxmemory-policy allkeys-lfu
+```
+
+| `maxmemory-policy` | Throws out | For |
+|---|---|---|
+| `noeviction` (**default**) | Nothing. Writes fail with `OOM` | Data that has to stay |
+| `allkeys-lru` | What hasn't been used for longest | A cache. Good start |
+| `allkeys-lfu` | What's used least often | A cache with clear favourites |
+| `volatile-lru`, `-lfu`, `-ttl` | The same, but only keys **with** an expiry | Cache and data mixed |
+| `allkeys-random` | By chance | All equally popular |
+
+- Redis doesn't look at all keys. It draws five at random and takes the worst. That's nearly as good, and far quicker.
+- Without `maxmemory`, Redis takes what it gets, until Linux ends it.
+- Set `maxmemory` to at most **60 to 75%** of the machine. While saving, changed memory is there [twice](/learn/databases/redis-persistence), and connections need some too.
+- `evicted_keys` in `INFO stats` goes up all the time? Then the cache is too small. Look at the hit rate: `keyspace_hits / (hits + misses)`.
+
+<Note kind="trap" title="Cache and data in one server">
+With `allkeys-lru`, sessions and queues get thrown out too. Two servers: one as a cache, one for things that must stay. Since 8.12, `BLESS SET` can protect single keys from being thrown out.
+</Note>
+
+## Large keys
+
+A hash with five million fields can't be spread, blocks when deleted and when read, and makes a whole cluster lopsided.
+
+```bash
+redis-cli --memkeys        # the largest of each type
+redis-cli --keystats       # distribution of sizes
+```
+
+Cut into pieces: `likes:12:0` to `likes:12:15`, by the last digit of the person's number. Delete with `UNLINK`.
+
+## Holes
+
+After much deleting, Redis reports 2 GB used, but the system says 5. `mem_fragmentation_ratio` in `INFO memory` then says 2.5. Up to 1.5 is normal. `CONFIG SET activedefrag yes` tidies up while running. Below 1 is worse: part of it is in swap, and everything's slow.
+
+## How much do you need?
+
+<Estimate ask={[["n", "Keys", "10M"], ["size", "A value", "200", "bytes"], ["extra", "Around it, per key", "60", "bytes"]]} work={[["data", "Data", "n * (size + extra)", "bytes"], ["machine", "Memory of the machine (data = 60%)", "data / 0.6", "bytes"]]} />
+
+Better than any calculation: put in 100,000 real ones, and look at `INFO memory`.
+
+## Interview questions
+
+<Check q="What happens when Redis is full?">
+That depends on `maxmemory-policy`. By default nothing is thrown out, and writing commands fail, reading goes on. For a cache, set `allkeys-lru` or `allkeys-lfu`.
+</Check>
+<Check q="What's the difference between LRU and LFU?">
+LRU throws out what hasn't been used for longest, LFU what's used least often. If a search robot goes through all products once, LRU pushes out the favourites, LFU doesn't.
+</Check>
+<Check q="Why do small hashes need so little memory?">
+They're stored as one continuous block without pointers. Above 512 fields or with a value over 64 bytes, Redis changes to a real hash table, which needs several times as much, and it doesn't go back.
+</Check>
+
+## Try it yourself
+
+1. A hash with 512 fields, then one more. Compare `MEMORY USAGE`.
+2. Set `maxmemory 5mb` on a test server and fill it. What happens with `noeviction`, what with `allkeys-lru`?
+3. What's the hit rate of your cache?

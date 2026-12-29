@@ -1,0 +1,159 @@
+---
+title: "Setting up Redis, and keys"
+summary: "Start a server, talk to it, name keys well, let them expire, and find them again without stopping everyone."
+needs: [redis]
+goals: ["Start Redis and use redis-cli", "Give keys names that you'll still understand next year", "Use expiry and SCAN"]
+cover: { viz: keyvalue/expiry, step: 3 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["`object:number:part` is the usual form of a name.", "Every temporary key gets an expiry, in the same command.", "`SCAN`, never `KEYS`."]
+related: [redis-memory, redis-operations, cloud/containers]
+sources: [["Install Redis", "https://redis.io/docs/latest/operate/oss_and_stack/install/"], ["Keys and values", "https://redis.io/docs/latest/develop/using-commands/keyspace/"], ["EXPIRE", "https://redis.io/docs/latest/commands/expire/"], ["SCAN", "https://redis.io/docs/latest/commands/scan/"]]
+---
+```bash
+docker run -d --name redis -p 127.0.0.1:6379:6379 redis:8.12
+docker exec -it redis redis-cli
+```
+
+For Valkey: `valkey/valkey:9` and `valkey-cli`. Everything else on this page is the same.
+
+```redis
+PING
+ECHO "are you there?"
+```
+```text out
+> PING
+PONG
+> ECHO "are you there?"
+"are you there?"
+```
+
+| In the shell | |
+|---|---|
+| `redis-cli -h host -p 6379 --tls --user anna --askpass` | Connect |
+| `redis-cli INFO memory` | One command, then out |
+| `redis-cli --stat` | Live: keys, memory, requests |
+| `redis-cli MONITOR` | Every command that arrives. Only for a moment, it slows down a lot |
+| `redis-cli --bigkeys`, `--memkeys`, `--hotkeys` | Looking for the large and the busy ones |
+| `HELP SET` | Short help |
+
+**Redis Insight** is the free program for clicking, with a view of all types.
+
+## Names
+
+A key is any text. The usual form, with colons:
+
+```text
+user:7                 a user
+user:7:cart            what belongs to them
+session:9f2c…          a session
+rate:asha:2026-12-30   a counter with a date
+```
+
+- Redis doesn't know folders. The colons are for people, and for tools that show them as a tree.
+- Put the name of the app in front if several share a server: `shop:user:7`.
+- Not too long. With 100 million keys, 20 letters more are 2 GB.
+- Never put text from outside into a key unchecked, or `user:7:cart` may be somebody else's.
+
+There are 16 numbered databases (`SELECT 1`). **Don't use them** to separate things: they share memory and the one thread, and a cluster of Redis has only number 0. Better a second server.
+
+## Expiry
+
+<Viz name="keyvalue/expiry" />
+
+```redis
+SET code:asha 4417 EX 300
+TTL code:asha
+SET code:asha 9921
+TTL code:asha
+TTL nothing
+```
+```text out
+> SET code:asha 4417 EX 300
+OK
+> TTL code:asha
+(integer) 300
+> SET code:asha 9921
+OK
+> TTL code:asha
+(integer) -1
+> TTL nothing
+(integer) -2
+```
+
+`-1` means: there, but without an end. `-2`: not there.
+
+<Note kind="trap" title="SET removes the expiry">
+Look at the third line. A plain `SET` replaces the value **and** takes away the date. So this code lives for ever. Use `SET … EX …` again or `KEEPTTL`. `INCR`, `HSET` and `LPUSH` leave the date alone.
+</Note>
+
+| | |
+|---|---|
+| `EXPIRE key 60`, `PEXPIRE key 1500` | In seconds, in milliseconds |
+| `EXPIREAT key 1798675200` | At a moment |
+| `EXPIRE key 60 NX` | Only if it has none. `GT`: only if later than now |
+| `GETEX key EX 60` | Read and extend |
+| `PERSIST key` | Remove the date |
+
+Setting and expiring in **two** commands is a trap as well: if the program dies in between, the key stays for ever. In one command it can't happen.
+
+## Finding keys
+
+```redis
+MSET user:1 a user:2 b order:1 c
+SCAN 0 MATCH user:* COUNT 100
+EXISTS user:1 user:9
+TYPE user:1
+DBSIZE
+```
+```text out keep
+> MSET user:1 a user:2 b order:1 c
+OK
+> SCAN 0 MATCH user:* COUNT 100
+1) "0"
+2) 1) "user:2"
+   2) "user:1"
+> EXISTS user:1 user:9
+(integer) 1
+> TYPE user:1
+string
+> DBSIZE
+(integer) 4
+```
+
+<Viz name="keyvalue/stroll" />
+
+If you have to look for keys all the time, something's missing in the design: keep a **set** with the names of those that belong together. Redis is good at "give me this one", not at "find me some".
+
+## Deleting
+
+```redis
+DEL user:1
+UNLINK user:2 order:1
+```
+```text out
+> DEL user:1
+(integer) 1
+> UNLINK user:2 order:1
+(integer) 2
+```
+
+`DEL` frees the memory at once, and with a set of ten million members that can take a second in which nothing else happens. `UNLINK` only takes away the name and frees the memory in the background. (Valkey does that with `DEL` as well since 8.0. In Redis it's a setting, `lazyfree-lazy-user-del`, and off by default.) `FLUSHALL` empties **everything**. In a live system, take away the right to do so.
+
+## Interview questions
+
+<Check q="What happens exactly when a key expires?">
+Nothing at first. If someone asks for it, Redis sees the date, deletes it and answers with nothing. The others are found by random samples several times a second.
+</Check>
+<Check q="KEYS or SCAN?">
+`KEYS` goes through all keys in one go and blocks the server. `SCAN` goes in small steps with a bookmark, and others get their turn in between. A key may turn up twice.
+</Check>
+<Check q="Why shouldn't the 16 databases be used for separation?">
+They share memory, processor and settings, and most clusters only have database 0. A slow command in one affects all of them.
+</Check>
+
+## Try it yourself
+
+1. Store a one-time code for two minutes, and watch `TTL` count down.
+2. Think of names for a chat app: rooms, members, unread messages per person.
+3. Run `redis-cli --bigkeys` on a server of yours.

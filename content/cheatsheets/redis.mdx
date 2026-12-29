@@ -7,14 +7,15 @@ order: 10
 code: Re
 tone: clash
 docs: ["Official commands", "https://redis.io/docs/latest/commands/"]
-course: ["How it works inside", "/learn/system-design/redis-inside"]
+course: ["The full course", "/learn/databases/redis"]
 ---
 ## Connect | gate range
 
 ### Start and connect | gate
 
 ```bash
-docker run -d --name redis -p 6379:6379 redis:8
+docker run -d --name redis \
+  -p 127.0.0.1:6379:6379 redis:8.12
 ```
 ```bash
 redis-cli -h localhost -p 6379
@@ -30,12 +31,26 @@ redis-cli -h localhost -p 6379
 | `EXPIRE cart:7 3600` | Gone in an hour |
 | `TTL cart:7` | How long still? |
 | `SCAN 0 MATCH cart:* COUNT 100` | Look for keys in small steps |
+| `SET k v KEEPTTL` | Plain `SET` removes the expiry |
 
 ### One thread for everyone | wide bell
 
 <Shot viz="servers/redisLoop" step={3} args={["KEYS *"]} />
 
 ## Types | box done
+
+### Which one? | wide box
+
+<Shot viz="keyvalue/shapes" args={["sorted set"]} step={3} />
+
+| | |
+|---|---|
+| String | Text, number, finished page |
+| Hash | An object with fields |
+| List | Queue, the last ten |
+| Set | Is it in there? In both? |
+| Sorted set | Who's first? What's due? |
+| Stream | Events with several readers |
 
 ### String | array
 
@@ -45,6 +60,8 @@ redis-cli -h localhost -p 6379
 | `SET k v NX EX 30` | Only if it isn't there |
 | `GET k`, `MGET a b` | Read |
 | `INCR views` | Count up, never lost |
+| `GETDEL code:7` | Read once, then gone |
+| `INCREX k UBOUND 5 EX 60 ENX` | Count with a limit (8.8) |
 
 ### Hash | sheet
 
@@ -54,6 +71,7 @@ redis-cli -h localhost -p 6379
 | `HGET user:7 name` | One |
 | `HGETALL user:7` | All |
 | `HINCRBY user:7 points 5` | Count |
+| `HEXPIRE user:7 60 FIELDS 1 code` | Expiry for one field (7.4) |
 
 ### List | chain
 
@@ -63,6 +81,7 @@ redis-cli -h localhost -p 6379
 | `BRPOP q 5` | Take from the back, wait 5 s |
 | `LRANGE q 0 9` | The first ten |
 | `LTRIM q 0 99` | Keep only 100 |
+| `LMOVE q doing LEFT RIGHT` | Take without losing it |
 
 ### Set | net
 
@@ -78,8 +97,10 @@ redis-cli -h localhost -p 6379
 | | |
 |---|---|
 | `ZADD top 120 asha 90 ravi` | With points |
-| `ZREVRANGE top 0 9 WITHSCORES` | The best ten |
-| `ZRANK top asha` | Position from below |
+| `ZRANGE top 0 9 REV WITHSCORES` | The best ten |
+| `ZREVRANK top asha` | Place, from 0 |
+| `ZRANGE due -inf 1700 BYSCORE` | All up to a number |
+| `ZADD top GT 95 ravi` | Only if higher |
 | `ZINCRBY top 5 ravi` | More points |
 
 ### Stream | queue
@@ -91,6 +112,16 @@ redis-cli -h localhost -p 6379
 | `XREADGROUP GROUP mail w1 COUNT 10 BLOCK 5000 STREAMS orders >` | Read new ones |
 | `XACK orders mail 1735-0` | Done |
 
+### Nobody is forgotten | wide queue
+
+<Shot viz="keyvalue/pending" step={4} />
+
+| | |
+|---|---|
+| `XPENDING orders mail` | Handed out, not confirmed |
+| `XAUTOCLAIM orders mail w2 60000 0` | Take over after a minute |
+| `XADD orders MAXLEN ~ 10000 * …` | Keep it short |
+
 ### And also | star
 
 | | |
@@ -98,6 +129,7 @@ redis-cli -h localhost -p 6379
 | `PFADD day u1 u2`, `PFCOUNT day` | About how many different ones, in 12 kB |
 | `SETBIT seen 7 1` | One bit each |
 | `GEOADD shops 77.59 12.97 blr` | Places |
+| `VSIM fruit ELE apple` | What's similar? (8.0) |
 | `JSON.SET u:7 $ '{"a":1}'` | JSON (part of Redis 8) |
 
 ## Patterns | brain extra
@@ -116,10 +148,11 @@ after a change: DEL product:7
 ### Lock | lock
 
 ```text
-SET lock:invoice random123 NX PX 30000
+SET lock:invoice random123 NX EX 30
+DELEX lock:invoice IFEQ random123
 ```
 
-Release it only if the value is still yours, in a small script. For things that must never happen twice, let the database guard it.
+Release only your own. (`DELEX` since 8.4, before that a small script.) For things that must never happen twice, let the database guard it.
 
 ### Limit | gate
 
@@ -139,11 +172,23 @@ INCRBY balance:9 100
 EXEC
 ```
 
-There's no rollback if one command fails. For conditions, use a script with `EVAL`.
+There's no rollback if one command fails.
+
+### Read, decide, write | fn
+
+```text
+EVAL "local n = tonumber(redis.call('GET', KEYS[1]) or 0)
+      if n < 1 then return -1 end
+      return redis.call('DECR', KEYS[1])" 1 stock:7
+```
+
+A script is one step. Keep it short, everyone waits.
 
 ## Run it | wave look
 
-### What survives? | bucket
+### What survives? | wide bucket
+
+<Shot viz="keyvalue/survives" args={["log (AOF)"]} step={2} />
 
 | | You can lose |
 |---|---|
@@ -171,3 +216,32 @@ Without a limit, it grows until the system kills it.
 | `redis-cli --bigkeys` | Large keys |
 | `redis-cli --latency` | Delay |
 | `MONITOR` | Every command. Not in production |
+
+### Several servers | wide split
+
+<Shot viz="keyvalue/slots" args={["{user:1}:cart"]} step={1} />
+
+| | |
+|---|---|
+| `REPLICAOF db1 6379` | Follow another server |
+| `INFO replication` | Who's who, how far behind |
+| `CLUSTER KEYSLOT user:1` | Which slot |
+| `{user:1}:cart` | Only what's in `{}` counts |
+| `WAIT 1 100` | Until one copy has it |
+
+### Users | user
+
+```text
+ACL SETUSER shop on >secret ~shop:*
+    +@read +@write -@dangerous
+```
+
+### Mistakes | flag
+
+| | |
+|---|---|
+| `KEYS *` | Stops everybody |
+| No expiry | It fills up |
+| No `maxmemory` | The system ends it |
+| 1,000 single `GET` | `MGET`, pipeline |
+| Cache and queue together | The queue gets thrown out |

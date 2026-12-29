@@ -1,0 +1,115 @@
+---
+title: "Redis"
+summary: "Data structures in memory, shared by all your servers. What it's brilliant at, what it isn't, and what's going on with Valkey and the licences."
+needs: [kinds-of-databases]
+goals: ["Explain why Redis is so quick", "Match a problem with a type", "Decide between Redis and Valkey"]
+cover: { viz: keyvalue/shapes, step: 2 }
+tested: ["Redis 8.12.2"]
+checked: 2026-12-30
+takeaways: ["Everything's in memory. That's why it's quick, and why it's limited.", "It isn't only text: the types do work that your program would otherwise do.", "Decide first whether the data may be lost."]
+related: [system-design/cache-patterns, system-design/redis-inside, mongodb, cloud/caching]
+sources: [["Redis documentation", "https://redis.io/docs/latest/"], ["What's new in Redis 8.12", "https://redis.io/docs/latest/develop/whats-new/8-12/"], ["Redis licences", "https://redis.io/legal/licenses/"], ["Valkey", "https://valkey.io/"]]
+---
+Your shop has ten servers. Where's the counter "visitors today"? In the memory of one of them, the other nine don't know about it. In PostgreSQL, every visit is a write to the disk. Redis is the place in between: **memory that everybody shares**.
+
+<Viz name="keyvalue/shapes" />
+
+Every value has a name, the **key**. Behind it is one of several types, and for each there are commands that change it in place.
+
+```redis
+SET greeting "hello"
+GET greeting
+INCR visitors
+INCR visitors
+HSET user:7 name Asha city Bengaluru
+HGET user:7 city
+```
+```text out
+> SET greeting "hello"
+OK
+> GET greeting
+"hello"
+> INCR visitors
+(integer) 1
+> INCR visitors
+(integer) 2
+> HSET user:7 name Asha city Bengaluru
+(integer) 2
+> HGET user:7 city
+"Bengaluru"
+```
+
+## Why it's so quick
+
+- **Memory.** Reading from memory takes about 0.1 millionths of a second, from an SSD a thousand times as long.
+- **Simple commands.** No query planner, no joins. `GET` is a lookup in a [hash table](/learn/dsa/hashing).
+- **One thread** for the commands. So there are no locks, and no two commands get in each other's way.
+
+<Viz name="servers/redisLoop" />
+
+This last point has a downside: **one slow command stops everybody**. More in [Performance](/learn/databases/redis-performance). Since version 6 other threads can take over reading and writing on the network, but the commands themselves still run one after the other.
+
+## What people use it for
+
+| | Type | |
+|---|---|---|
+| **Cache** | String, hash | The classic. [Patterns](/learn/databases/redis-patterns) |
+| **Sessions** | Hash with expiry | Logged in on all servers |
+| **Counters and limits** | String | 100 requests a minute |
+| **Leaderboards** | Sorted set | |
+| **Queues** | List, stream | |
+| **Being told at once** | Pub/Sub | "Asha is typing…" |
+| **Locks** | String with `NX` | Only one may |
+| **Similar things** | Vector set | Search by meaning |
+
+## Good and bad
+
+<Trade gain={["Answers in a fraction of a millisecond", "Types that save you code", "Atomic without effort", "Simple to run"]} cost={["All data must fit into memory. That's expensive", "Without persistence it's empty after a restart", "No questions like \"all users from Kochi\", unless you build an index", "Copies follow a moment later, so a failure can lose something"]} />
+
+<Fit yes={["Data that's needed very often and can be fetched again", "Things with an expiry date: codes, sessions, limits", "Many servers have to agree on something quickly"]} no={["The only copy of your orders and payments", "More data than memory", "Reports, searches, relationships"]} />
+
+## A bit of history
+
+In 2009 Salvatore Sanfilippo, called antirez, needed a quick way to analyse visitors to websites. MySQL was too slow, so he wrote *REmote DIctionary Server*.
+
+| | |
+|---|---|
+| 2.6 (2012) | Lua scripts |
+| 3.0 (2015) | Cluster |
+| 5.0 (2018) | Streams |
+| 6.0 (2020) | Users with rights (ACL), TLS |
+| 7.0 (2022) | Functions, better log on disk |
+| 7.4 (2024) | Expiry for single fields. **The licence changes** |
+| 8.0 (2025) | JSON, search, time series and Bloom filters are part of it. AGPL as a further licence |
+| 8.12 (2026) | Expiry for members of sets, keys protected from eviction, compressed bitmaps |
+
+## Redis or Valkey?
+
+In March 2024 Redis gave up its BSD licence, so that cloud providers would have to pay. Within a week, former developers founded **Valkey** under the Linux Foundation, supported by AWS, Google, Oracle and others. It goes on from Redis 7.2 under the old, free licence.
+
+| | Redis 8 | Valkey 9 |
+|---|---|---|
+| Licence | RSALv2, SSPLv1 or **AGPLv3**, your choice | BSD |
+| JSON, search, Bloom | Built in | As modules |
+| Vector sets, arrays | Yes | No |
+| Runs at | Redis Cloud, Azure | AWS ElastiCache, Google Memorystore and others |
+
+For caches, counters and queues they're **the same**: same commands, same drivers. Everything on these pages up to version 7.2 applies to both. Where a command is newer, the page says so. For your own app inside a company, the licence of either is no problem. If you offer Redis itself as a service, ask a lawyer.
+
+## Interview questions
+
+<Check q="Why is Redis quick although only one thread does the commands?">
+The data is in memory, so there's nothing to wait for. The limit is the network, not the processor. One thread saves locks and switching. Reading from and writing to the network can be spread over other threads.
+</Check>
+<Check q="Is Redis a cache or a database?">
+Both, depending on the setting. With persistence and replicas it keeps data. But the confirmation comes before the copy, so a failure can cost the last moments. For data that mustn't be lost, it's better as a companion.
+</Check>
+<Check q="Memcached or Redis?">
+Memcached stores only text, uses several threads and is simpler. Redis has types, expiry, persistence, copies, scripts. Today nearly everyone takes Redis or Valkey.
+</Check>
+
+## Try it yourself
+
+1. Which data in your app is read a hundred times more often than changed?
+2. Which type fits: a cart, "who's online", the last 50 messages, a one-time code?
+3. What would happen if your cache were empty tomorrow morning at nine?

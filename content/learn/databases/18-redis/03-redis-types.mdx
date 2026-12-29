@@ -1,0 +1,187 @@
+---
+title: "Strings and hashes"
+summary: "The two types you need every day. Counting without mistakes, objects with fields, and when it should be JSON instead."
+needs: [redis-setup]
+goals: ["Count so that nothing is lost", "Store an object as a hash", "Choose between string, hash and JSON"]
+cover: { viz: keyvalue/shapes, step: 2 }
+tested: ["Redis 8.12.2"]
+untested: "The JSON commands weren't available in this build and weren't run"
+checked: 2026-12-30
+takeaways: ["`INCR` counts correctly, however many do it at once.", "`SET` has everything in one command: only if new, expiry, old value.", "Fields that change singly: hash. Always read as a whole: string."]
+related: [redis-atomic, redis-memory, dsa/hashing]
+sources: [["Strings", "https://redis.io/docs/latest/develop/data-types/strings/"], ["Hashes", "https://redis.io/docs/latest/develop/data-types/hashes/"], ["SET", "https://redis.io/docs/latest/commands/set/"], ["INCREX", "https://redis.io/docs/latest/commands/increx/"]]
+---
+<Viz name="keyvalue/shapes" />
+
+## Strings
+
+A string is up to 512 MB of anything: text, a number, a picture, a finished page.
+
+```redis
+SET page:home "<h1>Hello</h1>" EX 60
+SET page:home "other" NX
+SET page:home "<h1>Hi</h1>" XX KEEPTTL GET
+MGET page:home page:none
+STRLEN page:home
+```
+```text out
+> SET page:home "<h1>Hello</h1>" EX 60
+OK
+> SET page:home "other" NX
+(nil)
+> SET page:home "<h1>Hi</h1>" XX KEEPTTL GET
+"<h1>Hello</h1>"
+> MGET page:home page:none
+1) "<h1>Hi</h1>"
+2) (nil)
+> STRLEN page:home
+(integer) 11
+```
+
+| In `SET` | |
+|---|---|
+| `EX 60`, `PX 500`, `EXAT …` | Expiry |
+| `NX` | Only if it isn't there. The basis of every [lock](/learn/databases/redis-patterns) |
+| `XX` | Only if it is there |
+| `KEEPTTL` | Leave the expiry as it is |
+| `GET` | Give me the old value |
+| `IFEQ value` | Only if this is still the value (since 8.4) |
+
+### Counting
+
+```redis
+INCR likes:12
+INCRBY likes:12 10
+DECR likes:12
+INCRBYFLOAT weight 0.5
+SET word abc
+INCR word
+```
+```text out
+> INCR likes:12
+(integer) 1
+> INCRBY likes:12 10
+(integer) 11
+> DECR likes:12
+(integer) 10
+> INCRBYFLOAT weight 0.5
+"0.5"
+> SET word abc
+OK
+> INCR word
+(error) ERR value is not an integer or out of range
+```
+
+If a thousand people press "like" at the same time, all thousand count. Reading, adding and writing in your program would lose [some of them](/learn/databases/mongodb-updates).
+
+Since 8.8 there's `INCREX` with limits and expiry built in:
+
+```redis
+INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+```
+```text out
+> INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+1) (integer) 1
+2) (integer) 1
+> INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+1) (integer) 2
+2) (integer) 1
+> INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+1) (integer) 3
+2) (integer) 1
+> INCREX tries:asha BYINT 1 UBOUND 3 EX 60 ENX
+1) (integer) 3
+2) (integer) 0
+```
+
+The first number is the new value, the second is what was added. At the limit nothing is added any more: the second number is 0. That's a [rate limiter](/learn/databases/redis-patterns) in one line.
+
+## Hashes
+
+For an object with fields:
+
+```redis
+HSET user:7 name Asha city Bengaluru visits 41
+HGET user:7 name
+HINCRBY user:7 visits 1
+HMGET user:7 city phone
+HGETALL user:7
+```
+```text out
+> HSET user:7 name Asha city Bengaluru visits 41
+(integer) 3
+> HGET user:7 name
+"Asha"
+> HINCRBY user:7 visits 1
+(integer) 42
+> HMGET user:7 city phone
+1) "Bengaluru"
+2) (nil)
+> HGETALL user:7
+1) "name"
+2) "Asha"
+3) "city"
+4) "Bengaluru"
+5) "visits"
+6) "42"
+```
+
+`HGETALL` with a few fields is fine. With a hundred thousand, it blocks. Then `HSCAN`.
+
+### Expiry for single fields
+
+Since 7.4 (Valkey: 9.0):
+
+```redis
+HSET cart:7 coffee 2 cup 1
+HEXPIRE cart:7 600 FIELDS 1 coffee
+HTTL cart:7 FIELDS 2 coffee cup
+HSETEX cart:7 EX 60 FIELDS 1 offer 10%
+```
+```text out
+> HSET cart:7 coffee 2 cup 1
+(integer) 2
+> HEXPIRE cart:7 600 FIELDS 1 coffee
+1) (integer) 1
+> HTTL cart:7 FIELDS 2 coffee cup
+1) (integer) 600
+2) (integer) -1
+> HSETEX cart:7 EX 60 FIELDS 1 offer 10%
+(integer) 1
+```
+
+That used to need many small keys or a tidying job.
+
+## String, hash or JSON?
+
+A user with name, city, settings:
+
+| | String with JSON in it | Hash | Type JSON |
+|---|---|---|---|
+| Read as a whole | One `GET`, quickest | `HGETALL` | `JSON.GET` |
+| Change one field | Read, change, write. Danger of losing something | `HSET` | `JSON.SET user:7 $.city '"Kochi"'` |
+| Count in it | No | `HINCRBY` | `JSON.NUMINCRBY` |
+| Nested | Yes | No, only one level | Yes |
+| Memory | Small | Small, if there are [few fields](/learn/databases/redis-memory) | More |
+
+- A finished answer for the browser: **string**.
+- A user, a cart, a session: **hash**.
+- Deeply nested, and single parts change: **JSON**. It's part of Redis since 8.0, a module in Valkey. (Some packages leave it out, as did the one we tested with.)
+
+## Interview questions
+
+<Check q="Why is INCR better than GET and SET?">
+Between `GET` and `SET` somebody else can write, and one of the two is lost. `INCR` happens as one step on the server.
+</Check>
+<Check q="Hash or string with JSON for a session?">
+If single fields change (last seen, language), a hash. If it's always read and written as a whole, a string. With large objects and small changes the hash also saves network.
+</Check>
+
+## Try it yourself
+
+1. A counter for each day that disappears by itself after 30 days.
+2. A cart as a hash: add, one more, remove, how many different things?
+3. Turn a user of your app into a hash. Which fields aren't text?
