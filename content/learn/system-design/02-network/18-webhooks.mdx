@@ -4,6 +4,7 @@ summary: Another company calls you when something happens. You must believe the 
 goals: ["Receive webhooks without losing or doubling anything", "Check that a message is real", "Send webhooks that others can rely on"]
 needs: [rest-api-design, sync-and-async]
 icon: bell
+cover: { viz: design/hook, step: 3 }
 checked: 2026-12-28
 takeaways: ["A webhook is an HTTP call in the other direction: they call you.", "Check the signature, save the message, answer 200, and only then work.", "Expect repeats, wrong order and silence. Ask the sender now and then to be sure."]
 related: [idempotency, retries, payment-gateway]
@@ -18,6 +19,8 @@ You leave your phone number at the garage: "Ring me when the car is ready." That
 </Note>
 
 ## What happens
+
+<Viz name="design/hook" />
 
 ```mermaid Save first, answer fast, work later.
 sequenceDiagram

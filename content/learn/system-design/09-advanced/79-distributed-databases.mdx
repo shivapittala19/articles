@@ -4,6 +4,7 @@ summary: SQL and transactions over many machines. What happens inside, and what 
 goals: ["Explain ranges, replicas and leaders in a distributed SQL database", "Follow a transaction across two ranges", "Choose between one PostgreSQL, sharding, distributed SQL and Dynamo-style"]
 needs: [sharding, raft, mvcc, distributed-transactions]
 icon: db
+cover: { viz: design/ranges, step: 3 }
 checked: 2026-12-28
 takeaways: ["Cut the table into ranges, give each range its own small Raft group.", "Every write waits for a majority. That's the price for not losing anything.", "Try one big PostgreSQL first. It's faster, cheaper and simpler until it's really full."]
 related: [multi-region, quorums, clocks, hot-partitions]
@@ -20,6 +21,8 @@ An encyclopedia, cut into volumes. Each volume exists three times, in different 
 ## Ranges
 
 The table is sorted by its key and cut into pieces of some hundred MB, called **ranges** (or regions, or tablets). Each is copied to three or five machines, and those copies form a [Raft group](/learn/system-design/raft) with a leader.
+
+<Viz name="design/ranges" />
 
 <Figure scene={[{ type: "grid", top: ["A–F", "G–P", "Q–Z"], side: ["machine 1", "machine 2", "machine 3", "machine 4"], rows: [["leader", "copy", ""], ["copy", "", "leader"], ["", "leader", "copy"], ["copy", "copy", "copy"]], tones: { "0,0": "done", "1,2": "done", "2,1": "done", "0,1": "range", "1,0": "range", "2,2": "range", "3,0": "range", "3,1": "range", "3,2": "range", "0,2": "out", "1,1": "out", "2,0": "out" } }]} caption="Three ranges on four machines. Each has three copies, and one of them leads." />
 

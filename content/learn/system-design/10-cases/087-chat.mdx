@@ -4,6 +4,7 @@ summary: Billions of short messages that arrive in a moment, in the right order,
 goals: ["Deliver messages in real time and store them for those who are offline", "Keep order and avoid doubles", "Explain what the three ticks really mean"]
 needs: [realtime, idempotency, quorums, estimation]
 icon: bell
+cover: { viz: design/chat, step: 2 }
 checked: 2026-12-28
 takeaways: ["First store, then deliver. A connection is only a shortcut.", "Order is needed inside a chat, never between chats.", "The client gives each message an id, so repeating is harmless."]
 related: [realtime, notifications, hot-partitions, ordering-and-retries]
@@ -166,6 +167,8 @@ class Chat:
 ```
 
 ## The hard parts
+
+<Viz name="design/chat" />
 
 ### The life of a message
 

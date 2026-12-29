@@ -4,6 +4,7 @@ summary: One door for all your services, and why the phone may deserve a door of
 goals: ["List what belongs in a gateway and what doesn't", "Explain the backend-for-frontend pattern", "Avoid turning the gateway into a new monolith"]
 needs: [proxies-and-load-balancers, monolith-or-microservices, rest-api-design]
 icon: gate
+cover: { viz: design/gate, step: 1 }
 checked: 2026-12-28
 takeaways: ["A gateway does what every service would otherwise repeat: login, limits, routing, logs.", "A backend for the frontend shapes data for one kind of client, and is owned by that client's team.", "Business rules never belong in the gateway."]
 related: [rate-limiting, oauth-and-jwt, service-mesh, graphql-and-grpc]
@@ -18,6 +19,8 @@ An airport. Passport control and the bag scan happen once, at the entrance, not 
 </Note>
 
 ## What the gateway does
+
+<Viz name="design/gate" />
 
 ```mermaid One address outside, many services inside.
 flowchart TD

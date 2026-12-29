@@ -4,6 +4,7 @@ summary: One program with real walls inside. And how to replace an old system pi
 goals: ["Build modules that keep their promises", "Take a module out as a service", "Replace a legacy system step by step"]
 needs: [monolith-or-microservices, domain-driven-design]
 icon: gate
+cover: { viz: design/strangler, step: 5 }
 checked: 2026-12-28
 takeaways: ["A module has a small public door, and nobody reads its tables.", "Walls that aren't checked by a machine disappear.", "Strangler: put a layer in front, move one piece at a time, delete the old one."]
 related: [service-mesh, zero-downtime, outbox-and-cdc, clean-architecture]
@@ -89,6 +90,8 @@ Only when it [really hurts](/learn/system-design/monolith-or-microservices). The
 Step 2 is 80% of the work. Code is easy to move. Data isn't.
 
 ## The strangler pattern
+
+<Viz name="design/strangler" />
 
 And what if it's an old foreign system that you can't clean up from the inside? Put something **in front**:
 

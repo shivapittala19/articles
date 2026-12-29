@@ -4,6 +4,7 @@ summary: One lets the client choose its data. The other makes calls between serv
 goals: ["Say which problem each one solves", "Avoid the N+1 trap in GraphQL", "Choose between REST, GraphQL and gRPC for a real case"]
 needs: [rest-api-design, http-versions]
 icon: split
+cover: { viz: design/askExactly, step: 2 }
 checked: 2026-12-28
 takeaways: ["GraphQL moves the choice of data to the client, and the work of limiting it to you.", "gRPC gives you a strict contract, small messages and streams, but not a friendly browser.", "They aren't rivals. Many companies use REST outside, gRPC inside and GraphQL for their app."]
 related: [rest-api-design, api-gateways, service-mesh]
@@ -20,6 +21,8 @@ REST is a set menu: you get the dish as the kitchen makes it. GraphQL is a buffe
 </Note>
 
 ## GraphQL: ask for exactly this
+
+<Viz name="design/askExactly" />
 
 One address, `/graphql`. The client sends the shape it wants:
 

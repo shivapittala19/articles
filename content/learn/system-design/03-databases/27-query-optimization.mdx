@@ -4,6 +4,7 @@ summary: Read the database's own plan, find the line that lies, and fix that.
 goals: ["Read an EXPLAIN ANALYZE without fear", "Fix the five most common causes of slow queries", "Find the queries that are worth your time"]
 needs: [indexes, data-modelling]
 icon: chart
+cover: { viz: engine/planner, step: 4 }
 checked: 2026-12-28
 takeaways: ["Don't guess. `EXPLAIN (ANALYZE, BUFFERS)` shows what really happened.", "Look for many rows read and few kept, and for guesses that are far off.", "Sort queries by total time, not by the slowest single one."]
 related: [indexes, connection-pools, performance]
@@ -18,6 +19,8 @@ You ask a taxi driver to take you to the station. You don't tell him the way. He
 </Note>
 
 ## Reading a plan
+
+<Viz name="engine/planner" />
 
 A question with a join, on the million orders from the [index lesson](/learn/system-design/indexes): sales of one day for each city.
 
@@ -48,6 +51,8 @@ Read it **from the inside out**. Each arrow feeds the line above it.
 `actual time=a..b` means: the first row after `a` ms, the last after `b`. The number includes everything below it, so compare a line with its children to see its own part.
 
 ## Three ways to join
+
+<Viz name="engine/join" />
 
 | | How | Best when |
 |---|---|---|

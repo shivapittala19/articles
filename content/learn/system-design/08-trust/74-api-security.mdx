@@ -4,6 +4,7 @@ summary: The attacks that really happen, and the habits that make them boring.
 goals: ["Close the most common holes in an API", "Explain why SQL injection happens and why placeholders stop it", "Plan several lines of defence against floods"]
 needs: [authentication, rest-api-design, rate-limiting]
 icon: lock
+cover: { viz: tables/injection, step: 3 }
 checked: 2026-12-28
 takeaways: ["Most holes aren't clever. Someone forgot to check who owns the object.", "Never build commands out of text from outside. Keep data and commands apart.", "Large floods must be stopped before they reach you. Prepare it beforehand."]
 related: [authentication, rate-limiting, encryption-and-secrets, backpressure]
@@ -55,6 +56,8 @@ def clean(data, allowed=ALLOWED, longest=200):
 ## SQL injection
 
 It's been known since 1998 and still brings companies down. The cause is always the same: **data becomes part of the command.**
+
+<Viz name="tables/injection" />
 
 ```python
 import sqlite3

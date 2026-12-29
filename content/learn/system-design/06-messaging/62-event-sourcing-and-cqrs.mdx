@@ -4,6 +4,7 @@ summary: Store what happened instead of what is. And use one model for writing, 
 goals: ["Rebuild a state from events", "Explain CQRS without event sourcing, and the other way round", "Say when both are too much"]
 needs: [event-driven, data-modelling]
 icon: queue
+cover: { viz: design/replay, step: 3 }
 checked: 2026-12-28
 takeaways: ["Event sourcing: the list of events is the truth, and the state is calculated from it.", "CQRS: separate models for changing and for looking. It can be as small as one extra table.", "They're two ideas. You can use either alone, and usually need neither."]
 related: [event-driven, outbox-and-cdc, data-modelling, payment-gateway]
@@ -20,6 +21,8 @@ Chess. You can photograph the board after every move and throw the old picture a
 ## Event sourcing
 
 Don't store the state. Store the events, and only ever add.
+
+<Viz name="design/replay" />
 
 ```python
 class Overdrawn(Exception):

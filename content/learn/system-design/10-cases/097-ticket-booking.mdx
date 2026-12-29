@@ -165,6 +165,8 @@ class WaitingRoom:
 
 ## The hard parts
 
+<Viz name="systems/sale" />
+
 ### Database or Redis for the holds?
 
 A popular answer: `SET seat:C-14 user NX EX 480` in Redis. Quick, and expires by itself. But a hold in Redis and a sale in the database are **two** truths. After a failover, the hold may be gone, and two people pay for C-14.

@@ -3,6 +3,7 @@ title: What system design is
 summary: Deciding which parts a system has, how they talk, and what you're willing to give up.
 goals: ["Explain what system design adds to writing code", "Tell high-level design from low-level design", "Follow the same five steps for any design question"]
 icon: split
+cover: { viz: design/growth, step: 6 }
 checked: 2026-12-28
 takeaways: ["System design is choosing between imperfect options for a reason you can say out loud.", "High-level design picks the parts. Low-level design says how one part works inside.", "Start with one server and one database. Add a part only when you can name the problem it solves."]
 related: [requirements, estimation, monolith-or-microservices]
@@ -19,6 +20,8 @@ A good cook can make one great dinner. A restaurant must make two hundred at onc
 </Note>
 
 ## What you actually decide
+
+<Viz name="design/growth" />
 
 - **Which parts there are.** One program or several? A database, a cache, a queue?
 - **How they talk.** Does one wait for the other, or leave a message?

@@ -21,6 +21,8 @@ A library with too many books gets a second building, with half of the books in 
 
 The client works out which node has the key, and asks it directly.
 
+<Viz name="agree/ring" />
+
 ```mermaid Redis Cluster: 16,384 slots, shared out among the nodes. Each has a replica.
 flowchart TD
   C[App] --> H[slot = crc16 of key, mod 16384]

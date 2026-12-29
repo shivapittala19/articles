@@ -49,7 +49,7 @@ for (const p of pages) {
     if (/^\s*```/.test(l)) fenced = !fenced;
     else if (fenced && l.startsWith("<Viz")) fail(`${p}: ${l} is inside a block of code`);
   }
-  if (p.startsWith("learn/databases/") && !text.includes("<Viz ")) fail(`${p}: has no animation. Every lesson here explains its main idea in steps`);
+  if (p.startsWith("learn/") && !text.includes("<Viz ")) fail(`${p}: has no animation. Every lesson explains its main idea in steps`);
   for (const [, v] of text.matchAll(/(?:<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
 }
 console.log(`${names.size} animations, ${diagrams} diagrams and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);

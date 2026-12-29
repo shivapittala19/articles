@@ -4,6 +4,7 @@ summary: What the system must do, how well it must do it, and why "fast" is not 
 goals: ["Separate what a system does from how well it does it", "Turn vague wishes into numbers you can test", "See how one number changes a whole design"]
 needs: [what-is-system-design]
 icon: box
+cover: { viz: design/sizes, step: 2 }
 checked: 2026-12-28
 takeaways: ["Functional requirements say what it does. Non-functional ones say how well.", "A requirement without a number can't be tested, so nobody can say whether you met it.", "Non-functional requirements shape the architecture far more than features do."]
 related: [reliability, latency-and-throughput, slos]
@@ -41,6 +42,8 @@ Nobody was careless. The questions just came too late.
 A good test: could two people disagree about whether you met it? If yes, it isn't finished.
 
 ## Why the second kind decides the design
+
+<Viz name="design/sizes" />
 
 Features tell you which screens to build. Qualities tell you which **boxes and arrows** you need. The same feature, with different numbers, becomes a different system:
 

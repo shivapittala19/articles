@@ -4,6 +4,7 @@ summary: How services find each other when addresses change every hour, and wher
 goals: ["Compare client-side, server-side and DNS discovery", "Explain sidecar and ambassador", "Decide whether a mesh is worth its weight"]
 needs: [proxies-and-load-balancers, monolith-or-microservices, failure-detection]
 icon: split
+cover: { viz: design/sidecar, step: 3 }
 checked: 2026-12-28
 takeaways: ["Never write down addresses. Ask for a name, and let something keep the list.", "A sidecar is a helper process next to your program that takes care of the network.", "A mesh puts one next to every service, or on every machine. Useful with many services, too much for five."]
 related: [api-gateways, encryption-and-secrets, observability, circuit-breakers]
@@ -64,6 +65,8 @@ The `Client` has an important property: if the phone book is down, it goes on wi
 ## The same work in every service
 
 Each of your 40 services needs: timeouts, [retries](/learn/system-design/retries), [circuit breakers](/learn/system-design/circuit-breakers), encryption, metrics, traces. You have Python, Go and Java. A library for each? And who updates 40 services when there's a bug in it?
+
+<Viz name="design/sidecar" />
 
 **Sidecar**: put a second small process next to each program, on the same machine, and let all network traffic run through it. Your program talks to `localhost` and knows nothing of all this.
 

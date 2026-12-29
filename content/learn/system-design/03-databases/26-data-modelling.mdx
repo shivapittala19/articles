@@ -4,6 +4,7 @@ summary: Store each fact once, until you have a measured reason to store it twic
 goals: ["Spot the three classic problems of a badly divided table", "Bring a table into third normal form without the jargon", "Denormalize on purpose, and keep the copies right"]
 needs: [sql-or-nosql, transactions]
 icon: db
+cover: { viz: tables/normalize, step: 6 }
 checked: 2026-12-28
 takeaways: ["Each fact in one place: then it can't contradict itself.", "Denormalizing is a cache inside your database. It needs the same care.", "Copying is right when the copy should not change, like the price on an old order."]
 related: [indexes, cache-patterns, event-sourcing-and-cqrs]
@@ -32,6 +33,8 @@ If your address is written in the school's file, the doctor's file and the libra
 ## Dividing it up
 
 The rule fits into one sentence: **every column should tell you something about the key, the whole key, and nothing but the key.**
+
+<Viz name="tables/normalize" />
 
 - *About the key* (first normal form): one value for each cell. Not `products = "mug, pen"`.
 - *The whole key* (second): in a table with key (order, product), the product's **name** depends only on the product. Move it out.

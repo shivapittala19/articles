@@ -56,6 +56,8 @@ Use **two** together: one that's quick, and expiry as a net below.
 
 ## The race
 
+<Viz name="design/staleRace" />
+
 "Write the database, then delete the copy" has a small hole:
 
 ```mermaid The old price goes into the cache after the delete, and stays there.

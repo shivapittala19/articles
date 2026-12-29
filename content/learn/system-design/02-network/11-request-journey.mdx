@@ -4,6 +4,7 @@ summary: What happens between pressing Enter and seeing a page, including DNS, t
 goals: ["Follow a request through every stop", "Explain how a name becomes an address, and what TTL does", "Find the slow stop in a real request"]
 needs: [latency-and-throughput]
 icon: globe
+cover: { viz: design/journey, step: 4 }
 checked: 2026-12-28
 takeaways: ["A request is a chain of short conversations: name, connection, encryption, question, answer.", "DNS answers are remembered at many places, so changes take time to arrive.", "Every stop can cache, fail or be slow. Learn to measure each one."]
 related: [tcp-and-udp, http-and-tls, proxies-and-load-balancers, cloud/cdn-and-dns]
@@ -18,6 +19,8 @@ You want to visit a friend whose address you don't know. You look it up (DNS). Y
 </Note>
 
 ## The whole route
+
+<Viz name="design/journey" />
 
 ```mermaid The life of one request, from browser to database and back.
 flowchart TD

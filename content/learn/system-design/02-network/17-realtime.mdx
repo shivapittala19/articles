@@ -4,6 +4,7 @@ summary: Three ways to let the server speak first, and how to keep a million con
 goals: ["Choose between polling, long polling, SSE and WebSockets", "Handle a dropped connection without losing messages", "Grow from one real-time server to many"]
 needs: [http-and-tls, scaling]
 icon: bell
+cover: { viz: design/live, step: 4 }
 checked: 2026-12-28
 takeaways: ["HTTP lets only the client start. These are the ways around it.", "One direction: SSE. Both directions, often: WebSocket. Seldom: just ask every minute.", "Connections will drop. Give every message a number, so the client can say what it saw last."]
 related: [chat, webhooks, multiplayer-game, notifications]
@@ -18,6 +19,8 @@ You're waiting for a parcel. **Polling**: you walk to the door every minute and 
 </Note>
 
 ## The four ways
+
+<Viz name="design/live" />
 
 ```mermaid Polling asks and asks. Most answers are "nothing new".
 sequenceDiagram

@@ -4,6 +4,7 @@ summary: Many customers, one system. How to keep their data apart, and stop the 
 goals: ["Compare shared tables, schemas and databases", "Make it impossible to forget the tenant filter", "Deal with noisy neighbours"]
 needs: [sharding, data-modelling]
 icon: user
+cover: { viz: servers/rowRules, step: 3 }
 checked: 2026-12-28
 takeaways: ["Sharing is cheap, separating is safe. Most systems need both, for different customers.", "Don't rely on developers to remember `WHERE tenant_id`. Let the database insist.", "Limit each tenant, or one of them will use up everything."]
 related: [sharding, hot-partitions, rate-limiting, cost]
@@ -18,6 +19,8 @@ Living together. A **shared flat**: cheap, but anyone can open anyone's fridge, 
 </Note>
 
 ## Three models
+
+<Viz name="servers/rowRules" />
 
 ```mermaid From cheap and shared to expensive and separate.
 flowchart TD

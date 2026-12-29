@@ -4,6 +4,7 @@ summary: As soon as two machines work together, you can no longer know what happ
 goals: ["Explain partial failure, and why it's new", "Name the wrong assumptions behind most outages", "Deal with the third answer: \"I don't know\""]
 needs: [reliability, tcp-and-udp]
 icon: split
+cover: { viz: design/thirdAnswer, step: 2 }
 checked: 2026-12-28
 takeaways: ["On one machine it works or it crashes. Across machines, half of it can fail.", "No answer doesn't mean no. It means that you don't know.", "Three things can't be trusted: the network, the clocks, and that a program runs without pauses."]
 related: [failure-detection, clocks, idempotency, retries]
@@ -20,6 +21,8 @@ You send a letter to a friend: "Please buy two tickets with my money." No reply.
 </Note>
 
 ## The third answer
+
+<Viz name="design/thirdAnswer" />
 
 ```mermaid For the client, these three look exactly the same.
 flowchart LR

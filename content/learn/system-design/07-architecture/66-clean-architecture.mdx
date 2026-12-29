@@ -4,6 +4,7 @@ summary: Which code may know about which. Three pictures of one idea.
 goals: ["Explain the dependency rule", "Separate business rules from Django, the database and the web", "Say when a simple CRUD app is better off without all this"]
 needs: [what-is-system-design]
 icon: box
+cover: { viz: design/plug, step: 2 }
 checked: 2026-12-28
 takeaways: ["Dependencies point inwards: rules know nothing about databases or the web.", "Ports are the holes your core offers. Adapters are what you plug in.", "It pays off where the rules are complicated, not where you only store forms."]
 related: [domain-driven-design, modular-monolith, data-modelling]
@@ -38,6 +39,8 @@ flowchart TD
 ```
 
 How can the core use the database without knowing it? It says **what it needs** ("something with `get` and `save`"), and gets a fitting thing handed in at the start. This is called dependency inversion.
+
+<Viz name="design/plug" />
 
 ## In Python
 

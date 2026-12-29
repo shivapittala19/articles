@@ -4,6 +4,7 @@ summary: How to get back to one minute before the mistake, and how to know that 
 goals: ["Combine a full backup with the log to reach any moment", "Say what RPO and RTO mean for your data", "Test a restore, regularly and automatically"]
 needs: [inside-a-database, replication]
 icon: bucket
+cover: { viz: servers/pitr, step: 5 }
 checked: 2026-12-28
 takeaways: ["Replicas protect you from dead machines. Backups protect you from people.", "Base backup plus log archive means that you can return to any second.", "A backup you've never restored is a hope, not a backup."]
 related: [replication, recovery-and-chaos, cloud/disaster-recovery, object-storage-inside]
@@ -18,6 +19,8 @@ You write a novel. Once a week you print the whole book, and every sentence you 
 </Note>
 
 ## Three kinds
+
+<Viz name="servers/pitr" />
 
 | | Logical (`pg_dump`) | Physical copy | Copy plus log archive |
 |---|---|---|---|

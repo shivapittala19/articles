@@ -4,6 +4,7 @@ summary: Every box and every arrow has a price. How to find the expensive ones, 
 goals: ["Work out the cost of one customer or one order", "Find the hidden costs: traffic, logs, idle machines, people", "Weigh cost against safety and speed"]
 needs: [estimation, performance]
 icon: chart
+cover: { viz: capacity/commitment, step: 1 }
 checked: 2026-12-28
 takeaways: ["Look at the cost for each order or customer, not only at the total.", "The hidden costs are traffic between places, storage nobody cleans, machines that idle, and people's time.", "The cheapest part is the one you don't have."]
 related: [cloud/cloud-cost, estimation, multi-tenancy, performance]
@@ -52,6 +53,8 @@ The last line is usually the biggest and stands on no cloud bill. A second datab
 About nine lakh rupees a month, only for services in different zones talking to each other. Nobody drew that arrow with a price on it.
 
 ## Levers, by effect
+
+<Viz name="capacity/commitment" />
 
 1. **Switch off** what nobody uses. Often 10 to 20% of everything.
 2. **Do less**: a cache, one query instead of forty, smaller pictures. [Making it faster](/learn/system-design/performance) nearly always makes it cheaper.

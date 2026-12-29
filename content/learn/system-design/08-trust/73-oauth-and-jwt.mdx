@@ -4,6 +4,7 @@ summary: How to let another app do something for you without giving it your pass
 goals: ["Follow the authorization code flow with PKCE", "Tell OAuth from OpenID Connect", "Check a JWT properly, and know what it can't do"]
 needs: [authentication, http-and-tls]
 icon: key
+cover: { viz: design/token, step: 2 }
 checked: 2026-12-28
 takeaways: ["OAuth is about permission. OpenID Connect adds: who is it?", "A JWT is signed, not secret. Anyone can read it, nobody can change it.", "Short-lived access token, refresh token that's exchanged each time, and never a token in a URL."]
 related: [authentication, api-gateways, api-security]
@@ -83,6 +84,8 @@ Recognise people by `iss` plus `sub`, never by the e-mail address, which can cha
 ## What's in a JWT?
 
 Three parts with dots between them: head, content, signature. The first two are only encoded, **not encrypted**. Paste one into a decoder, and you can read everything. So no secrets in there.
+
+<Viz name="design/token" />
 
 ```python
 class BadToken(Exception):

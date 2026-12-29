@@ -39,6 +39,8 @@ You've met it often: DNS, CDNs, read replicas, a search index, the calendar on y
 
 There's a family of data types for which merging **always** works: CRDTs, conflict-free replicated data types. The merge must fulfil three simple things: the order doesn't matter, the grouping doesn't matter, and doing it twice changes nothing. Then it's all the same which way and how often the copies talk to each other.
 
+<Viz name="design/merge" />
+
 **A counter.** A single number can't be merged: is 5 and 6 together 6 or 11? But if each copy counts **its own**, it's easy:
 
 ```python

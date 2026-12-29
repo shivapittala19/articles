@@ -4,6 +4,7 @@ summary: One program or many. The question is less about computers than about te
 goals: ["Explain what really changes when you split a program", "Name good and bad reasons for microservices", "Recognise a distributed monolith"]
 needs: [scaling, reliability]
 icon: box
+cover: { viz: design/crash, step: 2 }
 checked: 2026-12-28
 takeaways: ["A split replaces function calls with network calls, and one transaction with many.", "Microservices solve a people problem: many teams that must ship without waiting for each other.", "Start with one well-divided program. Split where it hurts, when it hurts."]
 related: [modular-monolith, domain-driven-design, distributed-transactions, service-mesh]
@@ -49,6 +50,8 @@ In the first picture, "place an order" is one function that writes to four table
 In the second, the same thing crosses three programs and three databases. There's no shared transaction. Each arrow can be slow, fail, or fail **after** the work was done. The queue helps: emails can be down for an hour and orders go on.
 
 ## What changes, honestly
+
+<Viz name="design/crash" />
 
 | | One program | Many services |
 |---|---|---|

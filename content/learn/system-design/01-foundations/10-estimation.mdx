@@ -4,6 +4,7 @@ summary: Turn "a lot of users" into requests, bytes and machines, with sums you 
 goals: ["Get from daily users to requests per second", "Estimate storage, network and memory", "Know which result should change your design"]
 needs: [requirements, latency-and-throughput]
 icon: chart
+cover: { viz: design/napkin, step: 3 }
 checked: 2026-12-28
 takeaways: ["A day has about 100,000 seconds. One million a day is about 12 a second.", "Plan for the peak, not for the average.", "You're looking for the number of zeros. Two times off is fine, a hundred times isn't."]
 related: [latency-and-throughput, url-shortener, cost]
@@ -28,6 +29,8 @@ You're cooking for a wedding with 300 guests. You don't weigh each grain of rice
 ## A whole example
 
 A photo app. These are guesses, so say them aloud, then change them and watch what happens.
+
+<Viz name="design/napkin" />
 
 <Estimate ask={[["users", "People using it each day", "10M"], ["views", "Photos each one looks at", "50"], ["posts", "Photos posted, for each person", "0.2"], ["photo", "Size of a photo", "500 KB", "bytes"], ["info", "Text stored with each photo", "1 KB", "bytes"]]} work={[["reads", "Photos looked at each day", "users * views"], ["rps", "Reads a second, on average", "reads / 100000", "a second"], ["peak", "At the peak, 4 times that", "rps * 4", "a second"], ["writes", "Photos posted each day", "users * posts"], ["wps", "Writes a second at the peak", "writes / 100000 * 4", "a second"], ["ratio", "Reads for each write", "reads / writes"], ["photos", "New photos a year", "writes * photo * 365", "bytes"], ["rows", "New text a year", "writes * info * 365", "bytes"], ["net", "Going out at the peak", "peak * photo", "bytes a second"]]} />
 

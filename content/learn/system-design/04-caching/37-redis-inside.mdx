@@ -4,6 +4,7 @@ summary: One thread, everything in memory, and data structures that do the work 
 goals: ["Explain why one thread is fast enough", "Pick the right Redis type for a job", "Say what Redis can lose, and how to lose less"]
 needs: [cache-patterns]
 icon: cache
+cover: { viz: servers/redisLoop, step: 2 }
 checked: 2026-12-28
 takeaways: ["Commands run one after another, so each is atomic, and one slow command stops everybody.", "Think in structures: counter, hash, sorted set, stream. Not just \"get\" and \"set\".", "Memory first, disk second. By default you can lose the last moments."]
 related: [cache-patterns, rate-limiting, locks-and-leases, distributed-cache, dsa/hashing]
@@ -18,6 +19,8 @@ One very quick bartender with every bottle within reach. No arguing about who ta
 </Note>
 
 ## Why one thread is enough
+
+<Viz name="servers/redisLoop" />
 
 - Everything is in **memory**. A lookup takes far less than a microsecond.
 - So the slow part is the **network**, not the work. Redis uses the operating system's way of watching thousands of connections at once (`epoll`), and only touches those that have something to say. Newer versions can use extra threads for reading and writing the network.

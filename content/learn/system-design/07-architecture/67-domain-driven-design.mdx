@@ -4,6 +4,7 @@ summary: Cut software along the lines of the business, and use the words that pe
 goals: ["Find bounded contexts by listening to words", "Design an aggregate that protects its rules", "Connect contexts without mixing them"]
 needs: [monolith-or-microservices, clean-architecture]
 icon: split
+cover: { viz: design/words, step: 3 }
 checked: 2026-12-28
 takeaways: ["The same word means different things in different departments. That's where the borders are.", "An aggregate is changed as a whole, in one transaction, through one door.", "The strategic part (borders and language) helps nearly everyone. The tactical patterns only where it's complicated."]
 related: [modular-monolith, event-driven, clean-architecture, distributed-transactions]
@@ -24,6 +25,8 @@ Domain-driven design (DDD) comes from Eric Evans. Its first advice has nothing t
 ## Bounded contexts
 
 Go through the company and listen for one word that **changes its meaning**. There's the border.
+
+<Viz name="design/words" />
 
 ```mermaid "Product" in three contexts. Only the number is shared.
 flowchart TD

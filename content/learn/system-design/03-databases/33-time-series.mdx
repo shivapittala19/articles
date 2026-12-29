@@ -4,6 +4,7 @@ summary: Millions of small measurements a second, written once, read as curves, 
 goals: ["Say what makes measurements special", "Explain how a value shrinks from 16 bytes to about 1.5", "Avoid the mistake that kills most monitoring systems"]
 needs: [inside-a-database, sharding]
 icon: chart
+cover: { viz: engine/partitions, step: 2 }
 checked: 2026-12-28
 takeaways: ["Measurements arrive in time order, are never changed, and are read as ranges.", "Neighbouring values look alike, so storing differences makes them tiny.", "Every new combination of labels is a new series. Never put a user id into a label."]
 related: [observability, stream-processing, analytics]
@@ -54,6 +55,8 @@ def unpack_times(packed):
 `[1000, 1010, 1020, 1030, 1041]` becomes `[1000, 10, 0, 0, 1]`. Nearly all zeros, and a zero needs just one bit. Facebook's Gorilla paper describes this together with a similar trick for the values, and reports an average of [1.37 bytes a point](https://www.vldb.org/pvldb/vol8/p1816-teller.pdf) instead of 16. Prometheus uses the same idea.
 
 ## How it's stored
+
+<Viz name="engine/partitions" />
 
 ```mermaid New data in memory, older data in blocks by time, old data only as averages.
 flowchart TD

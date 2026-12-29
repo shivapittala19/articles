@@ -4,6 +4,7 @@ summary: Addresses for things, verbs from HTTP, and answers that stay the same f
 goals: ["Design clear URLs, errors and versions", "Choose the right kind of pagination", "Change an API without breaking anyone"]
 needs: [http-and-tls]
 icon: globe
+cover: { viz: tables/paging, step: 4 }
 checked: 2026-12-28
 takeaways: ["Name things, not actions. The method is the action.", "Use cursors for long lists. Offsets get slow and skip rows.", "An API is a promise. You may add. You may not take away."]
 related: [graphql-and-grpc, idempotency, rate-limiting, api-gateways]
@@ -54,6 +55,8 @@ Programs read `type`, which never changes. People read `detail`, which may. The 
 ## Pagination: the part that breaks later
 
 Never return "all orders". On the first day it's 12, and in three years it's 4 million. There are two ways to give out pages.
+
+<Viz name="tables/paging" />
 
 **Offset**: `GET /orders?limit=20&offset=40`. Skip 40, give 20. Easy, and you can jump to page 9. Two problems:
 
