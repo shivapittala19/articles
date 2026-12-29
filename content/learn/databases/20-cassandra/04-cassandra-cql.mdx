@@ -1,0 +1,133 @@
+---
+title: "CQL: the language"
+summary: "Like SQL, but with sharp edges. Every command, what's not allowed and why, conditions, batches, and the new indexes."
+needs: [cassandra-modelling]
+goals: ["Read and write with CQL", "Know the traps of INSERT, IN and ALLOW FILTERING", "Use the new indexes sensibly"]
+cover: { viz: widecolumn/again, step: 2 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["`INSERT` and `UPDATE` are the same: both overwrite.", "`ALLOW FILTERING` means: read everything.", "A batch isn't for speed."]
+related: [cassandra-modelling, cassandra-consistency, dynamodb-query]
+sources: [["CQL: definitions", "https://cassandra.apache.org/doc/latest/cassandra/developing/cql/definitions.html"], ["Data manipulation", "https://cassandra.apache.org/doc/latest/cassandra/developing/cql/dml.html"], ["Storage-attached indexing", "https://cassandra.apache.org/doc/latest/cassandra/developing/cql/indexing/sai/sai-concepts.html"], ["Vector search", "https://cassandra.apache.org/doc/latest/cassandra/vector-search/concepts.html"]]
+---
+## Write
+
+```cql
+INSERT INTO messages_by_room (room, month, sent_at, id, sender, body)
+VALUES (7, '2026-12', toTimestamp(now()), uuid(), 'asha', 'Hi') USING TTL 2592000;
+
+UPDATE messages_by_room SET body = 'Hello' WHERE room = 7 AND month = '2026-12' AND sent_at = ? AND id = ?;
+DELETE body FROM messages_by_room WHERE room = 7 AND month = '2026-12' AND sent_at = ? AND id = ?;
+DELETE FROM messages_by_room WHERE room = 7 AND month = '2026-12';
+```
+
+- `INSERT` on an existing key **overwrites**. `UPDATE` on a missing one **creates**. Both are "write this", without looking. That's why they're so quick.
+- `USING TTL 2592000`: gone after 30 days. For a whole table: `WITH default_time_to_live = …`.
+- Writing `null` is a deletion, so a [tombstone](/learn/databases/cassandra-storage). With prepared statements, leave values out instead of sending `null`.
+
+## Read
+
+```cql
+SELECT sender, body FROM messages_by_room WHERE room = 7 AND month = '2026-12' ORDER BY sent_at DESC LIMIT 50;
+SELECT sent_at, body FROM messages_by_room WHERE room = 7 AND month IN ('2026-11', '2026-12');
+SELECT room, count(*) FROM members_by_room GROUP BY room;
+SELECT * FROM messages_by_room PER PARTITION LIMIT 1;
+```
+
+| | |
+|---|---|
+| No join, no subquery | Prepare it when writing |
+| `count(*)`, `GROUP BY` | Only over one partition is it reasonable. Over a table, everything is read |
+| `IN` with many partition keys | The coordinator has to fetch all. Better several requests in parallel from your program |
+| Large results | The driver fetches in pages of 5,000 rows |
+
+### ALLOW FILTERING
+
+```cql
+SELECT * FROM users_by_id WHERE email = 'asha@example.com';
+-- InvalidRequest: Cannot execute this query as it might involve data filtering … use ALLOW FILTERING
+```
+
+Cassandra refuses because it would have to read **all** rows on **all** nodes. The message offers a way out that isn't one. With ten rows it works, with ten million it brings the cluster to its knees. The honest answer is a table `users_by_email`, or an index. Inside **one** small partition it's all right.
+
+## Conditions
+
+```cql
+INSERT INTO users_by_email (email, id) VALUES ('asha@example.com', ?) IF NOT EXISTS;
+UPDATE seats SET holder = 'asha' WHERE show = 7 AND seat = 17 IF holder = null;
+```
+
+The answer has a column `[applied]`: `true` or `false`, and then what's there. The nodes really agree beforehand (Paxos). That takes about **four trips** instead of one. For user names and seats, yes. Not for everything. And never mix writes with and without `IF` on the same row.
+
+<Viz name="widecolumn/onlyIf" />
+
+## Batches
+
+`BEGIN BATCH … APPLY BATCH` isn't for loading quickly. On the contrary: the coordinator has to pass on everything to many nodes. It has two uses:
+
+1. **Logged** (the usual one): several tables shall end up the same. All arrive, but not at the same moment, and others see in-between states.
+2. All in **the same partition**: then it's one single write, all or nothing.
+
+From 5 KB there's a warning in the log, from 50 KB it's refused. For loading: many single prepared inserts **at the same time**.
+
+## Indexes
+
+Since 5.0 there are *storage-attached indexes* (SAI), the first ones that can be recommended:
+
+```cql
+CREATE INDEX messages_sender ON messages_by_room (sender) USING 'sai';
+SELECT * FROM messages_by_room WHERE room = 7 AND month = '2026-12' AND sender = 'asha';
+```
+
+**With** the partition key they're quick: only three nodes are asked. **Without** it, all nodes are asked. With few requests that's fine, but it doesn't grow with more servers. So an index complements a good model, it doesn't replace one. The old kind (`CREATE INDEX` without `USING`) rather not.
+
+### Similar things
+
+```cql
+CREATE TABLE products (id uuid PRIMARY KEY, name text, meaning vector<float, 384>);
+CREATE INDEX ON products (meaning) USING 'sai' WITH OPTIONS = {'similarity_function': 'cosine'};
+SELECT name, similarity_cosine(meaning, ?) FROM products ORDER BY meaning ANN OF ? LIMIT 10;
+```
+
+The [vectors](/learn/cloud/ai-platforms) come from a language model. Good if the data is in Cassandra anyway.
+
+## Structure
+
+```cql
+ALTER TABLE users_by_id ADD phone text;                     -- immediately, nothing is rewritten
+ALTER TABLE users_by_id DROP phone;
+TRUNCATE users_by_id;                                       -- all nodes have to be there
+CREATE TYPE address (city text, pin text);
+```
+
+The primary key can't be changed. A new table, write to both, copy, switch. And make changes to the structure from **one** place, one after another. Two at the same time have been a source of real damage (in 6.0 that's solved).
+
+## Compared with SQL
+
+| SQL | CQL |
+|---|---|
+| `INSERT` fails if it exists | It overwrites. `IF NOT EXISTS` asks beforehand |
+| `UPDATE … WHERE` any condition | Only with the full key |
+| `UPDATE t SET n = n + 1` | Only with the type `counter` |
+| `JOIN` | – |
+| `WHERE` anything | Key, from left to right, or an index |
+| Transaction | Batch in one partition. `IF` for one partition |
+| `NULL` | "Isn't there" |
+
+## Interview questions
+
+<Check q="Why does Cassandra refuse a query that would be harmless in SQL?">
+It only allows what stays quick at any size. Without the partition key, all nodes would have to read everything. In SQL you notice that when the table has grown. Here at once.
+</Check>
+<Check q="Are batches quicker?">
+No, usually slower, since one node has to coordinate everything. They're for keeping several tables in step, or for one partition. For speed: many requests at the same time.
+</Check>
+<Check q="What does IF NOT EXISTS cost?">
+An agreement among the copies with Paxos, about four trips over the network instead of one. If many want the same row, it gets slow and fails more often.
+</Check>
+
+## Try it yourself
+
+1. Write "take a user name" so that only one person can get it.
+2. Which of these queries work without `ALLOW FILTERING` with `((sensor, day), at)`? `sensor = 1`; `sensor = 1 AND day = …`; `… AND value > 30`.
+3. Why is a table that has `UPDATE`s of all columns with `null` a problem?

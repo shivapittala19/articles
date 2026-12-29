@@ -1,0 +1,91 @@
+---
+title: "DynamoDB"
+summary: "A database without servers, without versions, without a maintenance window. In exchange you have to know your questions beforehand."
+needs: [kinds-of-databases]
+goals: ["Explain partition key and sort key", "Say why it's as quick with ten billion items as with ten", "Decide whether it fits"]
+cover: { viz: widecolumn/home, step: 3 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["The partition key says where, the sort key says in which order.", "No joins, no sums, no questions you didn't plan for.", "You pay for what's read, not for what's returned."]
+related: [cloud/nosql-databases, mongodb, cassandra, system-design/consistent-hashing]
+sources: [["DynamoDB Developer Guide", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html"], ["Amazon DynamoDB: a scalable, predictably performant and fully managed NoSQL database service (2022)", "https://www.usenix.org/conference/atc22/presentation/elhemali"], ["Document history", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DocumentHistory.html"]]
+---
+At Amazon, on a big sales day, millions of carts are filled at the same moment. A database that gets slower with its size would be the end of the evening. So they gave up nearly everything that makes slow: joins, free searching, sorting by anything you like. What's left always takes a few milliseconds, whatever the size.
+
+<Viz name="widecolumn/home" />
+
+## The words
+
+| | |
+|---|---|
+| **Table** | Holds items. No fixed columns, only the key is fixed |
+| **Item** | A thing with attributes, up to 400 KB |
+| **Partition key** (HASH) | Says on which partition it lies |
+| **Sort key** (RANGE) | The order within. Optional |
+| **Item collection** | All items with the same partition key |
+
+Partition key and sort key together are the primary key, so each combination exists only once.
+
+```py dynamo
+table.get_item(Key={"PK": "C#1", "SK": "INFO"})["Item"]
+```
+```text out
+{'PK': 'C#1', 'SK': 'INFO', 'name': 'Asha Rao', 'email': 'asha@example.com', 'city': 'Bengaluru'}
+```
+
+`table` is our shop with some customers, orders and products. You can [download it](/data/shop_dynamodb.py). Why the names are `PK` and `SK` is explained in [Modelling](/learn/databases/dynamodb-modelling).
+
+## What you don't do
+
+No server, no version, no patches, no disks, no replica to set up. Every write is stored in **three data centres** before you hear "done". Every table grows by itself. There's an API over HTTPS, and nothing else.
+
+## What you give up
+
+| You want | Here |
+|---|---|
+| Joins | Several requests, or store it together |
+| `SUM`, `COUNT`, `GROUP BY` | Compute along the way, or export and ask with Athena |
+| "All customers from Kochi" | An index planned for it |
+| A new question next month | A new index, or a rebuild |
+| Text search | OpenSearch next to it, filled by itself (zero-ETL) |
+| Run it elsewhere | Hardly. The data can be exported, the design can't. (Alternator from ScyllaDB and ExtendDB speak the same language) |
+
+## Good and bad
+
+<Trade gain={["The same speed at any size", "No operation at all", "Pay per request, zero if nobody comes", "Fits well with Lambda"]} cost={["You need to know the questions first", "Tied to AWS", "A bad key can't be repaired, only replaced", "With steady, high load often dearer than a server"]} />
+
+<Fit yes={["Known, simple questions by key: carts, sessions, profiles, devices, games", "Load that jumps up and down", "Small teams on AWS that don't want to run anything", "Really large"]} no={["Reports, free searching", "You don't know yet what the app will be", "Many relationships", "It must also run outside AWS"]} />
+
+## A bit of history
+
+In 2004 a relational database at Amazon failed in the Christmas season. An analysis showed: 70% of the requests fetched **one row by its key**. In 2007 a famous paper came of it, *Dynamo*. [Cassandra](/learn/databases/cassandra) and others are its descendants. The service DynamoDB came in 2012 and shares little more than the name with the paper: it has a leader for each partition.
+
+What's new: since 2025 [strong consistency over regions](/learn/databases/dynamodb-operations), up to eight attributes in the key of an index, and in 2026 [vector indexes](/learn/databases/dynamodb-indexes) and loading in bulk.
+
+## Trying it out
+
+```bash
+docker run -p 8000:8000 amazon/dynamodb-local
+aws dynamodb list-tables --endpoint-url http://localhost:8000
+```
+
+Or in the tests of your program: `moto`, as on these pages. **NoSQL Workbench** draws your model and is free. In the cloud, a small table costs cents.
+
+## Interview questions
+
+<Check q="Why is DynamoDB as quick with a billion items as with a thousand?">
+The hash of the partition key leads directly to the partition. Within it, a tree over the sort key leads to the place. The number of partitions doesn't matter for a single request.
+</Check>
+<Check q="What makes a good partition key?">
+Many different values, evenly asked for, and known in every request. User or order, not status or date.
+</Check>
+<Check q="DynamoDB or MongoDB?">
+DynamoDB: no operation, any size, but only planned questions by key, and only on AWS. MongoDB: free queries, indexes on anything, aggregations, runs anywhere, but servers to look after or Atlas.
+</Check>
+
+## Try it yourself
+
+1. Write down the five most frequent questions of your app. How many of them ask by a key?
+2. Which partition key would the messages of a chat app have? Which sort key?
+3. Start DynamoDB local, and create the shop.

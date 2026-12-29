@@ -1,0 +1,134 @@
+---
+title: "Query and Scan"
+summary: "Reading many items: by key, by range, page by page. And why a filter doesn't make anything quicker or cheaper."
+needs: [dynamodb-items]
+goals: ["Write queries with a sort key", "Explain what a filter costs", "Page correctly"]
+cover: { viz: widecolumn/filter, step: 2 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["`Query` needs exactly one partition key.", "The filter works after reading. You pay before.", "An empty page isn't the end. Only a missing `LastEvaluatedKey` is."]
+related: [dynamodb-indexes, dynamodb-capacity, system-design/rest-api-design]
+sources: [["Querying tables", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Query.html"], ["Scanning tables", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Scan.html"]]
+---
+## Query
+
+One partition, and a range of the sort key:
+
+```py dynamo
+table.query(KeyConditionExpression=Key("PK").eq("C#1") & Key("SK").begins_with("ORDER#"), ProjectionExpression="SK, amount")["Items"]
+```
+```text out
+{'SK': 'ORDER#2026-09-03#101', 'amount': 1400}
+{'SK': 'ORDER#2026-10-05#103', 'amount': 1440}
+{'SK': 'ORDER#2026-11-02#106', 'amount': 2620}
+```
+
+| For the sort key | |
+|---|---|
+| `=`, `<`, `<=`, `>`, `>=` | |
+| `BETWEEN a AND b` | From, to |
+| `begins_with(SK, 'ORDER#2026-1')` | Beginning |
+
+Not possible: contains, ends with, or, not. And the partition key only with `=`.
+
+The latest two:
+
+```py dynamo
+table.query(KeyConditionExpression=Key("PK").eq("C#1") & Key("SK").begins_with("ORDER#"), ScanIndexForward=False, Limit=2, ProjectionExpression="SK, amount")["Items"]
+```
+```text out
+{'SK': 'ORDER#2026-11-02#106', 'amount': 2620}
+{'SK': 'ORDER#2026-10-05#103', 'amount': 1440}
+```
+
+`ScanIndexForward=False` means backwards. The strange name has historical reasons. You can only sort by the sort key.
+
+## The filter
+
+<Viz name="widecolumn/filter" />
+
+```py dynamo
+r = table.query(KeyConditionExpression=Key("PK").eq("C#1"), FilterExpression=Attr("status").eq("paid"))
+r["ScannedCount"], r["Count"], r["Items"][0]["SK"]
+```
+```text out
+(4, 1, 'ORDER#2026-10-05#103')
+```
+
+Four read and paid for, one returned. `ScannedCount` and `Count`: if they're far apart, a key is missing.
+
+<Note kind="trap" title="Limit counts before the filter">
+`Limit=10` with a filter means: **read** ten, then filter. You may get three, or none at all, although there are more further on. So go on reading until you have enough.
+</Note>
+
+## Page by page
+
+Each answer has 1 MB at most. If there's more, it contains a bookmark:
+
+```py dynamo
+def pages(size, **what):
+    start = {}
+    while True:
+        r = table.query(Limit=size, **what, **start)
+        yield r["Items"]
+        if "LastEvaluatedKey" not in r: return
+        start = {"ExclusiveStartKey": r["LastEvaluatedKey"]}
+
+[len(p) for p in pages(10, KeyConditionExpression=Key("PK").eq("C#1"))]
+r = table.query(KeyConditionExpression=Key("PK").eq("C#1") & Key("SK").begins_with("ORDER#"), Limit=2); r["LastEvaluatedKey"]
+```
+```text out
+[4]
+{'PK': 'C#1', 'SK': 'ORDER#2026-10-05#103'}
+```
+
+- For a website: turn the bookmark into a text (base64) and give it to the browser for "next page". Check when it comes back that it belongs to this person.
+- "Page 7 of 40" isn't possible. There's no skipping and no quick count.
+- The end is where `LastEvaluatedKey` is **missing**, not where `Items` is empty.
+
+## Scan
+
+```py dynamo
+r = table.scan(FilterExpression=Attr("city").eq("Bengaluru"), ProjectionExpression="#n", ExpressionAttributeNames={"#n": "name"})
+r["ScannedCount"], [i["name"] for i in r["Items"]]
+```
+```text out
+(12, ['Asha Rao', 'Sara Khan'])
+```
+
+Reads **everything**. All right for:
+
+- tiny tables, such as settings,
+- one-time work: export, migration. With `Segment` and `TotalSegments` in parallel, with `Limit` slowly,
+- a [sparse index](/learn/databases/dynamodb-indexes) in which everything is wanted.
+
+For large exports take *Export to S3*. That doesn't burden the table at all.
+
+## Which operation?
+
+| I have… | |
+|---|---|
+| The whole key | `GetItem`. The cheapest |
+| Up to 100 whole keys | `BatchGetItem` |
+| The partition key | `Query` |
+| Another attribute | `Query` on an [index](/learn/databases/dynamodb-indexes) |
+| Nothing | `Scan`, or a better design |
+
+## Interview questions
+
+<Check q="What's the difference between Query and Scan?">
+`Query` reads one partition, a range of the sort key. `Scan` reads the whole table. A filter doesn't change that, it only throws away afterwards.
+</Check>
+<Check q="Your query with Limit 20 returns 3 items, though there are more. Why?">
+There's a filter, or 1 MB was reached. `Limit` counts what's read. Go on with `LastEvaluatedKey`.
+</Check>
+<Check q="How do you count items?">
+`Select="COUNT"` reads everything all the same and costs as much. The table's own number (`ItemCount`) is about six hours old. For exact numbers keep a counter along.
+</Check>
+
+## Try it yourself
+
+1. Asha's orders in October, with a single condition on the sort key.
+2. The function `pages`, so that it gives exactly 20 results in spite of a filter.
+3. What does a `Scan` over 100 GB cost? (The [next but one lesson](/learn/databases/dynamodb-capacity) has the numbers.)

@@ -1,0 +1,120 @@
+---
+title: "Project, commands and interview"
+summary: "A URL shortener with counters and limits, start to finish. Then all operations on one page, and the usual questions."
+needs: [dynamodb-modelling, dynamodb-transactions]
+goals: ["Build a small service completely", "Find the right operation", "Answer the usual questions"]
+cover: { viz: design/shortCode, step: 2 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["Four questions, one table, no index: a good model is often small.", "Conditions do the work of a transaction."]
+related: [system-design/url-shortener, mongodb-interview, redis-interview]
+sources: [["API reference", "https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/Welcome.html"], ["DynamoDB Developer Guide", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html"]]
+---
+## Project: short links
+
+<Viz name="design/shortCode" />
+
+| | Question | Per second |
+|---|---|---|
+| Q1 | Where does `/k3f9` lead? | 5,000 |
+| Q2 | Create a short link | 10 |
+| Q3 | My links, newest first | 5 |
+| Q4 | How many clicks per day? | 1 |
+
+| PK | SK | |
+|---|---|---|
+| `LINK#k3f9` | `INFO` | `url`, `owner`, `expires` |
+| `LINK#k3f9` | `DAY#2026-12-30` | `clicks` |
+| `USER#asha` | `LINK#2026-12-30T10:00#k3f9` | `code`, `url` |
+
+Four questions, no index. Q3 is answered by a small copy at the user.
+
+```py dynamo
+import hashlib
+ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+def make(owner, url, now, salt=0):
+    n = int(hashlib.sha256(f"{url}{owner}{salt}".encode()).hexdigest(), 16); code = ""
+    for _ in range(5): n, r = divmod(n, len(ALPHABET)); code += ALPHABET[r]
+    try: table.put_item(Item={"PK": f"LINK#{code}", "SK": "INFO", "url": url, "owner": owner}, ConditionExpression="attribute_not_exists(PK)")
+    except db.exceptions.ConditionalCheckFailedException: return make(owner, url, now, salt + 1)       # taken: another one
+    table.put_item(Item={"PK": f"USER#{owner}", "SK": f"LINK#{now}#{code}", "code": code, "url": url})
+    return code
+
+def follow(code, day):
+    i = table.get_item(Key={"PK": f"LINK#{code}", "SK": "INFO"}).get("Item")
+    if not i: return None
+    table.update_item(Key={"PK": f"LINK#{code}", "SK": f"DAY#{day}"}, UpdateExpression="ADD clicks :one", ExpressionAttributeValues={":one": 1})
+    return i["url"]
+
+a = make("asha", "https://example.com/tea", "2026-12-29T10:00"); b = make("asha", "https://example.com/tea", "2026-12-30T10:00")
+a, b, a != b
+for day in ["2026-12-29"] * 2 + ["2026-12-30"] * 3: follow(a, day)
+follow(a, "2026-12-30"), follow("nope", "2026-12-30")
+[(i["SK"], i["clicks"]) for i in table.query(KeyConditionExpression=Key("PK").eq(f"LINK#{a}") & Key("SK").begins_with("DAY#"))["Items"]]
+[i["code"] for i in table.query(KeyConditionExpression=Key("PK").eq("USER#asha"), ScanIndexForward=False)["Items"]] == [b, a]
+```
+```text out
+('22mzn', 'c56a8', True)
+('https://example.com/tea', None)
+[('DAY#2026-12-29', 2), ('DAY#2026-12-30', 4)]
+True
+```
+
+**What's missing for real life**
+
+- A link that goes viral: 5,000 clicks a second on **one** item. Reading: a cache (CloudFront keeps the redirect for a minute). Counting: spread over ten items, or via a queue in portions.
+- `follow` waits for the counter. Better answer first and count afterwards.
+- If the second `put_item` in `make` fails, the link is missing from the list. Transaction, or a stream that writes the copy.
+- Expiry with TTL, plus a check when reading.
+- Links to bad pages: check against a list.
+
+## All operations
+
+| | |
+|---|---|
+| `PutItem`, `GetItem`, `UpdateItem`, `DeleteItem` | One item |
+| `BatchGetItem`, `BatchWriteItem` | Up to 100 and 25, no guarantee for all |
+| `TransactWriteItems`, `TransactGetItems` | Up to 100, all or nothing |
+| `Query`, `Scan` | Several items |
+| `SearchVectors` | Similar ones (2026) |
+| `ExecuteStatement`, `BatchExecuteStatement`, `ExecuteTransaction` | The same as PartiQL |
+| `CreateTable`, `UpdateTable`, `DescribeTable`, `DeleteTable` | Tables and indexes |
+| `UpdateTimeToLive` | Expiry |
+| `UpdateContinuousBackups`, `RestoreTableToPointInTime` | Back to a second |
+| `CreateBackup`, `RestoreTableFromBackup` | Copies |
+| `ExportTableToPointInTime`, `ImportTable`, `StartBulkPutItems` | S3 |
+| `PutResourcePolicy` | Rights for other accounts |
+
+| Functions in conditions | |
+|---|---|
+| `attribute_exists(a)`, `attribute_not_exists(a)` | |
+| `attribute_type(a, :t)` | |
+| `begins_with(a, :p)`, `contains(a, :v)` | |
+| `size(a)` | Length |
+| `=`, `<>`, `<`, `BETWEEN`, `IN`, `AND`, `OR`, `NOT` | |
+
+## Interview questions
+
+<Check q="Explain partition key and sort key.">The first decides, through a hash, on which partition an item lies. The second orders the items there and allows ranges.</Check>
+<Check q="What's an item collection?">All items with the same partition key, table and local indexes together.</Check>
+<Check q="Strongly or eventually consistent?">Default is eventually: half the price, may be a moment old. Strong only from the table, not from a GSI.</Check>
+<Check q="What are the limits you know by heart?">400 KB per item, 1 MB per page, 25 and 100 per batch, 100 per transaction, 1,000 write and 3,000 read units per partition, 20 GSI.</Check>
+<Check q="How does DynamoDB store something safely?">Three copies in three data centres. A leader per partition writes to the log, and as soon as two have it, it counts.</Check>
+<Check q="How do you avoid a hot partition?">A key with many values, evenly used. Otherwise a number behind it, a cache, or splitting the item.</Check>
+<Check q="How do you do a join?">Not at all. Store together, copy, or ask twice.</Check>
+<Check q="How do you do optimistic locking?">A version number: `SET version = version + 1` with the condition `version = :seen`.</Check>
+<Check q="What's the difference between TTL and deleting?">TTL is free, but comes hours to days late.</Check>
+<Check q="DynamoDB or Aurora?">Known questions by key, jumping load, any size: DynamoDB. Relationships, reports, changing questions: a relational one.</Check>
+<Check q="How do you get reports?">Export to S3 and ask with Athena, or zero-ETL to a warehouse. Not with `Scan`.</Check>
+
+**Design a leaderboard.** `PK = GAME#7`, index with the points as sort key: the top ten is one query. But "what's my place?" isn't possible, since there's no counting. For that [Redis](/learn/databases/redis-collections) next to it.
+
+**Design a waiting list for events.** `PK = EVENT#7`, `SK = WAIT#time#person`. A free place: `Query` with `Limit=1`, then a transaction: delete from the list, create the ticket, both with a condition. If somebody else was quicker, take the next.
+
+## Try it yourself
+
+1. Add an expiry to the short links.
+2. Make the counter safe for 5,000 clicks a second.
+3. Write the whole table as infrastructure code, with PITR, deletion protection and TTL.

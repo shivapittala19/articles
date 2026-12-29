@@ -1,0 +1,113 @@
+---
+title: "Indexes: asking by something else"
+summary: "Global and local indexes, sparse ones, keys of several attributes, and the new search by similarity."
+needs: [dynamodb-query]
+goals: ["Create an index for a new question", "Use a sparse index as a list of what's open", "Know the limits of each kind"]
+cover: { viz: widecolumn/mirror, step: 2 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["A GSI is a copy with another key. It follows a moment later.", "Items without the key aren't in it. That's a feature.", "Each index is paid for with every write."]
+related: [dynamodb-modelling, dynamodb-capacity, mongodb-indexes]
+sources: [["Global secondary indexes", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GSI.html"], ["Multi-attribute keys in GSIs", "https://aws.amazon.com/about-aws/whats-new/2025/11/amazon-dynamodb-multi-attribute-composite-keys-global-secondary-indexes"], ["Quotas", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html"], ["Requirements for vector indexes", "https://docs.amazonaws.cn/amazondynamodb/latest/developerguide/VectorSearch.Requirements.html"]]
+---
+<Viz name="widecolumn/mirror" />
+
+Our table has an index `GSI1`, in which orders lie under their status:
+
+```py dynamo
+table.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq("STATUS#shipped") & Key("GSI1SK").gte("2026-10-01"), ProjectionExpression="PK, SK, amount")["Items"]
+```
+```text out
+{'PK': 'C#5', 'SK': 'ORDER#2026-10-21#105', 'amount': 1170}
+{'PK': 'C#1', 'SK': 'ORDER#2026-11-02#106', 'amount': 2620}
+```
+
+## Two kinds
+
+| | Global (GSI) | Local (LSI) |
+|---|---|---|
+| Partition key | Any | The same as the table |
+| Sort key | Any | Another one |
+| Create | Any time | **Only together with the table** |
+| How many | 20, more on request | 5 |
+| Reading | Always a moment behind | The latest state is possible |
+| Limit | None | 10 GB per partition key, table included |
+| Capacity | Its own | The table's |
+
+Nearly always take a **GSI**. An LSI can never be removed, and its 10 GB limit stops writes for good customers, of all people.
+
+## What goes in
+
+| Projection | |
+|---|---|
+| `ALL` | Everything. The most convenient, twice the storage |
+| `KEYS_ONLY` | Only the keys. Then a `GetItem` for each |
+| `INCLUDE` | Keys and what you name |
+
+If you often change an attribute that isn't in the index, the index isn't written. That saves money.
+
+## Sparse
+
+The office wants "all open orders". Give an attribute `openSince` only to those that are open. In an index with this key there are only these, and you can even `Scan` it without a guilty conscience.
+
+```py dynamo
+db.update_table(TableName="shop", AttributeDefinitions=[{"AttributeName": "openSince", "AttributeType": "S"}],
+    GlobalSecondaryIndexUpdates=[{"Create": {"IndexName": "open", "KeySchema": [{"AttributeName": "openSince", "KeyType": "HASH"}], "Projection": {"ProjectionType": "ALL"}}}])["TableDescription"]["TableName"]
+table.update_item(Key={"PK": "C#5", "SK": "ORDER#2026-12-01#108"}, UpdateExpression="SET openSince = :d", ExpressionAttributeValues={":d": "2026-12-01"})["ResponseMetadata"]["HTTPStatusCode"]
+[(i["SK"], i["openSince"]) for i in table.scan(IndexName="open")["Items"]]
+```
+```text out
+shop
+200
+[('ORDER#2026-12-01#108', '2026-12-01')]
+```
+
+An index on a table that's already full is filled in the background. Up to 50 TB you needn't ask AWS first.
+
+## Several attributes in the key
+
+It used to be necessary to glue values together: `"KA#Bengaluru#560001"`. Since November 2025 the key of a GSI can consist of up to **four** attributes for the partition and **four** for sorting:
+
+```py
+"KeySchema": [
+    {"AttributeName": "tenant", "KeyType": "HASH"}, {"AttributeName": "status", "KeyType": "HASH"},
+    {"AttributeName": "priority", "KeyType": "RANGE"}, {"AttributeName": "createdAt", "KeyType": "RANGE"},
+]
+```
+
+In a query, **all** partition attributes with `=`, and the sort attributes from the left: `priority = 1 AND createdAt > …` works, `createdAt` alone doesn't. The table itself still has one of each.
+
+## Uneven indexes
+
+An index with `status` as its key has three partition keys. Everything shipped is in one. For a small shop that's fine, for a large one it's [too hot](/learn/databases/dynamodb-capacity), and then **writes to the table** are slowed down too. Better: `STATUS#shipped#2026-10`, or a number from 0 to 9 at the end, and ask ten times.
+
+## Finding what's similar
+
+Since August 2026 DynamoDB can compare [vectors](/learn/cloud/ai-platforms):
+
+```py
+db.search_vectors(TableName="shop", IndexName="meaning", TopK=10,
+    SearchVector=[0.12, -0.03, ...],                      # from a language model
+    SearchConditionExpression="category = :c", ExpressionAttributeValues={":c": {"S": "home"}})
+```
+
+Up to 4,096 dimensions, 100 results at most, 5 such indexes per table, only with on-demand billing. With `COSINE` and `EUCLIDEAN` a **small** number means similar, with `DOT_PRODUCT` a large one. There's no search by words in DynamoDB, though. For that, OpenSearch next to it.
+
+## Interview questions
+
+<Check q="GSI or LSI?">
+Nearly always GSI: any key, at any time, no size limit. LSI only if you need the latest state by another sort key, and the partitions certainly stay under 10 GB.
+</Check>
+<Check q="What's a sparse index?">
+One whose key only some items have. It contains only these. Ideal for "all open", "all with errors", without reading past millions of finished ones.
+</Check>
+<Check q="Why do you sometimes not find in a GSI what you've just written?">
+It's updated a moment afterwards, usually in milliseconds. A consistent read isn't possible on a GSI. If you need certainty, read from the table.
+</Check>
+
+## Try it yourself
+
+1. An index for "find a customer by email". Is the email unique then? (No! See [Transactions](/learn/databases/dynamodb-transactions).)
+2. When order 108 is sent, what has to happen with `openSince`?
+3. What does an order cost in writes with three indexes?

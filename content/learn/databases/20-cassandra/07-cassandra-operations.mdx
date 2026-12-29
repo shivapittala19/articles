@@ -1,0 +1,123 @@
+---
+title: "Running a cluster"
+summary: "Growing, replacing, saving, securing, and the numbers that tell you early. The part nobody mentions when recommending Cassandra."
+needs: [cassandra-storage, cassandra-consistency]
+goals: ["Add and replace nodes", "Make a backup across the cluster", "Read nodetool"]
+cover: { viz: widecolumn/hint, step: 5 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["Never let the disk get fuller than about 60%.", "One node at a time. Always.", "Without somebody who takes care of it: better as a service."]
+related: [system-design/backup-and-recovery, system-design/observability, cassandra-consistency]
+sources: [["Topology changes", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/topo_changes.html"], ["Backups", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/backups.html"], ["Monitoring", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/metrics.html"], ["Security", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/security.html"]]
+---
+## nodetool
+
+| | |
+|---|---|
+| `nodetool status shop` | Who's there? `UN` good, `DN` down, `UJ` joining, `UL` leaving |
+| `nodetool tpstats` | Queues. *Dropped* should be 0 |
+| `nodetool compactionstats` | Is tidying up keeping pace? |
+| `nodetool tablestats shop.t` | Size, files, largest partition, tombstones |
+| `nodetool tablehistograms shop t` | Distribution of times and sizes |
+| `nodetool proxyhistograms` | How long requests take, seen from the coordinator |
+| `nodetool describecluster` | Do all have the same structure? |
+| `nodetool drain` | Before switching off: write everything to disk |
+
+## Growing
+
+Set up the new one, name the seeds, start. It takes over its share and copies. Then, on the **old** ones, one after another: `nodetool cleanup`, because they still have what they've given away.
+
+- One at a time, at least two minutes apart, and wait for `UN`.
+- Not only when the disks are full: joining needs disk space and power on the old ones.
+- **Doubling** is the smoothest step.
+
+**Taking away**: `nodetool decommission` on the node itself. If it's dead: `nodetool removenode`. **Replacing** a dead one: start a new one with `-Dcassandra.replace_address_first_boot=<old address>`. It takes over exactly its place.
+
+<Viz name="widecolumn/hint" />
+
+## Backup
+
+Three copies aren't a [backup](/learn/databases/mongodb-operations): `TRUNCATE` works on all of them.
+
+```bash
+nodetool snapshot -t before-release shop       # on every node, takes a second
+nodetool clearsnapshot -t before-release
+```
+
+A snapshot only makes **hard links** to the files, since they never change. So it's immediate and at first takes no space. After that, copy it away: with **Medusa** to S3, for all nodes together. Restoring: into a cluster with the same number of tokens per node directly, otherwise with `sstableloader`.
+
+Before `TRUNCATE` and `DROP` Cassandra makes a snapshot by itself (`auto_snapshot`). That's saved many a weekend. It also takes up space until somebody deletes it.
+
+## Security
+
+By default **anyone** can do anything. For a real system:
+
+```yaml
+authenticator: PasswordAuthenticator
+authorizer: CassandraAuthorizer
+client_encryption_options: { enabled: true, optional: false, keystore: conf/server.jks }
+server_encryption_options: { internode_encryption: all, keystore: conf/server.jks, truststore: conf/trust.jks }
+```
+
+```cql
+ALTER KEYSPACE system_auth WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};   -- then repair it
+CREATE ROLE ops WITH PASSWORD = '…' AND LOGIN = true AND SUPERUSER = true;                       -- then remove "cassandra"
+CREATE ROLE shop_app WITH PASSWORD = '…' AND LOGIN = true;
+GRANT SELECT ON KEYSPACE shop TO shop_app;
+GRANT MODIFY ON TABLE shop.messages_by_room TO shop_app;
+```
+
+The first line is important: the accounts have only **one** copy by default. If this node fails, nobody can log in. In 5.0 there's also masking of columns (`email text MASKED WITH mask_inner(1, null)`) and rights by network address. Ports: 9042 for programs, 7000 or 7001 only between nodes, 7199 (JMX) only locally.
+
+## What to watch
+
+| | Worrying |
+|---|---|
+| Disk | Over 60%. Compaction and repair need space |
+| Pending compactions | Growing for hours |
+| Dropped messages | More than 0 |
+| Pauses of Java (GC) | Over 500 ms |
+| Read latency p99 | Doubled |
+| Files per read, tombstones per read | Over 10, over 1,000 |
+| Largest partition | Over 100 MB |
+| Hints | Being written: somebody's away |
+| Last repair | Over 7 days ago |
+| Difference of the clocks | Over some milliseconds |
+
+## Upgrading
+
+One node after the other: `nodetool drain`, stop, new version, start, wait for `UN`, `nodetool upgradesstables`. Meanwhile **no** changes to the structure, no repair, no new nodes. Only from one large version to the next. The drivers beforehand.
+
+## If something's wrong
+
+| | First look | Usually |
+|---|---|---|
+| Reads slow | `tablehistograms`, `TRACING ON` | Tombstones, a large partition, too many files |
+| Writes slow or timing out | `tpstats`, `compactionstats`, GC log | Disk can't keep up, one node has a long pause |
+| One node hotter than the others | `tablestats`, `nodetool toppartitions` | A popular key |
+| Deleted rows are back | Was a node away for over 10 days? | No repair |
+| `OutOfMemoryError` | Large partitions, large batches, `IN` with hundreds | The model |
+| Different answers each time | Level `ONE`, or no repair | `LOCAL_QUORUM`, repair |
+| Disk full | `clearsnapshot`! | Forgotten snapshots |
+
+## Do it yourself?
+
+Reckon with somebody who takes care of it for a good part of the week. On Kubernetes, **K8ssandra** helps (with Reaper and Medusa). As a service: Astra DB, Amazon Keyspaces, Instaclustr, Aiven. For most teams that's cheaper than a night with a full disk.
+
+## Interview questions
+
+<Check q="A node dies for good. What do you do?">
+Start a new one with `replace_address_first_boot` and the address of the old. It takes over its tokens and copies the data from the other copies. Then repair. The cluster goes on running meanwhile, with `QUORUM` too.
+</Check>
+<Check q="Why should the disk stay half empty?">
+Compaction writes new files before it deletes the old ones. With size-tiered compaction, that may be as much again as the largest table. New nodes and repair need space as well.
+</Check>
+<Check q="Is a snapshot enough as a backup?">
+It protects against `TRUNCATE`, but lies on the same disk. It has to go somewhere else, from all nodes, together with the structure. And you have to have tried restoring it.
+</Check>
+
+## Try it yourself
+
+1. Add a fourth node to your three and look at `nodetool status` before and after `cleanup`.
+2. Make a snapshot, `TRUNCATE`, and bring everything back.
+3. Create `shop_app` so that it can't delete anything. Is that possible? (`MODIFY` means INSERT, UPDATE, DELETE and TRUNCATE. So: no.)

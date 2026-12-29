@@ -16,7 +16,10 @@ groups:
     parts: [17-mongodb]
   - title: Key-value databases
     summary: A name, a value, and an answer in a fraction of a millisecond.
-    parts: [18-redis]
+    parts: [18-redis, 19-dynamodb]
+  - title: Wide-column databases
+    summary: For amounts of writing that would drown a single server.
+    parts: [20-cassandra]
   - title: Graph databases
     summary: When the connections matter more than the things.
     parts: [21-graph-databases, 22-neo4j]
@@ -78,6 +81,18 @@ parts:
     tone: clash
     summary: Data structures in memory, shared by all your servers. Cache, counter, queue, lock and leaderboard.
     see: [system-design/cache-patterns, system-design/redis-inside, system-design/eviction, system-design/distributed-cache, system-design/rate-limiting]
+  19-dynamodb:
+    title: DynamoDB
+    code: Dy
+    tone: look
+    summary: Amazon's database without servers. Any size, always the same speed, if you know your questions beforehand.
+    see: [cloud/nosql-databases, system-design/hot-partitions, system-design/consistent-hashing]
+  20-cassandra:
+    title: Cassandra
+    code: Ca
+    tone: range
+    summary: Many equal servers without a leader. It keeps writing when some of them fail, and grows by adding more.
+    see: [system-design/consistent-hashing, system-design/quorums, system-design/eventual-consistency]
   21-graph-databases:
     title: Thinking in graphs
     icon: net

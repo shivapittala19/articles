@@ -1,0 +1,173 @@
+---
+title: "DynamoDB"
+summary: "Keys, expressions, indexes, what it costs, and the patterns that work."
+updated: 2026-12-30
+group: databases
+order: 11
+code: Dy
+tone: look
+docs: ["Developer guide", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Introduction.html"]
+course: ["The full course", "/learn/databases/dynamodb"]
+---
+## Keys | key look
+
+### Where does it lie? | wide key
+
+<Shot viz="widecolumn/home" step={3} />
+
+| | |
+|---|---|
+| Partition key | Which partition. Always with `=` |
+| Sort key | The order within. Ranges allowed |
+| Good key | Many values, evenly used, known in every request |
+| Bad key | Status, date |
+
+### Which operation? | path
+
+| I have… | |
+|---|---|
+| The whole key | `GetItem` |
+| Up to 100 keys | `BatchGetItem` |
+| The partition key | `Query` |
+| Another attribute | `Query` on an index |
+| Nothing | `Scan`. Rather not |
+
+### Limits | flag
+
+| | |
+|---|---|
+| Item | 400 KB |
+| Page of results | 1 MB |
+| Batch | 25 writes, 100 reads |
+| Transaction | 100 items, 4 MB |
+| Partition | 1,000 write, 3,000 read units a second |
+| Indexes | 20 global, 5 local |
+
+## Read | array range
+
+### Query | array
+
+```py
+table.query(
+  KeyConditionExpression=
+    Key("PK").eq("C#1") &
+    Key("SK").begins_with("ORDER#"),
+  ScanIndexForward=False,  # newest first
+  Limit=10)
+```
+
+### Sort key | sort
+
+| | |
+|---|---|
+| `=`, `<`, `<=`, `>`, `>=` | |
+| `BETWEEN :a AND :b` | |
+| `begins_with(SK, :p)` | |
+
+### A filter saves nothing | wide split
+
+<Shot viz="widecolumn/filter" args={["Scan + filter"]} step={2} />
+
+### Next page | chain
+
+```py
+r = table.query(...)
+while "LastEvaluatedKey" in r:
+    r = table.query(...,
+      ExclusiveStartKey=r["LastEvaluatedKey"])
+```
+
+An empty page isn't the end.
+
+## Write | layers done
+
+### Change | layers
+
+```py
+table.update_item(
+  Key={"PK": "C#1", "SK": "INFO"},
+  UpdateExpression="SET city = :c ADD visits :one",
+  ExpressionAttributeValues={":c": "Kochi", ":one": 1})
+```
+
+### In the expression | fn
+
+| | |
+|---|---|
+| `SET a = :v` | Set |
+| `SET n = if_not_exists(n, :z) + :x` | Count from zero |
+| `SET l = list_append(l, :x)` | Add to a list |
+| `REMOVE a` | Remove |
+| `ADD n :x` | Count |
+| `#name` | For reserved words: name, status, total |
+
+### Only if | wide lock
+
+<Shot viz="widecolumn/onlyIf" step={2} />
+
+| | |
+|---|---|
+| `attribute_not_exists(PK)` | Only if it's new |
+| `stock >= :n` | Only if there's enough |
+| `version = :seen` | Only if nobody was here |
+| `size(tags) < :max` | Only if there's room |
+
+### All or nothing | shield
+
+`TransactWriteItems`: up to 100, double price, everything in one request. For "unique": an extra item with the value as its key.
+
+## Design | ruler extra
+
+### One table | wide sheet
+
+<Shot viz="widecolumn/oneTable" step={2} />
+
+| PK | SK |
+|---|---|
+| `C#1` | `INFO` |
+| `C#1` | `ORDER#2026-12-30#101` |
+| `USER#asha` | `GROUP#chess` |
+
+### Index | tree
+
+| | |
+|---|---|
+| GSI | Any key, any time, a moment behind |
+| LSI | Only at the start, 10 GB limit |
+| Sparse | Only items that have the attribute |
+| Turned round | Many to many, the other direction |
+| Up to 4 + 4 attributes | In the key of a GSI |
+
+### A busy key | net
+
+Spread it: `VIEWS#12#0` to `#9`. Or a cache in front.
+
+## Cost and operation | cloud clash
+
+### What does it cost? | wide chart
+
+<Shot viz="widecolumn/units" args={["9", "eventually consistent"]} step={2} />
+
+| | |
+|---|---|
+| Read | Per 4 KB. Half if it may be a moment old |
+| Write | Per 1 KB. Plus every index |
+| Transaction | Double |
+
+### Always switch on | shield
+
+| | |
+|---|---|
+| Point-in-time recovery | Back to any second |
+| Deletion protection | Free |
+| TTL | Deletes for free, but late |
+| Alarm on throttling | And on the bill |
+
+### Mistakes | flag
+
+| | |
+|---|---|
+| `Scan` in a web request | Pays for everything |
+| `put_item` to change one field | Replaces the rest |
+| `float` in Python | `Decimal` |
+| Milliseconds in TTL | Seconds |

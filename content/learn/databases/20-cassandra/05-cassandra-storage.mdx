@@ -1,0 +1,91 @@
+---
+title: "Inside: writing, reading, tidying up"
+summary: "Commit log, memtable, SSTable, compaction and the famous tombstones. What happens on the disk, and how you notice it."
+needs: [cassandra-modelling, write-ahead-log]
+goals: ["Follow a write and a read through a node", "Choose a compaction strategy", "Avoid tombstones"]
+cover: { viz: widecolumn/grave, step: 4 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["Nothing on the disk is ever changed. Only new files are written.", "Deleting is writing. The rubbish stays for ten days.", "Time data: TimeWindow compaction and an expiry."]
+related: [write-ahead-log, cassandra-operations, cassandra-consistency]
+sources: [["Storage engine", "https://cassandra.apache.org/doc/latest/cassandra/architecture/storage-engine.html"], ["Compaction", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/index.html"], ["Tombstones", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/compaction/tombstones.html"]]
+---
+## Writing
+
+<Viz name="pages/lsm" />
+
+1. A line at the end of the **commit log**. For the case of a crash.
+2. Into the **memtable**, a sorted structure in memory. Done, answer "ok".
+3. Is it full? Then it's written in one go to a new file, an **SSTable**. This one is never changed again.
+
+No reading before, no searching for the right place on the disk. That's why Cassandra writes so quickly, and why `INSERT` doesn't know whether the row already existed.
+
+The commit log is put safely on the disk every **10 seconds** by default (`commitlog_sync: periodic`). If one node loses its power, up to 10 seconds are missing there. The other two copies have them. If a whole room loses power at once, that's different. Then `batch` or `group` helps.
+
+## Reading
+
+A row can be spread over several files: the name from Monday, the city from Tuesday. All have to be put together.
+
+<Viz name="widecolumn/merging" />
+
+So that not every file has to be opened, there's a **Bloom filter** for each: "certainly not in here" or "perhaps". Then an index leads to the place. In 5.0 that's a more compact form (BTI).
+
+`nodetool tablehistograms shop.messages_by_room` shows how many files a read needs. Up to 3 or 4 is good.
+
+## Compaction
+
+| Strategy | Works by | For |
+|---|---|---|
+| **UCS** (since 5.0) | Adjustable, can take the place of all the others | New tables |
+| **STCS** (default) | Files of similar size together | Much writing, little reading. Needs up to 50% free disk |
+| **LCS** | Levels, hardly any overlap | Much reading, many changes. Costs much disk work |
+| **TWCS** | One file per piece of time | Measurements with an expiry |
+
+```cql
+CREATE TABLE readings (sensor int, day date, at timestamp, value float, PRIMARY KEY ((sensor, day), at))
+WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_unit': 'DAYS', 'compaction_window_size': 1}
+ AND default_time_to_live = 7776000 AND CLUSTERING ORDER BY (at DESC);
+```
+
+With TWCS a whole file disappears as soon as everything in it has expired. Without searching, without rubbish. Aim for 20 to 30 windows in total. The condition: no later changes and deletions of single rows, and no mixture of different lifetimes.
+
+## Tombstones
+
+<Viz name="widecolumn/grave" />
+
+What leaves one behind: `DELETE`, writing `null`, an expired TTL, replacing a whole list or set.
+
+| | |
+|---|---|
+| From 1,000 in one read | A warning in the log |
+| From 100,000 | The query is ended: `TombstoneOverwhelmingException` |
+| `gc_grace_seconds` | 864,000, so 10 days. Within this time [repair](/learn/databases/cassandra-consistency) must have run |
+
+How to avoid them:
+
+- Don't build queues. For that there's [Redis](/learn/databases/redis-streams) or [Kafka](/learn/system-design/kafka).
+- Delete whole partitions, not single rows. One tombstone for everything.
+- Don't send `null` for "no value".
+- Ask from the time after the deleted ones: `AND at > ?`.
+
+## Compression and cache
+
+Files are compressed in pieces of 16 KB with LZ4. `ZstdCompressor` gets it smaller and costs a bit of processor: good for old data. The **key cache** is on and helps. The **row cache** is off, and should nearly always stay so. The memory outside Java is used by the operating system as a cache for the files. So don't give Java everything: 8 to 16 GB with G1, up to 31 GB with large machines.
+
+## Interview questions
+
+<Check q="Describe the way of a write.">
+Coordinator to all copies. On each: commit log and memtable, then the answer. As soon as enough have answered, the program hears "ok". Later the memtable is written to disk as an SSTable, and compaction merges the files.
+</Check>
+<Check q="What's a tombstone, and why isn't the row simply deleted?">
+A note that something no longer applies. Files are never changed, and a copy that was away would otherwise give the old row back to the others. After `gc_grace_seconds` it's cleared up by compaction.
+</Check>
+<Check q="Which compaction for measurements that are kept for 90 days?">
+TimeWindow with a window of about three days, plus a TTL for the whole table. Expired files are thrown away as a whole. Or UCS.
+</Check>
+
+## Try it yourself
+
+1. Write ten rows, `nodetool flush`, write them again with other values, `flush`. How many files are in the directory? And after `nodetool compact`?
+2. Delete 2,000 rows and read the partition with `TRACING ON`. What does it say about tombstones?
+3. Which of your tables would be a good case for TWCS?

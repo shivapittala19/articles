@@ -1,0 +1,140 @@
+---
+title: "Transactions, streams and unique values"
+summary: "Several items together or not at all, reacting to changes, and a guard against doing something twice."
+needs: [dynamodb-items]
+goals: ["Write a transaction and handle its failure", "Keep an email address unique", "Process a stream safely"]
+cover: { viz: widecolumn/onlyIf, step: 3 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["Up to 100 items, all or nothing, at double the price.", "A unique value needs an item of its own.", "Streams deliver at least once, in order per item."]
+related: [acid-and-base, system-design/idempotency, system-design/outbox-and-cdc, dynamodb-capacity]
+sources: [["Transactions", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transactions.html"], ["DynamoDB Streams", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html"], ["Time to Live", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html"]]
+---
+## First: do you need one?
+
+A write to **one** item is always all or nothing, and with a [condition](/learn/databases/dynamodb-items) it's safe against others.
+
+<Viz name="widecolumn/onlyIf" />
+
+Only when several items depend on each other do you need more.
+
+## All or nothing
+
+Place an order: take from the stock, create the order, correct the customer's numbers.
+
+```py dynamo
+from boto3.dynamodb.types import TypeSerializer
+S = TypeSerializer().serialize; m = lambda d: {k: S(v) for k, v in d.items()}
+
+def order(customer, product, number, quantity, amount):
+    try:
+        db.transact_write_items(TransactItems=[
+            {"Update": {"TableName": "shop", "Key": m({"PK": f"P#{product}", "SK": "INFO"}), "UpdateExpression": "SET stock = stock - :q",
+                        "ConditionExpression": "stock >= :q", "ExpressionAttributeValues": m({":q": quantity})}},
+            {"Put": {"TableName": "shop", "Item": m({"PK": f"C#{customer}", "SK": f"ORDER#2026-12-30#{number}", "status": "open", "amount": amount}),
+                     "ConditionExpression": "attribute_not_exists(PK)"}},
+            {"Update": {"TableName": "shop", "Key": m({"PK": f"C#{customer}", "SK": "INFO"}), "UpdateExpression": "ADD orders :one",
+                        "ExpressionAttributeValues": m({":one": 1})}},
+        ])
+        return "ok"
+    except db.exceptions.TransactionCanceledException as e:
+        return [r["Code"] for r in e.response["CancellationReasons"]]
+
+order(1, 4, 200, 2, 4800)
+order(1, 4, 200, 2, 4800)
+order(1, 4, 201, 50, 120000)
+table.get_item(Key={"PK": "P#4", "SK": "INFO"})["Item"]["stock"], table.get_item(Key={"PK": "C#1", "SK": "INFO"})["Item"]["orders"]
+```
+```text out
+ok
+['None', 'ConditionalCheckFailed', 'None']
+['ConditionalCheckFailed', 'None', 'None']
+(7, 1)
+```
+
+The second call was the same order again: refused at the second place. The third wanted 50 cookers: refused at the first. In both cases **nothing** was changed. The list of reasons has one entry for each part, in the same order.
+
+| | |
+|---|---|
+| Items | 100, over several tables, in one region |
+| Size | 4 MB |
+| The same item twice | Not allowed |
+| Price | Double |
+| Conflict with another | `TransactionConflict`: repeat |
+| `ClientRequestToken` | The same request within ten minutes counts only once |
+
+There's no "begin, read, think, write". Everything is in **one** request. If you have to read first, take what you read as a condition (a version number).
+
+## A unique email address
+
+An index doesn't prevent duplicates. So an additional item whose **key** is the address:
+
+```py dynamo
+def register(id, email):
+    try:
+        db.transact_write_items(TransactItems=[
+            {"Put": {"TableName": "shop", "Item": m({"PK": f"EMAIL#{email.lower()}", "SK": "TAKEN", "by": f"C#{id}"}), "ConditionExpression": "attribute_not_exists(PK)"}},
+            {"Put": {"TableName": "shop", "Item": m({"PK": f"C#{id}", "SK": "INFO", "email": email}), "ConditionExpression": "attribute_not_exists(PK)"}},
+        ]); return "welcome"
+    except db.exceptions.TransactionCanceledException: return "taken"
+register(8, "leela@example.com"), register(9, "Leela@example.com")
+```
+```text out
+('welcome', 'taken')
+```
+
+When somebody changes their address: delete the old item, create the new one, change the customer, in one transaction.
+
+## Not twice
+
+The browser sends the order again because the answer got lost. The number of the order comes from the **client**, and `attribute_not_exists` refuses the second one. That's what happened above. More: [Idempotency](/learn/system-design/idempotency).
+
+## Streams: what has changed?
+
+Every change can be put into a stream, with the old and the new state:
+
+```py
+def handler(event, context):                                 # Lambda
+    failed = []
+    for r in event["Records"]:
+        try:
+            if r["eventName"] == "INSERT" and r["dynamodb"]["Keys"]["SK"]["S"].startswith("ORDER#"):
+                send_mail(r["dynamodb"]["NewImage"])          # may happen twice
+        except Exception:
+            failed.append({"itemIdentifier": r["dynamodb"]["SequenceNumber"]}); break
+    return {"batchItemFailures": failed}
+```
+
+- Kept for **24 hours**. If your Lambda fails for longer, changes are lost. So: an alarm on `IteratorAge`, a limit on repetitions, and a queue for failures.
+- In order **per item**, not altogether.
+- **At least once.** So handling must be repeatable.
+- A filter at the trigger saves calls that nobody needs.
+
+Uses: mails, statistics, filling a search index, an [outbox](/learn/system-design/outbox-and-cdc) without extra work. For several receivers and longer storage: *Kinesis Data Streams*.
+
+<Note kind="trap" title="Going round in circles">
+The Lambda reacts to a change and writes into the same table. That's a change, so it's called again, and again. That gets expensive quickly. Filter by kind, or only write if something's really different.
+</Note>
+
+## Deleting by itself
+
+A `TTL` attribute with a time in **seconds** (not milliseconds!). Free of charge, but often hours late, up to a few days. The deletion appears in the stream too, marked as done by the service. So an expired cart can trigger something: write to S3, send a reminder.
+
+## Interview questions
+
+<Check q="How do you make sure that an email address is unique?">
+With an item of its own whose key is the address, created together with the user in a transaction, both with `attribute_not_exists`. An index alone doesn't guarantee anything.
+</Check>
+<Check q="What are the limits of transactions in DynamoDB?">
+100 items, 4 MB, one region, double price, and everything has to be in one request. You can't read in between and decide.
+</Check>
+<Check q="Does a Lambda on a stream see every change exactly once?">
+At least once. After an error the batch comes again. So the work has to be repeatable, for example with a conditional write under the number of the change.
+</Check>
+
+## Try it yourself
+
+1. Transfer 100 points from Asha to Ravi, but only if she has them.
+2. Changing an email address: which items, which conditions?
+3. Write a handler that keeps `orders` up to date from the stream instead of in the transaction. What's better, what's worse?

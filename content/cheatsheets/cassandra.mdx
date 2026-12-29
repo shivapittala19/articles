@@ -1,0 +1,155 @@
+---
+title: "Cassandra"
+summary: "Keys, CQL, consistency levels, compaction and nodetool. For version 5.0."
+updated: 2026-12-30
+group: databases
+order: 12
+code: Ca
+tone: range
+docs: ["Cassandra documentation", "https://cassandra.apache.org/doc/latest/"]
+course: ["The full course", "/learn/databases/cassandra"]
+---
+## Tables | sheet range
+
+### The key | wide key
+
+<Shot viz="widecolumn/layout" step={3} />
+
+| | |
+|---|---|
+| `PRIMARY KEY (id)` | One row per partition |
+| `PRIMARY KEY (room, at)` | By room, sorted by time |
+| `PRIMARY KEY ((room, month), at, id)` | Two columns decide where |
+
+### Create | sheet
+
+```cql
+CREATE KEYSPACE shop WITH replication =
+  {'class': 'NetworkTopologyStrategy',
+   'dc1': 3};
+
+CREATE TABLE messages (
+  room int, month text, id timeuuid,
+  body text,
+  PRIMARY KEY ((room, month), id)
+) WITH CLUSTERING ORDER BY (id DESC);
+```
+
+### How large? | ruler
+
+| A partition | |
+|---|---|
+| Under 10 MB | Good |
+| Under 100 MB | All right |
+| Above | Put the day or a number into the key |
+
+## CQL | array done
+
+### Read | array
+
+| | |
+|---|---|
+| All of the partition key | With `=` or `IN` |
+| Clustering columns | From left to right, a range at the end |
+| `PER PARTITION LIMIT 1` | The first of each |
+| `ALLOW FILTERING` | Reads everything. No |
+
+### Write | layers
+
+```cql
+INSERT INTO t (id, name) VALUES (?, ?)
+  USING TTL 86400;
+UPDATE t SET name = ? WHERE id = ?;
+INSERT INTO t (id) VALUES (?) IF NOT EXISTS;
+```
+
+`INSERT` overwrites, `UPDATE` creates. `IF` costs four trips.
+
+### A table for each question | wide sheet
+
+<Shot viz="widecolumn/again" step={2} />
+
+```cql
+BEGIN BATCH
+  INSERT INTO users_by_id (id, name) VALUES (?, ?);
+  INSERT INTO users_by_email (email, id) VALUES (?, ?);
+APPLY BATCH;
+```
+
+### Index | tree
+
+```cql
+CREATE INDEX ON messages (sender) USING 'sai';
+```
+
+Best together with the partition key.
+
+## Consistency | shield look
+
+### How many answer? | wide shield
+
+<Shot viz="widecolumn/level" args={["QUORUM"]} step={3} />
+
+| | |
+|---|---|
+| `LOCAL_ONE` | Quick, perhaps old |
+| `LOCAL_QUORUM` | The usual choice |
+| `ALL` | Never |
+| R + W > N | You read what you wrote |
+
+### Who wins? | sort
+
+The later timestamp, for each column. So all clocks have to be right.
+
+### Catching up | net
+
+| | |
+|---|---|
+| Hint | Up to 3 hours away |
+| Read repair | What's just being read |
+| `nodetool repair -pr` | Everything, at least every 10 days |
+
+## Disk | layers clash
+
+### Deleting is writing | wide layers
+
+<Shot viz="widecolumn/grave" step={4} />
+
+| | |
+|---|---|
+| From 1,000 tombstones | A warning |
+| From 100,000 | The query fails |
+| Cure | No queues, no `null`, TTL |
+
+### Compaction | layers
+
+| | |
+|---|---|
+| UCS | New, adjustable |
+| STCS | Much writing |
+| LCS | Much reading |
+| TWCS | Measurements with a TTL |
+
+## Run it | server range
+
+### nodetool | server
+
+| | |
+|---|---|
+| `status` | `UN` is good |
+| `tpstats` | Dropped = 0? |
+| `compactionstats` | Keeping pace? |
+| `tablestats ks.t` | Largest partition |
+| `snapshot -t name ks` | Copy, at once |
+| `cleanup` | After growing |
+| `drain` | Before stopping |
+
+### Rules | flag
+
+| | |
+|---|---|
+| Disk | Below 60% |
+| Nodes | One change at a time |
+| Away for over 10 days | Replace, don't restart |
+| `system_auth` | Three copies too |
+| Login | Off by default. Switch it on |

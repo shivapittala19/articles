@@ -1,0 +1,117 @@
+---
+title: "Project, drivers and interview"
+summary: "A chat with rooms, months and unread marks in Python, the settings of the driver that matter, and the usual questions."
+needs: [cassandra-cql, cassandra-consistency]
+goals: ["Build the data layer of a chat", "Configure the driver correctly", "Answer the usual questions"]
+cover: { viz: widecolumn/layout, step: 5 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["Prepare statements once, run them often and in parallel.", "The program knows which months exist, not the database."]
+related: [system-design/chat, dynamodb-project, mongodb-interview]
+sources: [["Python driver", "https://docs.datastax.com/en/developer/python-driver/latest/"], ["Discord: How Discord stores trillions of messages", "https://discord.com/blog/how-discord-stores-trillions-of-messages"], ["Cassandra documentation", "https://cassandra.apache.org/doc/latest/"]]
+---
+## The questions
+
+| | Question | Per second |
+|---|---|---|
+| Q1 | The latest 50 messages of a room, and further back | 20,000 |
+| Q2 | Write a message | 5,000 |
+| Q3 | My rooms, the most recently active first | 3,000 |
+| Q4 | How many unread? | 3,000 |
+
+## The tables
+
+<Viz name="widecolumn/layout" />
+
+```cql
+CREATE TABLE messages_by_room (
+  room uuid, month text, id timeuuid, sender uuid, body text,
+  PRIMARY KEY ((room, month), id)
+) WITH CLUSTERING ORDER BY (id DESC);
+
+CREATE TABLE rooms_by_user (user uuid, room uuid, last_at timestamp, last_text text, PRIMARY KEY ((user), room));
+CREATE TABLE read_by_user  (user uuid, room uuid, last_read timeuuid, PRIMARY KEY ((user), room));
+CREATE TABLE members_by_room (room uuid, user uuid, PRIMARY KEY ((room), user));
+```
+
+- `id` is a **timeuuid**: time and uniqueness in one. So two messages in the same millisecond don't overwrite each other.
+- `rooms_by_user` isn't sorted by time! If `last_at` were in the key, every message would have to delete and insert a row for every member: thousands of [tombstones](/learn/databases/cassandra-storage) a day. A person has 50 rooms. Read them all and **sort in the program**.
+- Q4: count the messages after `last_read`, at most 100, and show "99+". No counter.
+
+## The program
+
+```py
+from cassandra.cluster import Cluster, ExecutionProfile, EXEC_PROFILE_DEFAULT
+from cassandra.policies import DCAwareRoundRobinPolicy, TokenAwarePolicy
+from cassandra import ConsistencyLevel
+from cassandra.util import uuid_from_time
+
+profile = ExecutionProfile(
+    load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy(local_dc="dc1")),
+    consistency_level=ConsistencyLevel.LOCAL_QUORUM, request_timeout=2)
+session = Cluster(["c1", "c2", "c3"], execution_profiles={EXEC_PROFILE_DEFAULT: profile}).connect("chat")
+
+read = session.prepare("SELECT id, sender, body FROM messages_by_room WHERE room = ? AND month = ? AND id < ? LIMIT ?")
+write = session.prepare("INSERT INTO messages_by_room (room, month, id, sender, body) VALUES (?, ?, ?, ?, ?)")
+touch = session.prepare("UPDATE rooms_by_user SET last_at = ?, last_text = ? WHERE user = ? AND room = ?")
+
+def send(room, sender, body, members, now):
+    id = uuid_from_time(now)                               # made here, so that repeating is harmless
+    session.execute(write, (room, f"{now:%Y-%m}", id, sender, body))
+    for f in [session.execute_async(touch, (now, body[:80], m, room)) for m in members]: f.result()
+    return id
+
+def history(room, before, created, n=50):
+    """Goes back month by month until there are enough."""
+    found, day = [], before.replace(day=1)
+    limit = uuid_from_time(before)
+    while len(found) < n and f"{day:%Y-%m}" >= f"{created:%Y-%m}":
+        found += session.execute(read, (room, f"{day:%Y-%m}", limit, n - len(found)))
+        day = (day - timedelta(days=1)).replace(day=1)
+    return found
+```
+
+What matters in it:
+
+- **One** `session` for the program.
+- **Token-aware**: the driver works out itself which node has the row, and goes straight there. Saves a trip.
+- `local_dc`, otherwise requests travel around the world.
+- **Prepared statements**, once at the start. Quicker, and safe against [injection](/learn/databases/mongodb-security).
+- Many small ones at the same time with `execute_async`, limited to some hundred.
+- `history` needs to know when the room began, otherwise it searches back to the year 0 in quiet rooms.
+
+Very large rooms get a further piece in the key: `((room, month, bucket), id)`.
+
+## What it still needs
+
+- Editing and deleting messages: a column `deleted_at` instead of `DELETE`.
+- Search: an engine next to it, filled from a [queue](/learn/system-design/kafka).
+- "Is typing…": not in here. [Redis Pub/Sub](/learn/databases/redis-streams).
+- A test in which a node is switched off while writing.
+
+Discord wrote openly about its own way: first MongoDB, then Cassandra with a design like this one, then ScyllaDB, because pauses and hot rooms became too much. Worth reading.
+
+## Interview questions
+
+<Check q="What decides where a row lies?">The hash of the partition key. It gives a token, and the ring says which nodes are responsible for it.</Check>
+<Check q="Partition key and clustering column?">Where, and in what order.</Check>
+<Check q="What does replication factor 3 mean?">Three nodes have each row. If one fails, a quorum of two remains.</Check>
+<Check q="How do nodes learn of each other?">By gossip: every second each exchanges news with a few others.</Check>
+<Check q="Who wins with two changes at the same time?">The later timestamp, for each column.</Check>
+<Check q="Why is writing so quick?">At the end of a log and into memory. No reading, no searching on the disk.</Check>
+<Check q="What's in an SSTable?">Sorted rows, with an index and a Bloom filter. Never changed.</Check>
+<Check q="What's compaction for?">Merges files, removes outdated values and old tombstones, so that reading stays quick.</Check>
+<Check q="Why no queues?">Every job taken leaves a tombstone, and soon each read has to go past thousands of them.</Check>
+<Check q="What does ALLOW FILTERING do?">Permits reading everything and throwing away. In a real system nearly always a mistake in the model.</Check>
+<Check q="LOCAL_QUORUM or QUORUM?">The first waits only for its own data center. The second has to travel through the others too.</Check>
+<Check q="What are lightweight transactions?">`IF` conditions. Decided with Paxos, safe for one partition, about four times as slow.</Check>
+<Check q="Is a logged batch a transaction?">Everything will arrive, but others see in-between states, and nothing is isolated.</Check>
+<Check q="How do you delete old data?">With a TTL and time windows, so that whole files disappear.</Check>
+
+**Design a store for the positions of 100,000 taxis, every 5 seconds.** `((taxi, day), at DESC)`, 17,280 rows a day per taxi, TTL 30 days, TimeWindow compaction, writing with `LOCAL_ONE`. "Which taxis are near?" is another question: only the **current** position, and that in Redis with `GEOSEARCH`.
+
+## Try it yourself
+
+1. How large does the partition of a room with 20,000 messages of 200 bytes a day get? Is a month right?
+2. Write `unread(user, room)`.
+3. Add "favourite messages". Which table?

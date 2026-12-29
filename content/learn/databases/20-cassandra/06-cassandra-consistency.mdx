@@ -1,0 +1,96 @@
+---
+title: "Consistency: how many have to agree?"
+summary: "ONE, QUORUM, LOCAL_QUORUM. When you read your own write, who wins when two write, and how copies that have drifted apart find each other again."
+needs: [cassandra]
+goals: ["Choose a consistency level for each request", "Work out with R + W > N", "Explain hints, read repair and repair"]
+cover: { viz: widecolumn/level, step: 3 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["`LOCAL_QUORUM` for reading and writing is the usual choice.", "The later timestamp wins, for each column.", "Repair has to run within ten days."]
+related: [system-design/quorums, system-design/eventual-consistency, system-design/clocks, dynamodb-operations]
+sources: [["Dynamo: consistency levels", "https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html"], ["Guarantees", "https://cassandra.apache.org/doc/latest/cassandra/architecture/guarantees.html"], ["Repair", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/repair.html"], ["Hints", "https://cassandra.apache.org/doc/latest/cassandra/managing/operating/hints.html"]]
+---
+<Viz name="widecolumn/level" />
+
+## The rule
+
+**R + W > N**: if as many are asked when reading (R) and writing (W) that together they're more than the copies (N), at least one of those asked knows the latest.
+
+| N = 3 | W | R | |
+|---|---|---|---|
+| `QUORUM` / `QUORUM` | 2 | 2 | 4 > 3. You see your own writes. One node may fail |
+| `ONE` / `ONE` | 1 | 1 | 2 ≤ 3. Quick, but perhaps old |
+| `ALL` / `ONE` | 3 | 1 | 4 > 3, but a single failure stops writing |
+
+<Viz name="agree/quorum" />
+
+## The levels
+
+| | Waits for | For |
+|---|---|---|
+| `LOCAL_ONE` | One in your own data center | Statistics, suggestions, measurements |
+| **`LOCAL_QUORUM`** | The majority in your own data center | **The usual choice** |
+| `QUORUM` | The majority over all data centers | Rarely. Has to travel across the ocean |
+| `EACH_QUORUM` | The majority in each (only writing) | Rarely |
+| `ALL` | Everyone | Never |
+| `ANY` | A hint will do (only writing) | Hardly ever |
+| `SERIAL`, `LOCAL_SERIAL` | For reading what was written with `IF` | |
+
+The write always goes to **all** copies. The level only says how many answers are waited for.
+
+<Note kind="trap" title="An error doesn't mean: not written">
+`WriteTimeoutException` with `QUORUM`: one has answered, the second hasn't in time. The write is there on one, and will **remain**. There's no taking back. So: repeat, and make sure that repeating does no harm. Setting a value: yes. Counters and adding to lists: no.
+</Note>
+
+## Who wins?
+
+<Viz name="widecolumn/latest" />
+
+By default the **driver** gives the time, in microseconds. So it's the clocks of your app servers that count. In a row, each column is decided for itself: one can win with the name and the other with the city.
+
+## Catching up
+
+<Viz name="widecolumn/hint" />
+
+1. **Hints**: for up to 3 hours.
+2. **Read repair**: with `QUORUM`, differences among those asked are corrected before the answer.
+3. **Repair**: everything.
+
+```bash
+nodetool repair -pr shop          # on every node, one after the other. -pr: only what this node is mainly responsible for
+```
+
+Without a full pass within `gc_grace_seconds` (10 days), deleted things can come back. In practice people used the program **Reaper**. Since 5.0.8 (and in 6.0) Cassandra can do it **by itself**: automatic repair, which has to be switched on. A node that was away for longer than 10 days must not simply be started again. Replace it.
+
+## Several data centers
+
+Each has its own three copies. With `LOCAL_QUORUM` your program only waits for its own, and the others follow a moment later.
+
+- If one fails, the programs switch to the other. What hadn't been copied yet is missing there until it's back.
+- If the same user writes in both within a second, the later one wins. Give each person a home.
+- A second data center is also good for **reports**: Spark reads there and doesn't disturb anybody.
+
+## Really certain?
+
+`QUORUM` for reading and writing gives you your own writes, but not "read, decide, write" without a race. For that there's `IF` ([Conditions](/learn/databases/cassandra-cql)), for one partition. Over several partitions, only 6.0 will bring transactions with Accord. Until then: another design, or another database for this part.
+
+## Interview questions
+
+<Check q="With replication factor 3, how do you make sure that you read what you wrote?">
+Write and read with (LOCAL_)QUORUM: 2 + 2 > 3. At least one node answers both. And one may fail without anything stopping.
+</Check>
+<Check q="What happens with a write timeout?">
+You don't know whether it arrived. It may be on some copies and will spread. So repeat with the same values. Nothing is rolled back.
+</Check>
+<Check q="Why does repair have to run regularly?">
+Hints only last for 3 hours, and read repair only corrects what's read. And after 10 days tombstones are cleared away. If a copy hasn't heard of a deletion by then, it brings the row back to life.
+</Check>
+<Check q="Is Cassandra AP or CP?">
+With `ONE` rather available, with `QUORUM` rather consistent. You choose for each request. That's exactly the point.
+</Check>
+
+## Try it yourself
+
+1. Replication factor 5: how large is a quorum? How many may fail?
+2. Which level for: likes, a password change, a temperature value, a booking?
+3. Stop one node, write, start it, and look for "hint" in the log.

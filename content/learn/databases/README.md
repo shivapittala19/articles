@@ -183,6 +183,37 @@ Data structures in memory, shared by all your servers. Cache, counter, queue, lo
 - [Project: the ticket sale](18-redis/17-redis-project.mdx)
 - [Redis: interview preparation](18-redis/18-redis-interview.mdx)
 
+### [DynamoDB](19-dynamodb/README.md)
+
+Amazon's database without servers. Any size, always the same speed, if you know your questions beforehand.
+
+- [DynamoDB](19-dynamodb/01-dynamodb.mdx)
+- [Writing and reading items](19-dynamodb/02-dynamodb-items.mdx)
+- [Query and Scan](19-dynamodb/03-dynamodb-query.mdx)
+- [Indexes: asking by something else](19-dynamodb/04-dynamodb-indexes.mdx)
+- [Modelling: questions first](19-dynamodb/05-dynamodb-modelling.mdx)
+- [Capacity, cost and hot keys](19-dynamodb/06-dynamodb-capacity.mdx)
+- [Transactions, streams and unique values](19-dynamodb/07-dynamodb-transactions.mdx)
+- [Security, backup, regions and monitoring](19-dynamodb/08-dynamodb-operations.mdx)
+- [Project, commands and interview](19-dynamodb/09-dynamodb-project.mdx)
+
+## Wide-column databases
+
+For amounts of writing that would drown a single server.
+
+### [Cassandra](20-cassandra/README.md)
+
+Many equal servers without a leader. It keeps writing when some of them fail, and grows by adding more.
+
+- [Cassandra](20-cassandra/01-cassandra.mdx)
+- [Setting up Cassandra](20-cassandra/02-cassandra-setup.mdx)
+- [Modelling: one table for each question](20-cassandra/03-cassandra-modelling.mdx)
+- [CQL: the language](20-cassandra/04-cassandra-cql.mdx)
+- [Inside: writing, reading, tidying up](20-cassandra/05-cassandra-storage.mdx)
+- [Consistency: how many have to agree?](20-cassandra/06-cassandra-consistency.mdx)
+- [Running a cluster](20-cassandra/07-cassandra-operations.mdx)
+- [Project, drivers and interview](20-cassandra/08-cassandra-project.mdx)
+
 ## Graph databases
 
 When the connections matter more than the things.
@@ -230,8 +261,8 @@ The best-known graph database and its language Cypher, from the first pattern to
 | 2 | Fundamentals, design, inside the engine | Done |
 | 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
 | 4 | NoSQL: graph databases and Neo4j | Done |
-| 4 | NoSQL: MongoDB, Redis | Done |
-| 4 | NoSQL: Cassandra, DynamoDB, CouchDB, Firestore | Next |
+| 4 | NoSQL: MongoDB, Redis, DynamoDB, Cassandra (Cassandra from the documentation only, no server was available) | Done |
+| 4 | NoSQL: CouchDB, Firestore | Next |
 | 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
 | 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
 | 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |

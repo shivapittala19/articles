@@ -1,0 +1,91 @@
+---
+title: "Cassandra"
+summary: "Many equal servers, no leader, always open for writing. What you get for that, what you pay, and for whom it's made."
+needs: [kinds-of-databases]
+goals: ["Explain how Cassandra spreads and copies data", "Say why there is no primary", "Decide whether it fits"]
+cover: { viz: widecolumn/level, step: 2 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["All nodes are equal. Any of them can take a request.", "You choose for each request how many have to answer.", "Great for writing a lot by key. Unsuitable for changing questions."]
+related: [dynamodb, system-design/consistent-hashing, system-design/cap-and-pacelc, mongodb]
+sources: [["Cassandra documentation: Overview", "https://cassandra.apache.org/doc/latest/cassandra/architecture/overview.html"], ["Dynamo in Cassandra", "https://cassandra.apache.org/doc/latest/cassandra/architecture/dynamo.html"], ["Lakshman and Malik: Cassandra (2010)", "https://www.cs.cornell.edu/projects/ladis2009/papers/lakshman-ladis2009.pdf"], ["Apache Cassandra 6 features", "https://thenewstack.io/apache-cassandra-6-features/"]]
+---
+A streaming service notes for every person every few seconds how far they've watched. Millions of writes a second, from all over the world. With a [primary](/learn/databases/mongodb-replication), all writes go through one server, and if it dies there's a pause. Cassandra does without: **every server may take every write**.
+
+<Viz name="widecolumn/level" />
+
+## The ring
+
+Each row belongs to a **partition key**. A hash function turns it into a number, the *token*, and the numbers are laid around a ring. Each node is responsible for some stretches of it, and the next two nodes keep copies.
+
+<Viz name="agree/ring" />
+
+A new node takes over stretches from all the others, so the load stays even. No table has to be rebuilt.
+
+## The words
+
+| | |
+|---|---|
+| **Node** | One server |
+| **Cluster**, **data center**, **rack** | All together, a group in one place, a group with common power |
+| **Keyspace** | Like a database. Says how many copies there are |
+| **Table** | With fixed columns. The language CQL looks like SQL |
+| **Partition** | All rows with the same partition key. Always lies together |
+| **Replication factor** | Number of copies, nearly always 3 |
+| **Coordinator** | The node that your request happened to reach |
+
+```cql
+CREATE KEYSPACE shop WITH replication = {'class': 'NetworkTopologyStrategy', 'mumbai': 3, 'frankfurt': 3};
+
+CREATE TABLE shop.orders_by_customer (
+  customer_id uuid, ordered_at timestamp, order_id uuid, status text, total decimal,
+  PRIMARY KEY ((customer_id), ordered_at)
+) WITH CLUSTERING ORDER BY (ordered_at DESC);
+
+SELECT * FROM shop.orders_by_customer WHERE customer_id = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2 LIMIT 10;
+```
+
+It looks like SQL, but don't be deceived. There are no joins, no free `WHERE`, no `ORDER BY` just as you like. The next lessons say why.
+
+## Good and bad
+
+<Trade gain={["No single point that everything depends on", "Writing is quick and grows with each server", "Several data centers, all writable", "Servers can be replaced while running"]} cost={["One table per question, everything stored several times", "Copies can differ for a moment", "Running it is work: repair, compaction, tombstones", "Not sensible below three servers"]} />
+
+<Fit yes={["Very many writes by key: measurements, events, messages, history", "It must never stop, not even when a data center fails", "Several continents, all writing", "Amounts from terabytes to petabytes"]} no={["The amount fits into one server: take PostgreSQL", "Questions that change", "Bookkeeping, stock: many rules over many rows", "Queues, and data that's deleted a lot"]} />
+
+## Where it comes from
+
+In 2008 Facebook built it for searching the inbox. The idea of the ring and the copies came from Amazon's [Dynamo](/learn/databases/dynamodb), the way of storing from Google's Bigtable. It's been at Apache since 2009. Apple, Netflix and Discord became known for using it. (Discord changed to ScyllaDB in 2022.)
+
+| Version | |
+|---|---|
+| 4.0 (2021) | Many years of clearing up, very stable |
+| 4.1 (2022) | Limits against mistakes (*guardrails*), better conditions |
+| **5.0** (September 2024) | New [indexes](/learn/databases/cassandra-cql) (SAI), vectors, better compaction |
+| 6.0 | In preparation, **alpha** during 2026: real transactions over several partitions (Accord). Not for production yet |
+
+## Relatives
+
+| | |
+|---|---|
+| **ScyllaDB** | Same language, written anew in C++. Fewer servers for the same load. No longer open source since the end of 2024 |
+| **Amazon Keyspaces**, **Azure Managed Instance for Apache Cassandra**, **Astra DB** | As a service. Keyspaces leaves out some functions |
+| **HBase**, **Bigtable** | Related way of storing, but with a leader per region |
+
+## Interview questions
+
+<Check q="What does it mean that Cassandra has no primary?">
+Every node can take reads and writes for any row, and passes them on to those that keep copies. If one fails, the others go on without a vote. The price: two may be changed at the same time, and then the later one wins.
+</Check>
+<Check q="Cassandra or DynamoDB?">
+The same way of thinking: partition key, questions first. DynamoDB is a service without any operation, only on AWS. Cassandra you run yourself, anywhere, with settings for everything and without a bill per request.
+</Check>
+<Check q="When would you advise against Cassandra?">
+If a single database server with a replica is enough, if the questions aren't known, or if nobody in the team has time for running it.
+</Check>
+
+## Try it yourself
+
+1. Which data in a taxi app would suit Cassandra, which not?
+2. Six nodes, replication factor 3: how much of all the data is on each?
+3. Why isn't a cluster of two nodes of any use?

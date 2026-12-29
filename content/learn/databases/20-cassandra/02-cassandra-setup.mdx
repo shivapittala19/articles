@@ -1,0 +1,107 @@
+---
+title: "Setting up Cassandra"
+summary: "A cluster of three on your computer, the shell, the files that matter, and the first table."
+needs: [cassandra]
+goals: ["Start a small cluster with Docker", "Move around in cqlsh", "Know the most important settings"]
+cover: { viz: widecolumn/level, step: 1 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["`NetworkTopologyStrategy`, always. Even with one data center.", "`nodetool status` first: are all of them UN?", "All clocks exactly the same."]
+related: [cassandra-modelling, cassandra-operations, cloud/containers]
+sources: [["Installing Cassandra", "https://cassandra.apache.org/doc/latest/cassandra/installing/installing.html"], ["cassandra.yaml", "https://cassandra.apache.org/doc/latest/cassandra/managing/configuration/cass_yaml_file.html"], ["cqlsh", "https://cassandra.apache.org/doc/latest/cassandra/managing/tools/cqlsh.html"]]
+---
+## Three nodes with Docker
+
+```yaml
+services:
+  c1:
+    image: cassandra:5.0
+    environment: &env { CASSANDRA_CLUSTER_NAME: shop, CASSANDRA_SEEDS: c1, CASSANDRA_DC: dc1, CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch, MAX_HEAP_SIZE: 512M, HEAP_NEWSIZE: 128M }
+    ports: ["127.0.0.1:9042:9042"]
+    healthcheck: { test: ["CMD-SHELL", "nodetool status | grep -q '^UN'"], interval: 15s, retries: 20 }
+  c2: { image: "cassandra:5.0", environment: *env, depends_on: { c1: { condition: service_healthy } } }
+  c3: { image: "cassandra:5.0", environment: *env, depends_on: { c2: { condition: service_started } } }
+```
+
+```bash
+docker compose up -d
+docker compose exec c1 nodetool status
+docker compose exec c1 cqlsh
+```
+
+It takes one or two minutes until everyone has found each other. `nodetool status` should then show three lines with **`UN`**: *Up*, *Normal*. About 4 GB of memory should be free. Without Docker you need Java 11 or 17.
+
+<Viz name="widecolumn/level" />
+
+## The shell
+
+```cql
+CREATE KEYSPACE shop WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3};
+USE shop;
+CREATE TABLE users_by_id (id uuid PRIMARY KEY, name text, email text, joined date);
+INSERT INTO users_by_id (id, name, email, joined) VALUES (uuid(), 'Asha Rao', 'asha@example.com', '2025-01-14');
+SELECT * FROM users_by_id;
+```
+
+| In cqlsh | |
+|---|---|
+| `DESCRIBE KEYSPACES`, `DESCRIBE TABLE x` | What's there |
+| `CONSISTENCY QUORUM` | How many have to answer, from now on |
+| `TRACING ON` | Which node did what, and how long it took. Excellent for learning |
+| `EXPAND ON` | One column per line |
+| `COPY t TO 'x.csv'`, `COPY t FROM 'x.csv'` | For small amounts |
+| `SOURCE 'file.cql'` | Run a file |
+
+<Note kind="trap" title="SimpleStrategy">
+Many guides write `'class': 'SimpleStrategy'`. It ignores racks and data centers, and three copies may end up on the same power supply. Changing later is laborious. So take `NetworkTopologyStrategy` from the start. The name of the data center has to be exactly the one shown by `nodetool status`. Otherwise it creates the keyspace, but no write works.
+</Note>
+
+## The files
+
+| | |
+|---|---|
+| `cassandra.yaml` | Everything important |
+| `cassandra-rackdc.properties` | Data center and rack of this node |
+| `jvm-server.options` | Memory for Java |
+| `data/` | The tables. `commitlog/`: the log, on a disk of its own if possible |
+| `logs/system.log` | Look here first |
+
+| In `cassandra.yaml` | |
+|---|---|
+| `cluster_name` | The same everywhere. Can't easily be changed afterwards |
+| `seed_provider` | Two or three nodes per data center, whom newcomers ask first. They aren't leaders |
+| `listen_address`, `rpc_address` | For the other nodes, for the programs. Never `0.0.0.0` without a firewall |
+| `num_tokens: 16` | In how many pieces each node takes part in the ring |
+| `endpoint_snitch` | How a node knows its rack |
+| `authenticator`, `authorizer` | By default **everyone may do everything**. See [Operation](/learn/databases/cassandra-operations) |
+
+Version 5 brings a second file, `cassandra_latest.yaml`, in which the new functions are switched on. For a new cluster it's the better start.
+
+## The machine
+
+8 cores and 32 GB of memory are a usual size, with local SSDs. Not network disks, if possible: Cassandra writes and tidies up a lot. Swap off. About 1 to 2 TB per node, more only with experience, since a replacement has to copy it all. And **NTP**: if one clock is wrong, [writes disappear](/learn/databases/cassandra-consistency).
+
+## If it doesn't work
+
+| | |
+|---|---|
+| `Connection refused` on 9042 | It's still starting. A minute of patience |
+| `NoHostAvailable`, `Unable to complete the operation` | Too few nodes for the consistency level |
+| `Cannot achieve consistency level QUORUM` | Replication factor 3, but the data center's name is wrong, or nodes are missing |
+| Node stays `UJ` | *Joining*: it's still copying |
+| Container ends with 137 | Too little memory |
+
+## Interview questions
+
+<Check q="What are seeds?">
+Nodes that a new one asks when starting, to get to know the others. After that, all tell each other the news (gossip). They have no other special role.
+</Check>
+<Check q="Why NetworkTopologyStrategy with only one data center?">
+It spreads the copies over the racks, so over different power supplies or zones. And a second data center can be added later simply by changing the keyspace.
+</Check>
+
+## Try it yourself
+
+1. Start the three, switch on `TRACING`, and see which nodes answer.
+2. `docker compose stop c3`, then write with `QUORUM`. And with `ALL`?
+3. Look at `nodetool ring | head`.

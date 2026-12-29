@@ -1,0 +1,118 @@
+---
+title: "Modelling: questions first"
+summary: "From a list of questions to keys. One table for everything, or several? With a complete example, and the patterns that come back again and again."
+needs: [dynamodb-indexes]
+goals: ["Turn questions into keys", "Model 1:many and many:many", "Decide between one table and several"]
+cover: { viz: widecolumn/oneTable, step: 3 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["Write the list of questions before you create anything.", "What's shown together gets the same partition key.", "One table isn't a duty. Several simple ones are often better."]
+related: [mongodb-modelling, dynamodb-query, schema-patterns]
+sources: [["Best practices for modeling", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/best-practices.html"], ["Alex DeBrie: The What, Why, and When of Single-Table Design", "https://www.alexdebrie.com/posts/dynamodb-single-table/"]]
+---
+## Step 1: the questions
+
+| | Question | Key |
+|---|---|---|
+| Q1 | A customer with addresses | `PK = C#1` |
+| Q2 | Their latest orders | `PK = C#1`, `SK begins_with ORDER#`, backwards |
+| Q3 | One order by its number | ? |
+| Q4 | All orders with a status since a date | Index: `STATUS#open`, date |
+| Q5 | Products of a category | Index: `CATEGORY#home`, name |
+
+No question, no key. And "we may need that some day" isn't a question.
+
+## Step 2: the keys
+
+<Viz name="widecolumn/oneTable" />
+
+| PK | SK | GSI1PK | GSI1SK |
+|---|---|---|---|
+| `C#1` | `INFO` | | |
+| `C#1` | `ADDR#home` | | |
+| `C#1` | `ORDER#2026-09-03#101` | `STATUS#shipped` | `2026-09-03` |
+| `P#5` | `INFO` | `CATEGORY#home` | `Desk lamp` |
+
+`PK` and `SK` have such empty names because something else is in them each time. The prefixes `C#` and `ORDER#` keep the kinds apart.
+
+```py dynamo
+[i["SK"] for i in table.query(KeyConditionExpression=Key("PK").eq("C#1"))["Items"]]
+[(i["GSI1SK"], i["price"]) for i in table.query(IndexName="GSI1", KeyConditionExpression=Key("GSI1PK").eq("CATEGORY#home"))["Items"]]
+```
+```text out
+['INFO', 'ORDER#2026-09-03#101', 'ORDER#2026-10-05#103', 'ORDER#2026-11-02#106']
+[('Desk lamp', 1150)]
+```
+
+Q3 is still open: an order only by its number. Three ways: a second index with `ORDER#101`. Or a small item `ORDER#101 / WHERE` that names the customer. Or, simplest: put the customer into the address of the page, `/customers/1/orders/2026-09-03-101`.
+
+## The patterns
+
+**One to many.** Same partition key, different sort keys. Or a list in the item, if it's short (addresses).
+
+**Many to many.** Who's in which group? Once in the table, once turned round in the index:
+
+| PK | SK | GSI1PK | GSI1SK |
+|---|---|---|---|
+| `USER#asha` | `GROUP#chess` | `GROUP#chess` | `USER#asha` |
+
+"Asha's groups" from the table, "members of chess" from the index. One item for both.
+
+**Hierarchy.** `SK = IN#KA#Bengaluru#Indiranagar`. With `begins_with` for country, state or town.
+
+**Versions.** `SK = v0` for the current one, `v1`, `v2`, … for the older.
+
+**Time.** For measurements: `PK = SENSOR#7#2026-12`, `SK` = time. A partition per month, and old ones expire.
+
+**Large things.** Over some 10 KB: into S3, and only the address here. Or cut it: what's in the list (small) and what's in the detail (large) as two items.
+
+**Sums.** An item `C#1 / STATS` with `orders: 12, spent: 8400`, corrected with each order, in a transaction or by a [stream](/learn/databases/dynamodb-transactions).
+
+## One table or several?
+
+| One for everything | One per kind |
+|---|---|
+| A page with several kinds in **one** request | Easy to read and to explain |
+| One thing to watch and to pay | Its own billing, backup and stream |
+| Hard to understand for new people | Two or three requests, in parallel |
+| Exports for reports are laborious | Exports simple |
+
+The advice has become calmer over the years. Good middle way: **what's queried together, together**. Customer with addresses and orders in one table. Products, sessions and logs in tables of their own. With on-demand billing, many small tables cost no more.
+
+## Changing it later
+
+A key can't be changed, and a table can't get another one. So:
+
+- a new question: a new index, and fill in the attribute for old items,
+- a new structure: a new table, write to both, copy the old ones, switch reading, clean up. The same as with [any database](/learn/system-design/zero-downtime).
+
+A `version` in each item helps, as in [MongoDB](/learn/databases/mongodb-patterns).
+
+## Mistakes
+
+| | |
+|---|---|
+| Copying the tables from SQL one to one | Joins in the program, many requests |
+| Date or status as the partition key | Everything on one partition |
+| Everything in one huge item | 400 KB, and each change pays for all of it |
+| A list that grows without an end | Items of their own |
+| Asking by a filter | A key is missing |
+
+## Interview questions
+
+<Check q="What's single-table design, and when do you use it?">
+Different kinds of things in one table, with keys that put together what's queried together. Good if a page always needs several of them, and the questions are settled. Otherwise several simple tables.
+</Check>
+<Check q="How do you model a many-to-many relationship?">
+One item per pair, with the one side as partition key and the other as sort key. An index with both swapped answers the other direction.
+</Check>
+<Check q="You need a question that nobody thought of. What now?">
+If the attributes exist, a new GSI. If they don't, add them and fill in the old items. For a single analysis: export to S3 and Athena.
+</Check>
+
+## Try it yourself
+
+1. Model a to-do app with lists that several people share.
+2. A blog: posts, comments, tags. Which five questions? Which keys?
+3. Draw your model with NoSQL Workbench, and look at the partitions.

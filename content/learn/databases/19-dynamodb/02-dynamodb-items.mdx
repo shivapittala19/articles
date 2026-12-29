@@ -1,0 +1,196 @@
+---
+title: "Writing and reading items"
+summary: "Put, get, update, delete, with conditions. The odd language of expressions explained once and for all."
+needs: [dynamodb]
+goals: ["Create, change and delete items", "Write expressions without looking", "Make a write depend on a condition"]
+cover: { viz: widecolumn/onlyIf, step: 2 }
+tested: ["moto 5.2, an imitation of the service"]
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["`put_item` replaces the whole item. `update_item` changes single attributes.", "`#name` stands for an attribute, `:value` for a value.", "Conditions make writes safe, without locks."]
+related: [dynamodb-query, dynamodb-transactions, mongodb-updates]
+sources: [["Working with items", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html"], ["Update expressions", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.UpdateExpressions.html"], ["Condition expressions", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Expressions.ConditionExpressions.html"]]
+---
+All examples in Python with `boto3`. The operations have the same names in every language.
+
+## Write
+
+```py dynamo
+table.put_item(Item={"PK": "C#7", "SK": "INFO", "name": "Leela Nair", "city": "Kochi", "tags": {"coffee", "books"}, "visits": 1})
+item = table.get_item(Key={"PK": "C#7", "SK": "INFO"})["Item"]; item["city"], sorted(item["tags"])
+```
+```text out
+('Kochi', ['books', 'coffee'])
+```
+
+If an item with this key exists, `put_item` **replaces it completely**, without asking. If you don't want that:
+
+```py dynamo error
+table.put_item(Item={"PK": "C#7", "SK": "INFO", "name": "Somebody else"}, ConditionExpression="attribute_not_exists(PK)")
+```
+```text out
+ConditionalCheckFailedException: An error occurred (ConditionalCheckFailedException) when calling the PutItem operation: The conditional request failed
+```
+
+## Read
+
+```py dynamo
+table.get_item(Key={"PK": "C#7", "SK": "INFO"}, ProjectionExpression="city, visits")["Item"]
+"Item" in table.get_item(Key={"PK": "C#99", "SK": "INFO"})
+```
+```text out
+{'city': 'Kochi', 'visits': 1}
+False
+```
+
+- You need the **whole key**.
+- If it doesn't exist, there's no `Item` in the answer. That isn't an error.
+- `ProjectionExpression` saves network, **not** money. The whole item is read.
+- `ConsistentRead=True`: certainly the latest state, at [twice the price](/learn/databases/dynamodb-capacity).
+
+## Change
+
+```py dynamo
+table.update_item(
+    Key={"PK": "C#7", "SK": "INFO"},
+    UpdateExpression="SET city = :c, #s = :a ADD visits :one REMOVE tags",
+    ExpressionAttributeNames={"#s": "status"},
+    ExpressionAttributeValues={":c": "Chennai", ":a": "active", ":one": 1},
+    ReturnValues="ALL_NEW",
+)["Attributes"]
+```
+```text out
+{'PK': 'C#7', 'SK': 'INFO', 'name': 'Leela Nair', 'city': 'Chennai', 'visits': 2, 'status': 'active'}
+```
+
+| In `UpdateExpression` | |
+|---|---|
+| `SET a = :v` | Set |
+| `SET n = n - :x` | Compute |
+| `SET n = if_not_exists(n, :zero) + :x` | With a starting value |
+| `SET list = list_append(list, :l)` | Add to a list |
+| `REMOVE a`, `REMOVE list[2]` | Remove |
+| `ADD n :x` | Count, or add to a set |
+| `DELETE tags :t` | Take out of a set |
+
+### Why these signs?
+
+`:value` separates values from the language, so that nothing can be [smuggled in](/learn/databases/mongodb-security). `#name` you need when the attribute is called like one of the **573 reserved words**: `status`, `name`, `date`, `count`, `user`, `size`, `total`… When we wrote these pages, our orders had a `total`, and the first query failed because of it. Now it's called `amount`. Simplest rule: always use `#`.
+
+`update_item` also **creates** the item if it doesn't exist. Often handy, sometimes a surprise. With `attribute_exists(PK)` as a condition you prevent it.
+
+## Conditions
+
+<Viz name="widecolumn/onlyIf" />
+
+Three lamps, but only if there are three:
+
+```py dynamo
+lamp = {"PK": "P#5", "SK": "INFO"}
+table.update_item(Key=lamp, UpdateExpression="SET stock = stock - :n", ConditionExpression="stock >= :n", ExpressionAttributeValues={":n": 3}, ReturnValues="UPDATED_NEW")["Attributes"]
+```
+```text out
+{'stock': 11}
+```
+```py dynamo error
+table.update_item(Key=lamp, UpdateExpression="SET stock = stock - :n", ConditionExpression="stock >= :n", ExpressionAttributeValues={":n": 100})
+```
+```text out
+ConditionalCheckFailedException: An error occurred (ConditionalCheckFailedException) when calling the UpdateItem operation: The conditional request failed
+```
+
+In a program:
+
+```py dynamo
+from botocore.exceptions import ClientError
+def take(n):
+    try:
+        r = table.update_item(Key=lamp, UpdateExpression="SET stock = stock - :n", ConditionExpression="stock >= :n", ExpressionAttributeValues={":n": n}, ReturnValues="UPDATED_NEW")
+        return int(r["Attributes"]["stock"])
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ConditionalCheckFailedException": return "not enough"
+        raise
+take(1), take(100)
+```
+```text out
+(10, 'not enough')
+```
+
+A refused write **costs** the same as one that worked. With `ReturnValuesOnConditionCheckFailure="ALL_OLD"` the error brings the current item along, so that you needn't read again.
+
+## Delete
+
+```py dynamo
+table.delete_item(Key={"PK": "C#7", "SK": "INFO"}, ReturnValues="ALL_OLD")["Attributes"]["name"]
+"Attributes" in table.delete_item(Key={"PK": "C#7", "SK": "INFO"}, ReturnValues="ALL_OLD")
+```
+```text out
+Leela Nair
+False
+```
+
+Deleting something that doesn't exist isn't an error. A whole table: create a new one. Deleting items one by one costs as much as writing them.
+
+**By itself**: switch on `TTL` for an attribute with a time in seconds. DynamoDB deletes for free, but only **within a few days**. So also filter out what's expired when reading.
+
+## Several at once
+
+```py dynamo
+with table.batch_writer() as batch:
+    for i in range(30): batch.put_item({"PK": "LOG", "SK": f"{i:04}", "text": "hello"})
+keys = [{"PK": "C#1", "SK": "INFO"}, {"PK": "C#2", "SK": "INFO"}, {"PK": "C#99", "SK": "INFO"}]
+found = dynamo.batch_get_item(RequestItems={"shop": {"Keys": keys}})["Responses"]["shop"]; sorted(i["name"] for i in found)
+```
+```text out
+['Asha Rao', 'Ravi Kumar']
+```
+
+| | At once | |
+|---|---|---|
+| `BatchWriteItem` | 25 | Only put and delete, no conditions |
+| `BatchGetItem` | 100, or 16 MB | In no particular order |
+| `StartBulkPutItems` | 100 GB and more from S3 | New in November 2026 |
+
+These are **not** transactions. Some may be left over: `UnprocessedItems`. `batch_writer` repeats them by itself, in other languages you have to.
+
+## Types
+
+Text (S), number (N), bytes (B), true/false, null, list (L), map (M), and sets (SS, NS, BS). Numbers have 38 digits, so Python uses `Decimal`, and `float` is refused:
+
+```py dynamo error
+table.put_item(Item={"PK": "X", "SK": "X", "price": 4.2})
+```
+```text out
+TypeError: Float types are not supported. Use Decimal types instead.
+```
+
+There's no date. Take text such as `2026-12-30T10:00:00Z`: it sorts correctly.
+
+## PartiQL
+
+There's something that looks like SQL:
+
+```sql
+SELECT name, city FROM shop WHERE PK = 'C#1' AND SK = 'INFO'
+UPDATE shop SET city = 'Pune' WHERE PK = 'C#1' AND SK = 'INFO'
+```
+
+But it's only another way of writing the same operations. A `WHERE` without the partition key silently becomes a [Scan](/learn/databases/dynamodb-query) over the whole table.
+
+## Interview questions
+
+<Check q="PutItem or UpdateItem?">
+`PutItem` puts a complete item in, and replaces an old one entirely. `UpdateItem` changes only the attributes named, can compute, and creates the item if it isn't there.
+</Check>
+<Check q="How do you prevent an item from being overwritten?">
+`ConditionExpression="attribute_not_exists(PK)"`. If an item with this key exists, the condition fails.
+</Check>
+<Check q="Why ExpressionAttributeNames?">
+For attributes that are called like a reserved word, or that contain dots or other special characters.
+</Check>
+
+## Try it yourself
+
+1. A counter that starts at 0 by itself.
+2. Add an address to a customer, but only if there are fewer than five. (`size(addresses) < :n`)
+3. What happens if you forget the `ConditionExpression` when registering a user name?

@@ -1,0 +1,113 @@
+---
+title: "Modelling: one table for each question"
+summary: "Partition key, clustering columns, and the calculation that tells you whether a partition gets too large."
+needs: [cassandra]
+goals: ["Choose partition key and clustering columns", "Work out the size of a partition", "Accept storing things twice, and do it properly"]
+cover: { viz: widecolumn/layout, step: 3 }
+untested: "No Cassandra server could be installed here, so nothing on this page was run. It follows the documentation for version 5.0"
+checked: 2026-12-30
+takeaways: ["The brackets matter: `((room, month), sent_at)`.", "Under 100 MB per partition, better under 10.", "Writing twice is normal. Reading over many partitions isn't."]
+related: [dynamodb-modelling, mongodb-modelling, system-design/hot-partitions]
+sources: [["Data modeling: introduction", "https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/intro.html"], ["Defining application queries", "https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/data-modeling_queries.html"], ["Refining", "https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/data-modeling_refining.html"]]
+---
+<Viz name="widecolumn/layout" />
+
+## The key
+
+```cql
+PRIMARY KEY (id)                              -- partition: id. One row each
+PRIMARY KEY (room, sent_at)                   -- partition: room, sorted by sent_at
+PRIMARY KEY ((room, month), sent_at, id)      -- partition: room and month together
+PRIMARY KEY ((sensor, day), at)               -- one partition per sensor and day
+```
+
+- What's in the **inner brackets** is the partition key. In a query, **all** of it has to be given with `=` or `IN`.
+- The rest are the clustering columns. They sort, and you ask for them **from left to right**.
+- All together must be unique. Two messages in the same millisecond with `PRIMARY KEY (room, sent_at)`: the second **overwrites** the first, without a word. That's why `id` is at the end, or a `timeuuid`.
+
+| With `((room, month), sent_at, id)` | |
+|---|---|
+| `WHERE room = 7 AND month = '2026-12'` | Yes |
+| `… AND sent_at > '2026-12-24' LIMIT 50` | Yes |
+| `WHERE room = 7` | No, the month is missing |
+| `… AND id = …` without `sent_at` | No, a gap |
+| `ORDER BY sent_at DESC` | Yes, or fixed when creating |
+| `ORDER BY sender` | No |
+
+## One table for each question
+
+<Viz name="widecolumn/again" />
+
+| Question | Table |
+|---|---|
+| A room's latest messages | `messages_by_room ((room, month), sent_at, id)` |
+| All my rooms, the most recent first | `rooms_by_user ((user), last_at, room)` |
+| Who's in the room? | `members_by_room ((room), user)` |
+| A user by id | `users_by_id (id)` |
+| A user by email | `users_by_email (email)` |
+
+A good name says what for: `x_by_y`.
+
+## How large does a partition get?
+
+The most important calculation of all. Everything with the same key is on the same three servers, and has to be tidied up and repaired in one piece.
+
+<Estimate ask={[["perDay", "Rows per key and day", "8640"], ["size", "A row", "100", "bytes"], ["days", "Days per partition", "30"]]} work={[["rows", "Rows", "perDay * days"], ["bytes", "Size", "perDay * days * size", "bytes"]]} />
+
+| | |
+|---|---|
+| Under 10 MB | Good |
+| Under 100 MB, under 100,000 rows | All right |
+| Above | Split: put the day, the hour or a number into the key |
+
+**Too small** isn't good either: if a page needs 100 partitions, that's 100 requests. So choose the piece of time in such a way that a page usually needs one or two.
+
+## Evenly
+
+Is one key asked for much more than all the others? Then its three servers are sweating while the rest is idle.
+
+- A celebrity's room: `((room, bucket), …)` with a bucket from 0 to 9, and ask ten times.
+- `((country), …)`: half are in India. A bad key.
+- `((day), …)`: today everybody writes to the same three servers. The most frequent mistake with time data.
+
+## Two copies, one truth
+
+Your program writes to both tables. With a [logged batch](/learn/databases/cassandra-cql) both arrive for certain, sometime:
+
+```cql
+BEGIN BATCH
+  INSERT INTO users_by_id (id, name, email) VALUES (?, ?, ?);
+  INSERT INTO users_by_email (email, id, name) VALUES (?, ?, ?);
+APPLY BATCH;
+```
+
+There are **materialized views**, which would do that by themselves, but they're regarded as experimental and are switched off by default. Better not.
+
+## Special columns
+
+| | |
+|---|---|
+| `STATIC` | One value for the whole partition: the room's name next to its messages |
+| `set<text>`, `list<…>`, `map<…>` | For a few things. Always read as a whole. Avoid lists, take sets |
+| `counter` | Only counting up and down. Needs a table of its own, and can be wrong after errors |
+| `frozen<type>` | Stored as one piece |
+| `duration`, `inet`, `uuid`, `timeuuid` | |
+| `vector<float, 1024>` | For [similar things](/learn/databases/cassandra-cql) |
+
+## Interview questions
+
+<Check q="What's the difference between ((a, b), c) and (a, b, c)?">
+In the first, a and b together are the partition key, both have to be given. In the second only a, and the rows of a are sorted by b, then c.
+</Check>
+<Check q="Why can a partition be too large?">
+It lies on one set of servers, is compacted and repaired as a whole and can't be divided. Reading slows down, Java's memory gets tight. A piece of time or a number in the key limits it.
+</Check>
+<Check q="How do you model measurements of 10,000 sensors every second?">
+`((sensor, day), at DESC)` with an expiry and TimeWindow compaction. 86,400 rows a day per sensor, a few MB. Not the day alone, since everybody would then write to the same place.
+</Check>
+
+## Try it yourself
+
+1. The orders of a shop: by customer, by status and day. Two tables. Which keys?
+2. Work out the partition of a room with 5,000 messages a day of 500 bytes, by month.
+3. What happens in your model when a user changes their name?

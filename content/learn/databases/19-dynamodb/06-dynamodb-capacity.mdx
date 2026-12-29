@@ -1,0 +1,105 @@
+---
+title: "Capacity, cost and hot keys"
+summary: "What a request costs, on-demand or planned, why it's throttled although there's plenty left, and how to spread a busy key."
+needs: [dynamodb-query]
+goals: ["Work out read and write units", "Choose a way of billing", "Recognise a hot partition and spread it"]
+cover: { viz: widecolumn/units, step: 2 }
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["Reading in steps of 4 KB, writing in steps of 1 KB, always rounded up.", "One partition manages 3,000 read and 1,000 write units a second.", "Small items are cheap items."]
+related: [system-design/hot-partitions, cloud/cloud-cost, dynamodb-modelling]
+sources: [["Read and write operations", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/read-write-operations.html"], ["Designing partition keys", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html"], ["Quotas", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/ServiceQuotas.html"], ["Pricing", "https://aws.amazon.com/dynamodb/pricing/"]]
+---
+<Viz name="widecolumn/units" />
+
+| | One unit is |
+|---|---|
+| Read, strongly consistent | Up to 4 KB |
+| Read, eventually consistent (default) | **Half** a unit per 4 KB |
+| Write | Up to 1 KB |
+| In a transaction | **Double** |
+
+With `Query`, the sizes of all items read are added up first and rounded **once**. Ten items of 400 bytes are 4 KB, so one unit, not ten. A `GetItem` for each would be ten.
+
+```py
+def read_units(kb, items=1, consistent=False, together=True):
+    from math import ceil
+    pieces = ceil(kb * items / 4) if together else ceil(kb / 4) * items
+    return pieces * (1 if consistent else 0.5)
+```
+
+A `Scan` over 100 GB is 26 million pieces of 4 KB, so 13 million units. That's what a careless "just quickly count" costs, each time.
+
+<Estimate ask={[["users", "Users a day", "200K"], ["reads", "Page views each", "20"], ["size", "KB read per view", "8"], ["writes", "Writes each", "3"], ["wsize", "KB per write", "2"], ["idx", "Indexes that change too", "1"]]} work={[["r", "Read units a day", "users * reads * size / 4 * 0.5"], ["w", "Write units a day", "users * writes * wsize * (1 + idx)"]]} />
+
+Multiply by the [prices of your region](https://aws.amazon.com/dynamodb/pricing/). A write unit costs several times as much as a read unit.
+
+## Two ways to pay
+
+| On-demand | Provisioned |
+|---|---|
+| Per request, nothing if nobody comes | A fixed number of units per second, whether used or not |
+| Grows by itself | Grows with auto scaling, minutes later |
+| Good for new, uneven, small things | Good for steady, known load |
+| You can set an upper limit (`OnDemandThroughput`) against surprises | Up to 77% off with a commitment |
+
+**Start with on-demand.** AWS halved its price in November 2024. Provisioned pays off when the load is even, roughly when you use more than a third of what you'd book. You can change over.
+
+New on-demand tables manage about 4,000 writes and 12,000 reads a second at once and grow from there, up to the quota of 40,000 each (can be raised). For an opening night with more, warm the table up beforehand (`WarmThroughput`).
+
+Storage costs too. Tables that are seldom read are cheaper in the class *Standard-IA*.
+
+## Throttled, though there's plenty left
+
+`ProvisionedThroughputExceededException` or `ThrottlingException`: too much. But the table has 40,000 units! Yes, the table. **One partition** has 3,000 for reading and 1,000 for writing. If everybody wants the same key, that's the limit.
+
+<Viz name="stores/hotKeys" />
+
+DynamoDB does a lot by itself: it splits busy partitions, and moves single busy items to one of their own (*adaptive capacity*). But a single **item** can't be split.
+
+| What's hot | Cure |
+|---|---|
+| A counter that everybody changes | Spread over ten items: `VIEWS#12#0` to `#9`, add up when reading |
+| A star's profile, read by all | A cache: DAX, [Redis](/learn/databases/redis-patterns), or in the program for a second |
+| Today's date as the key | Something else in front, or a number from 0 to 19 behind |
+| An index on `status` | The same for the index. It slows down the table as well! |
+| A key that only grows (time as sort key, one partition) | Several partitions |
+
+```py
+def count_view(video):
+    table.update_item(Key={"PK": f"VIEWS#{video}#{random.randrange(10)}", "SK": "N"}, UpdateExpression="ADD n :one", ExpressionAttributeValues={":one": 1})
+def views(video):
+    keys = [{"PK": f"VIEWS#{video}#{i}", "SK": "N"} for i in range(10)]
+    return sum(int(i["n"]) for i in dynamo.batch_get_item(RequestItems={"shop": {"Keys": keys}})["Responses"]["shop"])
+```
+
+**Finding it**: CloudWatch Contributor Insights shows the most frequent keys. There's a cheaper mode that only looks at throttled ones. And since 2025 the error itself says whether it was the partition, the table or the account.
+
+The SDKs repeat throttled requests by themselves, with growing pauses. If they give up, `retries={"mode": "adaptive"}` in the configuration helps, but only until you've cured the cause.
+
+## Saving
+
+1. **Small items.** Short attribute names count too. Large texts compressed, or in S3.
+2. **Eventually consistent** wherever a second doesn't matter. Half price.
+3. **Few indexes**, with `KEYS_ONLY` or `INCLUDE`.
+4. **Split** what changes often from what's large.
+5. **TTL** instead of deleting. It's free.
+6. Query instead of Scan. Always.
+
+## Interview questions
+
+<Check q="What does it cost to read an item of 9 KB, and to write it?">
+Reading: 9 / 4, rounded up, 3 pieces. Strongly consistent 3 units, eventually 1.5. Writing: 9 units, plus the same again for each index that contains it entirely.
+</Check>
+<Check q="Why is a table throttled that's far from its limit?">
+A single partition is at its limit: 1,000 write or 3,000 read units. The load isn't even. Look for the hot key, then spread or cache it.
+</Check>
+<Check q="On-demand or provisioned?">
+On-demand for the start, for jumps and small things. Provisioned with auto scaling for steady load, where you'd use a good part of it all the time.
+</Check>
+
+## Try it yourself
+
+1. What does a page view of your app cost in units? What a month?
+2. Spread the counter over ten items and add it up.
+3. An item of 30 KB, of which one number changes every second. What do you change?

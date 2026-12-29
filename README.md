@@ -148,7 +148,7 @@ SELECT 1 + 1 AS two;
 
 `npm run check:sql -- --write my-page` runs the page on a real server and fills in what came back. Without `--write` it compares, and tells you when an example no longer does what the page says. Engines: `pg`, `mysql`, `mariadb`, `sqlite`. Add `error` after the engine if it's supposed to fail, and `keep` after `out` for results that change each time, such as timings. `scripts/check_sql.py` explains how to tell it where your servers are.
 
-The same for graphs, with `cypher run` and `npm run check:cypher`, for documents, with `js mongo` and `npm run check:mongo`, and for Redis, with `redis` and `npm run check:redis`. The sample data is in `public/data`. A lesson loads it with `graph: shop` or `documents: shop`.
+The same for graphs, with `cypher run` and `npm run check:cypher`, for documents, with `js mongo` and `npm run check:mongo`, for Redis, with `redis` and `npm run check:redis`, and for DynamoDB, with `py dynamo` and `npm run check:dynamo`. The sample data is in `public/data`. A lesson loads it with `graph: shop` or `documents: shop`.
 
 For big courses, `track.yaml` can put parts into `groups`, and `see` links a part to lessons of other courses. A lesson can say its `level`, the versions it was `tested` on, or that it's `untested`. After adding lessons to Databases, run `npm run readmes`.
 

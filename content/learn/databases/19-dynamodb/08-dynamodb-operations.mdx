@@ -1,0 +1,123 @@
+---
+title: "Security, backup, regions and monitoring"
+summary: "There's no server to look after. But rights, backups, alarms and bills are still yours."
+needs: [dynamodb-capacity]
+goals: ["Limit a role to its own items", "Turn on point-in-time recovery and use it", "Choose between the two kinds of global tables"]
+cover: { viz: servers/pitr, step: 3 }
+untested: "Nothing was run on the real service, which needs an AWS account. Speeds, prices and limits come from the documentation"
+checked: 2026-12-30
+takeaways: ["Point-in-time recovery and deletion protection on, for every table that matters.", "Recovery always makes a new table.", "Global tables: usually the last write wins. For certainty there's MRSC."]
+related: [cloud/identity-and-access, system-design/multi-region, system-design/backup-and-recovery]
+sources: [["Security best practices", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/best-practices-security.html"], ["Point-in-time recovery", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Point-in-time-recovery.html"], ["Global tables", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/GlobalTables.html"]]
+---
+## Who may do what?
+
+There are no database users. Rights are [IAM policies](/learn/cloud/identity-and-access), and they can go down to the **partition key**:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"],
+  "Resource": "arn:aws:dynamodb:ap-south-1:111122223333:table/shop",
+  "Condition": { "ForAllValues:StringLike": { "dynamodb:LeadingKeys": ["TENANT#${aws:PrincipalTag/tenant}#*"] } }
+}
+```
+
+That way a mistake in the program can't show one customer another's data, since AWS refuses it.
+
+- **No `dynamodb:Scan`** for the web app. And no `*`.
+- `dynamodb:Attributes` limits to certain attributes.
+- Don't forget the indexes: `…table/shop/index/*` is a resource of its own.
+- Encrypted on disk is always on. With your own KMS key you decide who can decrypt.
+- From a private network through a **gateway endpoint**: free, and the traffic doesn't leave AWS. Many forget it and pay for a NAT gateway.
+
+## Backup
+
+<Viz name="servers/pitr" />
+
+| | |
+|---|---|
+| **Point-in-time recovery** | Any second of the last 1 to 35 days. One switch. Costs by size |
+| **On-demand backup** | A copy at a moment, kept as long as you like. With AWS Backup also in another account |
+| **Export to S3** | For analysis and archive, without burdening the table. Needs PITR |
+| **Deletion protection** | `DeletionProtectionEnabled`. Free. Always |
+
+```bash
+aws dynamodb update-continuous-backups --table-name shop --point-in-time-recovery-specification PointInTimeRecoveryEnabled=true
+aws dynamodb restore-table-to-point-in-time --source-table-name shop --target-table-name shop-rescue --restore-date-time 2026-12-30T09:14:00Z
+```
+
+It always becomes a **new table**. Then compare, and copy back what's missing. Alarms, TTL, stream, tags and policies aren't taken over: they belong in your [infrastructure code](/learn/cloud/infrastructure-as-code). And with a large table it may take hours. Try it once.
+
+## Several regions
+
+| Global tables | Eventual (MREC) | Strong (MRSC, since 2025) |
+|---|---|---|
+| Write in every region | Yes | Yes |
+| Copying | About a second later | Before you hear "done" |
+| Two write the same thing | **The later one wins**, the other disappears | One gets an error |
+| If a region fails | The last second may be missing | Nothing is lost |
+| Regions | As many as you like | Exactly three |
+| Speed of writes | As usual | Slower, since it goes over the continent |
+
+With MREC there's a simple rule: each customer has a **home region**, and only there is written for them. Then nothing can collide. Transactions only count within one region.
+
+And ask yourself first whether you need several regions at all. One region is already three data centres.
+
+## What to watch
+
+| CloudWatch | Alarm at |
+|---|---|
+| `ThrottledRequests`, `ReadThrottleEvents`, `WriteThrottleEvents` | Over 0 for longer |
+| `SystemErrors` | Over 0 for longer |
+| `ConsumedRead/WriteCapacityUnits` | Double yesterday's |
+| `SuccessfulRequestLatency` (p99) | Over 20 ms |
+| `ConditionalCheckFailedRequests` | Suddenly many: a mistake, or a race |
+| `IteratorAge` of the stream | Over a few minutes |
+| `ReplicationLatency` | With global tables |
+| **The bill** | An alarm in AWS Budgets. The most frequent accident with DynamoDB is a `Scan` in a loop |
+
+## Quicker still: DAX
+
+A cache in front that speaks the same language: microseconds instead of milliseconds. It runs on servers that you choose and pay for, in your network. Good for few, very busy items. It doesn't help with strongly consistent reads. For most, a cache in the program or [Redis](/learn/databases/redis) will do.
+
+## In the program
+
+- One client for the whole program, `max_pool_connections` up, keep-alive on. In Lambda outside the function.
+- Short time limits: 1 to 2 seconds instead of the default 60.
+- Libraries that hide the odd parts: ElectroDB, DynamoDB Toolbox (TypeScript), PynamoDB (Python), the Enhanced Client (Java).
+
+```py
+from botocore.config import Config
+db = boto3.client("dynamodb", config=Config(connect_timeout=1, read_timeout=1, retries={"mode": "standard", "total_max_attempts": 4}, max_pool_connections=50))
+```
+
+## If something goes wrong
+
+| | |
+|---|---|
+| `ValidationException: … reserved keyword` | `#name` |
+| `The provided key element does not match the schema` | Sort key forgotten, or number instead of text |
+| `ConditionalCheckFailedException` | Working as intended. Tell the user |
+| `ThrottlingException` | [Hot key](/learn/databases/dynamodb-capacity), or too quick a start |
+| `ItemCollectionSizeLimitExceededException` | 10 GB, because of an LSI |
+| `ResourceNotFoundException` | Wrong region, very often |
+| Suddenly expensive | Contributor Insights, look for `Scan` in CloudTrail |
+
+## Interview questions
+
+<Check q="How do you separate the data of several customers in one table?">
+The customer in front in the partition key, and an IAM condition with `dynamodb:LeadingKeys`, so that each role can only reach its own keys.
+</Check>
+<Check q="Someone has deleted a thousand items by mistake. What do you do?">
+Stop the cause, restore with PITR to just before into a new table, compare, and copy back only what's missing. Not swap the table, since correct changes have come in meanwhile.
+</Check>
+<Check q="What happens if two regions change the same item in a global table?">
+In the usual mode the later one wins, by the clock, and the other is silently lost. With MRSC one of them gets an error. Best is to write each item in only one region.
+</Check>
+
+## Try it yourself
+
+1. Write a policy for a program that may only read orders.
+2. Which switches should every table have? Write them into a Terraform module.
+3. How would you notice today that a `Scan` is running in a loop?
