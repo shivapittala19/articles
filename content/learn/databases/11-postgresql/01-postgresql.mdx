@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Decide whether PostgreSQL fits your project", "Draw its architecture from memory", "Know which extensions turn it into something else"]
 icon: db
+cover: { viz: servers/commitPg, step: 3 }
 tested: ["PostgreSQL 19.0"]
 checked: 2026-12-29
 takeaways: ["One process for each connection, one shared memory, one log.", "Free, without a company that owns it. Each major version is supported for five years.", "Its greatest strength is that it can be extended: maps, vectors, time series."]
@@ -43,6 +44,8 @@ flowchart TD
   L -->|WAL sender| R[Replicas]
   class S look
 ```
+
+<Viz name="servers/commitPg" />
 
 **Processes, not threads.** For each connection the main process (`postmaster`) starts a new operating system process, a *backend*. Robust, since one crash doesn't corrupt the others. But a connection costs a few megabytes and some milliseconds. That's why you put a [pool](/learn/system-design/connection-pools) in front.
 

@@ -4,6 +4,7 @@ summary: Why a spreadsheet stops being enough, and what the words database, DBMS
 level: Beginner
 goals: ["Say what a database does that a file doesn't", "Tell apart database, DBMS, RDBMS and server", "Name the parts of a database system"]
 icon: db
+cover: { viz: tables/lastWins, step: 4 }
 takeaways: ["A database is organised data. The program that looks after it is the database management system, or DBMS.", "You pay for a DBMS because of what goes wrong without one: two people at once, crashes, wrong values, slow searches.", "Relational means tables with rules between them. That's an RDBMS."]
 related: [tables-and-keys, first-database, system-design/inside-a-database]
 sources: [["PostgreSQL: Architectural fundamentals", "https://www.postgresql.org/docs/current/tutorial-arch.html"], ["PostgreSQL: Schemas", "https://www.postgresql.org/docs/current/ddl-schemas.html"], ["MySQL: What is MySQL?", "https://dev.mysql.com/doc/refman/9.7/en/what-is-mysql.html"], ["SQLite: Appropriate uses", "https://www.sqlite.org/whentouse.html"]]
@@ -41,6 +42,8 @@ Every RDBMS is a DBMS. Not every DBMS is relational: MongoDB keeps documents, Re
 And not every DBMS is a server. SQLite is a small library **inside** your app, and its database is a single file. There's one in your phone for nearly every app.
 
 ## What you get
+
+<Viz name="tables/lastWins" />
 
 | The spreadsheet problem | What a DBMS does |
 |---|---|

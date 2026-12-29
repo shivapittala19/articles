@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-transactions, postgresql-performance]
 goals: ["Set up the eight alarms that matter", "Upgrade to a new major version safely", "Find the cause of the usual outages quickly"]
 icon: bell
+cover: { viz: servers/slot, step: 3 }
 tested: ["PostgreSQL 19.0"]
 checked: 2026-12-29
 takeaways: ["Watch: connections, oldest transaction, replication lag, disk, dead rows, slow queries, failed archives, age.", "Minor versions: install within weeks. Major versions: test, then `pg_upgrade`.", "In an outage look first at `pg_stat_activity` and at the disk."]
@@ -113,6 +114,8 @@ What to read before going to 19: the default for large values is LZ4, JIT is off
 ## Twelve problems
 
 **It doesn't start.** Read the end of the log. Usually it's a typing error in the settings, a full disk, or a port in use.
+
+<Viz name="servers/slot" />
 
 **The disk is full.** Look at `pg_wal` first. If it's large: a dead slot, or failing archiving. Fix that cause and the log shrinks by itself. **Never delete files in `pg_wal`.** To get air quickly, enlarge the disk.
 

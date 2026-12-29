@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mysql-setup]
 goals: ["Give each program only the rights it needs", "Require encrypted connections", "Encrypt files and logs"]
 icon: lock
+cover: { viz: servers/rights, step: 5 }
 tested: ["MySQL 9.7.4"]
 data: shop
 takeaways: ["No app uses root, and no account is allowed from `%` without need.", "`require_secure_transport = ON` ends unencrypted logins.", "`FILE`, `SUPER`-like rights and `GRANT OPTION` don't belong to apps."]
@@ -14,6 +15,8 @@ sources: [["MySQL: Security", "https://dev.mysql.com/doc/refman/9.7/en/security.
 The general order is the same as [everywhere](/learn/databases/postgresql-security): keep strangers away, know who's there, allow little, and write down what happened. Here's how MySQL does it.
 
 ## Accounts and roles
+
+<Viz name="servers/rights" />
 
 ```sql mysql
 DROP ROLE IF EXISTS hb_app, hb_read; DROP USER IF EXISTS 'hb_shop'@'10.0.%', 'hb_divya'@'%';

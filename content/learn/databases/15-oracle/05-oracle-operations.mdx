@@ -5,6 +5,7 @@ level: Advanced
 needs: [oracle, oracle-tuning]
 goals: ["Tell RAC from Data Guard", "Back up and restore with RMAN", "Plan patches, access and monitoring"]
 icon: server
+cover: { viz: servers/rac, step: 1 }
 untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
 checked: 2026-12-29
 takeaways: ["RAC protects from a broken server. Data Guard protects from a broken data centre. You may need both.", "RMAN knows about blocks and logs. Copying files by hand doesn't.", "Each quarter brings a Release Update. Install it."]
@@ -24,6 +25,8 @@ flowchart TD
   class D look
   class S range
 ```
+
+<Viz name="servers/rac" />
 
 | | RAC | Data Guard |
 |---|---|---|

@@ -5,6 +5,7 @@ level: Advanced
 needs: [postgresql-indexes, query-planner]
 goals: ["Rank queries by total time", "Read EXPLAIN ANALYZE and spot the four usual problems", "Benchmark before and after a change"]
 icon: chart
+cover: { viz: engine/explain, step: 4 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Sort by total time, not by the slowest single query.", "Look for: estimate far from reality, many rows removed by a filter, sorting on disk, many loops.", "More connections don't mean more work done. Above a few per core it gets slower."]
 related: [postgresql-indexes, query-planner, join-algorithms, postgresql-operations, system-design/query-optimization]
@@ -88,6 +89,8 @@ SELECT id, total FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY
 (14 rows)
 ```
 
+<Viz name="engine/explain" />
+
 How to read it:
 
 | Part | Tells you |
@@ -166,6 +169,8 @@ SET
 ```
 
 ## 4. Measure the whole server
+
+<Viz name="servers/clients" />
 
 `pgbench` comes along. It plays a small bank. On my machine with **two** cores:
 

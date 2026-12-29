@@ -5,6 +5,7 @@ level: Advanced
 needs: [postgresql]
 goals: ["Answer the common questions in two sentences", "Write the typical queries without help", "Think aloud through a production problem"]
 icon: brain
+cover: { viz: tables/ranks, step: 1 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["Good answers name a trade-off. \"It depends\" is only right if you say on what.", "For every outage question: what do I see, what do I check first, how do I stop the damage, how do I prevent it?"]
@@ -85,6 +86,8 @@ Not directly, since that rewrites and locks. Add a new `bigint` column, keep it 
 ## Write the query
 
 Use the [sample shop](/data/shop.sql). Try first.
+
+<Viz name="tables/ranks" />
 
 **1. Customers who have never ordered.**
 
@@ -170,6 +173,8 @@ GROUP BY a.id, b.id HAVING count(*) > 1;
 ## Situations
 
 **"Since this morning, the checkout takes eight seconds."**
+
+<Viz name="servers/triage" />
 
 <Check q="How do you go about it?">
 First: everything or only the checkout? What changed: a release, a new index, a data import? Then `pg_stat_activity`: is it waiting (`Lock`) or working? If it's a lock, find the one at the front. If it's working, take the slow query, compare its plan with what's expected: a sequential scan, a wrong estimate? Stop the damage first (roll back the release, `ANALYZE`, create the index concurrently), and find the deeper cause afterwards.

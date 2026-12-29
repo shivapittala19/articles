@@ -5,6 +5,7 @@ level: Intermediate
 needs: [sqlite-inside]
 goals: ["Configure SQLite for a server", "Back it up correctly", "Know the signs that it's time to move on"]
 icon: server
+cover: { viz: servers/tornCopy, step: 2 }
 tested: ["SQLite 3.55"]
 checked: 2026-12-29
 takeaways: ["WAL, a busy timeout, foreign keys, STRICT tables: four settings, and most problems never happen.", "Never copy a live database with `cp`. Use `.backup` or `VACUUM INTO`.", "When a second server must write, move to PostgreSQL."]
@@ -34,6 +35,8 @@ A good pattern: **one** connection that writes, in one place of the program, and
 Django: `"OPTIONS": {"transaction_mode": "IMMEDIATE", "init_command": "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"}`. Rails sets good defaults by itself since version 8.
 
 ## Backup
+
+<Viz name="servers/tornCopy" />
 
 `cp shop.db backup.db` while the app is writing can give you half of a transaction, and it forgets the `-wal` file. Two right ways:
 

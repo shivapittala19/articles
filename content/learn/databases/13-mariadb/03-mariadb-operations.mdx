@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mariadb, mysql-operations]
 goals: ["Install and secure a server", "Explain what Galera guarantees and what it costs", "Back up and restore with the right tool"]
 icon: server
+cover: { viz: servers/galera, step: 2 }
 tested: ["MariaDB 10.11"]
 checked: 2026-12-29
 takeaways: ["Galera: every node can write, a commit is checked by all. It's as fast as the slowest node.", "Use `mariadb-backup`, never XtraBackup.", "Skipping versions is fine when upgrading. Going back isn't."]
@@ -48,16 +49,7 @@ Look at the third line and the second to last. **`sync_binlog` is 0** by default
 
 ## Galera: everyone may write
 
-```mermaid Each commit is sent to all nodes and checked there.
-flowchart TD
-  A[App] --> M[MaxScale or HAProxy]
-  M --> N1[(Node 1)]
-  M --> N2[(Node 2)]
-  M --> N3[(Node 3)]
-  N1 <--> N2
-  N2 <--> N3
-  N1 <--> N3
-```
+<Viz name="servers/galera" />
 
 Galera is part of MariaDB. At commit, a transaction's changes go to all nodes. Each checks whether it collides with another one. If not, it's committed everywhere.
 

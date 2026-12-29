@@ -1,4 +1,4 @@
-import type { Block, Chips, Frame, Graph, Grid, Icon, Row, Spans, Stack, System, Tone, Val } from "./types.ts";
+import type { Block, Chips, Frame, Graph, Grid, Icon, Node, Row, Spans, Stack, System, Tone, Val } from "./types.ts";
 
 // Frames become HTML strings, so the same code draws at build time and in the browser.
 const esc = (v: Val | undefined) => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -43,6 +43,14 @@ function grid(b: Grid) {
 }
 
 const R = 17;
+/** Half the width of a box, so that its text always fits. */
+const boxHalf = (n: Node) => Math.max(17, String(n.text ?? n.id).length > 4 ? 26 : 0, String(n.text ?? n.id).length * 3.6 + 6);
+/** How far a line stays away from the middle of a node, coming from (x, y). */
+const reach = (n: Node, x: number, y: number) => {
+  if (!n.box) return R;
+  const d = Math.hypot(x - n.x, y - n.y) || 1;
+  return Math.min(boxHalf(n) / (Math.abs(x - n.x) / d || 1e-6), 15 / (Math.abs(y - n.y) / d || 1e-6)) + 1;
+};
 function graph(b: Graph) {
   const at = new Map(b.nodes.map((n) => [n.id, n]));
   const edges = b.edges
@@ -57,16 +65,17 @@ function graph(b: Graph) {
         const l = Math.hypot(mx - nx, my - ny) || 1;
         return [nx + ((mx - nx) / l) * gap, ny + ((my - ny) / l) * gap];
       };
-      const [x1, y1] = trim(p.x, p.y, R), [x2, y2] = trim(q.x, q.y, R + (e.arrow ? 5 : 0));
+      const [x1, y1] = trim(p.x, p.y, reach(p, mx, my)), [x2, y2] = trim(q.x, q.y, reach(q, mx, my) + (e.arrow ? 5 : 0));
       const head = e.arrow ? headAt(x2, y2, mx, my) : "";
       const tx = (p.x + q.x) / 2 - uy * bend * 0.5, ty = (p.y + q.y) / 2 + ux * bend * 0.5;
-      const text = e.text !== undefined ? `<rect x="${f(tx - 10)}" y="${f(ty - 9)}" width="20" height="18" rx="5"/><text x="${f(tx)}" y="${f(ty)}">${esc(e.text)}</text>` : "";
+      const tw = Math.max(20, String(e.text ?? "").length * 6.4 + 6);
+      const text = e.text !== undefined ? `<rect x="${f(tx - tw / 2)}" y="${f(ty - 9)}" width="${f(tw)}" height="18" rx="5"/><text x="${f(tx)}" y="${f(ty)}">${esc(e.text)}</text>` : "";
       return `<g class="edge${cls(e.tone)}" data-k="e${esc(e.a)}-${esc(e.b)}"><path d="M${f(x1)} ${f(y1)}Q${f(mx)} ${f(my)} ${f(x2)} ${f(y2)}"/>${head}${text}</g>`;
     })
     .join("");
   const nodes = b.nodes
     .map((n) => {
-      const shape = n.box ? ((w) => `<rect x="${-w}" y="-15" width="${2 * w}" height="30" rx="6"/>`)(String(n.text).length > 4 ? 26 : 17) : `<circle r="${R}"/>`;
+      const shape = n.box ? ((w) => `<rect x="${-w}" y="-15" width="${2 * w}" height="30" rx="6"/>`)(f(boxHalf(n))) : `<circle r="${R}"/>`;
       return `<g class="node${cls(n.tone)}" data-k="n${esc(n.id)}" style="transform:translate(${f(n.x)}px,${f(n.y)}px)">${shape}<text>${esc(n.text ?? n.id)}</text>${n.note !== undefined && n.note !== "" ? `<text class="note" x="${f(n.nx ?? 0)}" y="${f(n.ny ?? 29)}">${esc(n.note)}</text>` : ""}</g>`;
     })
     .join("");

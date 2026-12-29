@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Decide whether MySQL fits your project", "Explain the split between server and storage engine", "Choose between LTS and Innovation releases"]
 icon: db
+cover: { viz: servers/commitMy, step: 4 }
 tested: ["MySQL 9.7.4"]
 checked: 2026-12-29
 takeaways: ["One server on top, exchangeable storage engines below. In practice: InnoDB.", "8.0 is out of support since April 2026. Use 8.4 or 9.7, the two LTS lines.", "Simple to run, excellent replication, very quick for reading by key."]
@@ -44,6 +45,8 @@ flowchart TD
   P --> L[(Binary log)]
   class I look
 ```
+
+<Viz name="servers/commitMy" />
 
 **Threads, not processes.** Each connection gets a thread in one big process. That's lighter than in PostgreSQL. A few thousand idle connections are no problem, though several hundred **active** ones still are.
 

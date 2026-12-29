@@ -5,6 +5,7 @@ level: Advanced
 needs: [how-a-query-runs, hashing]
 goals: ["Explain three ways to join two tables", "Predict which one the planner takes", "Recognise a nested loop that went wrong"]
 icon: split
+cover: { viz: engine/join, step: 1 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Few rows on one side and an index on the other: nested loop.", "Many rows on both sides: hash join. It needs memory for the smaller side.", "Both sides already sorted: merge join.", "The classic disaster is a nested loop chosen because the planner expected 1 row and got 100,000."]
 related: [query-planner, hashing, postgresql-performance]
@@ -15,6 +16,8 @@ You write `JOIN`. You never write **how**. There are three ways, and between the
 The task: customers on one side, orders on the other, put matching rows together.
 
 ## Three ways in Python
+
+<Viz name="engine/join" />
 
 ```python
 def nested_loop(left, right):

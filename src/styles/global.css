@@ -361,7 +361,7 @@ summary { list-style: none; }
 .track { position: relative; height: calc(46px + 22px + var(--down) * 24px + var(--up) * 24px); padding-top: calc(var(--up) * 24px); max-width: calc(var(--n) * 58px); margin-inline: auto; }
 .no-idx .track { height: calc(46px + var(--down) * 24px + var(--up) * 24px); }
 .cell { position: absolute; left: calc(var(--i) * 100% / var(--n) + 2px); width: calc(100% / var(--n) - 4px); height: 44px; display: grid; place-items: center; border-radius: 8px; }
-.cell b { font: 500 clamp(0.875rem, 3.6cqi, 1.0625rem) var(--mono); }
+.cell b { text-align: center; font: 500 clamp(0.875rem, 3.6cqi, 1.0625rem) var(--mono); }
 .idx { position: absolute; inset: calc(var(--up) * 24px + 48px) 0 auto; display: grid; grid-template-columns: repeat(var(--n), 1fr); text-align: center; font: 0.8125rem/20px var(--mono); color: var(--soft); }
 .band { position: absolute; left: calc(var(--i) * 100% / var(--n) - 1px); width: calc(var(--w) * 100% / var(--n) + 2px); top: calc(var(--up) * 24px - 4px); height: 52px; border: 2px solid var(--range); border-radius: 11px; transition: left 0.45s var(--ease), width 0.45s var(--ease); }
 .ptr { position: absolute; left: calc(var(--i) * 100% / var(--n)); width: calc(100% / var(--n)); height: 22px; display: flex; justify-content: center; font: 600 0.8125rem/22px var(--mono); color: var(--ink); transition: left 0.45s var(--ease); white-space: nowrap; }

@@ -5,6 +5,7 @@ level: Beginner
 needs: [mysql]
 goals: ["Get MySQL 9.7 running", "Create a user that may come from the right place", "Fix the three classic login errors"]
 icon: server
+cover: { viz: servers/account, step: 2 }
 tested: ["MySQL 9.7.4"]
 checked: 2026-12-29
 takeaways: ["A user is a name **and** a place: `'shop'@'10.0.%'`.", "Set `innodb_buffer_pool_size` to 60 to 75% of the memory of a dedicated server.", "`caching_sha2_password` is the way to log in. Old clients need an update, not a weaker password method."]
@@ -43,6 +44,8 @@ CREATE DATABASE shop;
 CREATE USER 'shop'@'10.0.%' IDENTIFIED BY 'a-long-random-one';
 GRANT SELECT, INSERT, UPDATE, DELETE ON shop.* TO 'shop'@'10.0.%';
 ```
+
+<Viz name="servers/account" />
 
 The part after `@` says **from where**. `'shop'@'localhost'` and `'shop'@'%'` are two different users with two passwords and different rights. Forget that, and you'll search for hours.
 

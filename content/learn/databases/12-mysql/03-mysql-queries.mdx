@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mysql-setup, first-database]
 goals: ["Write upserts, CTEs and window functions in MySQL's dialect", "Work with JSON and index a field inside it", "Know the seven surprises before they find you"]
 icon: fn
+cover: { viz: tables/upsert, step: 2 }
 tested: ["MySQL 9.7.4"]
 data: shop
 takeaways: ["There's no `RETURNING`. Use `LAST_INSERT_ID()`.", "Text comparison ignores case and accents by default.", "Keep `ONLY_FULL_GROUP_BY` and strict mode on. They stop wrong results and cut-off data."]
@@ -66,6 +67,8 @@ SELECT id, name, price FROM products WHERE id IN (7, 10);
 | 10 | Umbrella        | 480.00 |
 +----+-----------------+--------+
 ```
+
+<Viz name="tables/upsert" />
 
 `AS new` names the row you tried to insert. In older code you'll find `VALUES(price)` for it. `INSERT IGNORE` skips duplicates, and unfortunately also turns **other** errors into warnings. `REPLACE` deletes the old row and inserts a new one. With foreign keys that can delete the children as well. Avoid it.
 

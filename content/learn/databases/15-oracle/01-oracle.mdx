@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Name the parts of an Oracle instance", "Explain container and pluggable databases", "Judge when Oracle is worth its price"]
 icon: db
+cover: { viz: servers/commitOra, step: 3 }
 untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
 checked: 2026-12-29
 takeaways: ["An instance is memory and processes. A database is files. RAC puts several instances on one database.", "One container database holds many pluggable ones.", "Enormously capable, and priced like it. Know which options you've switched on, because each may cost."]
@@ -46,6 +47,8 @@ flowchart TD
   R -->|ARCn| A[(Archived logs)]
   class G look
 ```
+
+<Viz name="servers/commitOra" />
 
 **Memory.** The **SGA** is shared by all. In it: the *buffer cache* with blocks of 8 KB, the *shared pool* with parsed statements and their plans, and the *log buffer*. The **PGA** belongs to one session, for sorting and hashing.
 

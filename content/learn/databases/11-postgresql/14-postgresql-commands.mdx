@@ -5,6 +5,7 @@ level: Beginner
 needs: [postgresql-setup]
 goals: ["Find the right command quickly", "Know what each one locks", "Recognise the error before you search for it"]
 icon: key
+cover: { viz: servers/alterQueue, step: 3 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["`\\h COMMAND` in psql shows the exact form for your version.", "DDL can be rolled back in PostgreSQL. Put changes into a transaction.", "What locks: `ALTER TABLE`, `DROP`, `TRUNCATE`, plain `CREATE INDEX`."]
@@ -77,6 +78,8 @@ ALTER TABLE
 COMMIT
 ALTER TABLE
 ```
+
+<Viz name="servers/alterQueue" />
 
 | Change | On a big table |
 |---|---|

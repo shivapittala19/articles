@@ -5,6 +5,7 @@ level: Beginner
 needs: [tables-and-keys]
 goals: ["Store money and time without surprises", "Find the matching type in another database", "Know which types you can't easily change later"]
 icon: key
+cover: { viz: tables/moment, step: 2 }
 tested: ["PostgreSQL 19.0", "MySQL 9.7.4"]
 takeaways: ["Money is `numeric`, or whole paise. Never a floating point number.", "Store moments in UTC. Store future appointments as local time plus the name of the time zone.", "The strictest type that fits is a free check on every row."]
 related: [tables-and-keys, schema-patterns, postgresql-objects]
@@ -33,6 +34,8 @@ Avoid `float` and `double` for money, and PostgreSQL's `money` type too. It depe
 ## Time
 
 There are three different things, and mixing them up is a classic.
+
+<Viz name="tables/moment" />
 
 | You mean | Example | Store |
 |---|---|---|

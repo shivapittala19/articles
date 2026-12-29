@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-setup]
 goals: ["Connect from your language with a pool and parameters", "Describe the database as code", "Compare the managed services"]
 icon: globe
+cover: { viz: servers/borrow, step: 2 }
 tested: ["PostgreSQL 19.0", "psycopg 3", "node-postgres 8"]
 checked: 2026-12-29
 takeaways: ["One pool per process, created once at the start. Always parameters.", "An ORM writes the boring 90%. For the rest, write SQL and don't feel guilty.", "A managed service costs more per hour and less per year, if nobody on the team likes being woken up."]
@@ -12,6 +13,8 @@ related: [postgresql-security, postgresql-performance, system-design/connection-
 sources: [["psycopg 3", "https://www.psycopg.org/psycopg3/docs/"], ["node-postgres", "https://node-postgres.com/"], ["pgx", "https://github.com/jackc/pgx"], ["pgJDBC", "https://jdbc.postgresql.org/documentation/"], ["Npgsql", "https://www.npgsql.org/doc/index.html"], ["CloudNativePG", "https://cloudnative-pg.io/documentation/current/"], ["Amazon RDS for PostgreSQL", "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html"]]
 ---
 Three rules in every language: **one pool**, created once. **Parameters**, never glued text. And **time limits**, so that a slow database doesn't take the app down with it.
+
+<Viz name="servers/borrow" />
 
 I ran the Python and Node.js examples against PostgreSQL 19 with the [sample shop](/data/shop.sql). Go, Java and .NET follow their official documentation, and I haven't run them.
 

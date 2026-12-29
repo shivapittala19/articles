@@ -5,6 +5,7 @@ level: Intermediate
 needs: [oracle-sql]
 goals: ["Write a block with variables, conditions, loops and exceptions", "Organise code in packages", "Replace row-by-row work with BULK COLLECT and FORALL"]
 icon: fn
+cover: { viz: servers/bulk, step: 2 }
 untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
 takeaways: ["A block is DECLARE, BEGIN, EXCEPTION, END. Everything is built from it.", "Packages are the unit: a public part, and a private body.", "Row by row is slow by slow. One SQL statement first, bulk operations second, loops last."]
 related: [oracle-sql, postgresql-plpgsql, sql-server-tsql, mysql-procedures]
@@ -121,6 +122,8 @@ END;
 - After an error in compiling, `SHOW ERRORS` tells you where. An object stays in the database even if it's invalid.
 
 ## Slow by slow
+
+<Viz name="servers/bulk" />
 
 This changes 100,000 rows, one by one:
 

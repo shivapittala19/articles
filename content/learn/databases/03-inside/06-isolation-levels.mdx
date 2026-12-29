@@ -57,6 +57,8 @@ Read the row "lost update" once more. An app that's correct on PostgreSQL at `RE
 
 **PostgreSQL** gives your transaction a [snapshot](/learn/system-design/mvcc). At repeatable read, if you try to change a row that someone else changed after your snapshot, you get an error. At serializable, it also keeps track of what everyone has **read**, and cancels one transaction if the reads and writes form a dangerous circle. Nobody waits for readers.
 
+<Viz name="engine/lostUpdate" />
+
 **InnoDB** (MySQL and MariaDB) gives you a snapshot too, but only for plain `SELECT`. An `UPDATE` always works on the **newest** version. So you may see one thing and change another:
 
 ```text

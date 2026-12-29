@@ -5,6 +5,7 @@ level: Beginner
 needs: [mysql]
 goals: ["Explain how MariaDB and MySQL are related today", "Decide between them", "Know which parts of the MySQL pages apply"]
 icon: db
+cover: { viz: servers/fork, step: 4 }
 tested: ["MariaDB 10.11"]
 checked: 2026-12-29
 takeaways: ["Same family, no longer interchangeable. Moving between them is a migration, not an update.", "MariaDB has some things MySQL lacks: `RETURNING`, sequences, system-versioned tables, a columnar engine.", "On many Linux systems, installing \"mysql\" gives you MariaDB."]
@@ -16,6 +17,8 @@ If you rent a cheap web server and it says "MySQL", look closer: `SELECT version
 ## Its story
 
 When Oracle bought Sun in 2010, and MySQL with it, the original author Monty Widenius took the code and started MariaDB, to be sure that a free version would always exist. Up to version 5.5 it was the same with extras. Then it went its own way, and the numbers jumped to 10, to make that clear.
+
+<Viz name="servers/fork" />
 
 | | |
 |---|---|

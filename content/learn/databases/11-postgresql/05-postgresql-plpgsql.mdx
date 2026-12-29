@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-queries]
 goals: ["Write a function in SQL and in PL/pgSQL", "Handle errors without losing the rest", "Build an audit trigger"]
 icon: fn
+cover: { viz: tables/trigger, step: 2 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["If plain SQL can do it, use a SQL function. It's shorter, and the planner can see inside.", "Triggers are for rules that must hold whoever writes: audit, counters, timestamps.", "A block with EXCEPTION is a savepoint. Useful, and not free in a loop."]
@@ -218,6 +219,8 @@ CALL
 ## Triggers
 
 A trigger runs by itself when a row changes. Two that nearly every app can use.
+
+<Viz name="tables/trigger" />
 
 **1. When was it changed?**
 

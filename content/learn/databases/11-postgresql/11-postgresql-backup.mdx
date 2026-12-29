@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-setup, write-ahead-log]
 goals: ["Choose between a dump and a physical backup", "Restore to any second of the last week", "Prove that your backup works"]
 icon: bucket
+cover: { viz: servers/pitr, step: 5 }
 tested: ["PostgreSQL 19.0"]
 checked: 2026-12-29
 takeaways: ["A dump is for one database, and for moving to a new version. A base backup plus the log is for disasters.", "Archiving the log turns \"last night\" into \"any second\".", "A backup you've never restored is only a hope. Restore one every month, by a script."]
@@ -63,13 +64,7 @@ archive_timeout = 60        # at least once a minute, also when little happens
 
 In real life, the command comes from your backup tool and writes to object storage in another region.
 
-```mermaid Take a full copy, then replay the changes until just before the accident.
-flowchart TD
-  B[Base backup, Sunday 02:00] --> W[Log files, Sunday to Friday]
-  W --> T[Stop at Friday 16:41:59]
-  T --> O[(The database, one second before)]
-  class T look
-```
+<Viz name="servers/pitr" />
 
 ### The real thing
 

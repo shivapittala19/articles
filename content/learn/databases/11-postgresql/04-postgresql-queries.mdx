@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-setup, first-database]
 goals: ["Insert or update in one statement", "Use window functions and CTEs with confidence", "Page through a big table without getting slower"]
 icon: fn
+cover: { viz: tables/windowed, step: 2 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["`RETURNING` gives back what was written. `ON CONFLICT` turns an insert into an upsert.", "A window function adds a result to each row. `GROUP BY` melts rows together.", "Page with `WHERE id > last`, not with a large `OFFSET`."]
@@ -260,6 +261,8 @@ ORDER BY o.status NULLS LAST, p.category NULLS LAST;
 
 ## Windows
 
+<Viz name="tables/windowed" />
+
 `GROUP BY` gives one row for each group. A **window function** keeps every row and adds something about its neighbours:
 
 ```sql pg
@@ -359,6 +362,8 @@ GROUP BY d ORDER BY d;
 ## Pages
 
 `LIMIT 20 OFFSET 100000` reads 100,020 rows and throws away nearly all of them. Page 1 is quick, page 5,000 is slow, and if someone inserts a row meanwhile, one is shown twice.
+
+<Viz name="tables/paging" />
 
 Remember the last row instead, and continue behind it:
 

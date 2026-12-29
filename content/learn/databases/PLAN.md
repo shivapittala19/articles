@@ -13,6 +13,8 @@
 | 9 | Glossary, cheatsheets, checklists | Open |
 | 10 | Final review of everything | Open |
 
+Every lesson explains its main idea with at least one animation that you can step through, and `npm run check` insists on it.
+
 ### How each database is covered
 
 The brief asks for 26 topics, A to Z, for every database. They're spread over a few pages, so that each stays readable:

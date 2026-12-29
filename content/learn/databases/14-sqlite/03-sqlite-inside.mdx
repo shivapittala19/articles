@@ -5,6 +5,7 @@ level: Advanced
 needs: [sqlite-use, write-ahead-log]
 goals: ["Explain rollback journal and WAL", "Avoid SQLITE_BUSY", "Load data quickly and read a query plan"]
 icon: fn
+cover: { viz: servers/oneWriter, step: 3 }
 tested: ["SQLite 3.55"]
 takeaways: ["`PRAGMA journal_mode = WAL` lets readers and a writer work at once.", "One transaction around many inserts is the biggest speed-up there is.", "`BEGIN IMMEDIATE` for anything that will write, and a `busy_timeout`."]
 related: [sqlite, sqlite-production, write-ahead-log, b-trees]
@@ -59,6 +60,8 @@ With WAL and `synchronous = NORMAL`, a power failure can cost the last commits, 
 Now and then the WAL is copied into the main file, a checkpoint. That happens automatically after 1,000 pages. A reader that never finishes prevents it, and the WAL grows and grows.
 
 ## "database is locked"
+
+<Viz name="servers/oneWriter" />
 
 Only **one** connection writes at a time. A second one gets `SQLITE_BUSY` at once. Two lines avoid nearly all of it:
 

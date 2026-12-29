@@ -12,14 +12,7 @@ sources: [["MySQL: Clustered and secondary indexes", "https://dev.mysql.com/doc/
 ---
 In PostgreSQL a table is a heap of rows, and indexes point into it. In InnoDB there's **no heap**. The rows lie in the leaves of the primary key's [B+ tree](/learn/databases/b-trees). This is called a **clustered index**, and most advice for MySQL follows from it.
 
-```mermaid Searching by email needs two trees. Searching by id needs one.
-flowchart TD
-  E[WHERE email = ...] --> S[Tree of the email index]
-  S -->|finds id 4711| P[Tree of the primary key]
-  P --> R[The whole row]
-  I[WHERE id = 4711] --> P
-  class P look
-```
+<Viz name="engine/clustered" />
 
 - **By primary key**: one walk down, and the whole row is there. Very quick. Neighbouring ids are neighbours on disk.
 - **By another index**: its leaves hold the **primary key** of the row. So there's a second walk for each row found.
@@ -145,6 +138,8 @@ SELECT redundant_index_name AS not_needed, dominant_index_name AS already_covere
 `customer_time` starts with `customer`, so the second one adds nothing. `sys.schema_unused_indexes` shows those nobody has used since the last restart.
 
 ## Changing big tables
+
+<Viz name="servers/alterKinds" />
 
 `ALTER TABLE` has three ways, and you can demand one:
 

@@ -5,6 +5,7 @@ level: Intermediate
 needs: [normalization]
 goals: ["Decide with numbers whether a copy is worth it", "Keep a counter or summary correct", "Recognise a star schema"]
 icon: cache
+cover: { viz: tables/counter, step: 4 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["Normalize first. Then copy on purpose, for one slow question at a time.", "For every copy, write down who updates it and how you'd notice that it's wrong.", "Star schemas are denormalized because reports read much and change little."]
@@ -29,6 +30,8 @@ It isn't the opposite of a good design. It's the step after it.
 ## Five ways
 
 ### 1. A stored sum
+
+<Viz name="tables/counter" />
 
 ```sql pg
 ALTER TABLE customers ADD COLUMN order_count int NOT NULL DEFAULT 0;

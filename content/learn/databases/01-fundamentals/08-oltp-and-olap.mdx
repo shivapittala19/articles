@@ -5,6 +5,7 @@ level: Intermediate
 needs: [kinds-of-databases]
 goals: ["Recognise which kind of work you have", "Explain why columns make reports fast", "Know when to move reports out of the main database"]
 icon: chart
+cover: { viz: insight/columns, step: 2 }
 tested: ["PostgreSQL 19.0", "DuckDB 2.0.1"]
 checked: 2026-12-29
 takeaways: ["OLTP: many small reads and writes, a few rows each. Store by row.", "OLAP: few big questions over millions of rows and few columns. Store by column.", "Start with reports on a replica. Move to a columnar database when that hurts."]
@@ -35,6 +36,8 @@ Both use SQL. For the database, these are opposite jobs. Give Divya's job to a d
 ## Rows or columns on disk
 
 A disk is one long line of bytes. Which byte comes next is a decision.
+
+<Viz name="insight/columns" />
 
 ```text
 By row:      1,Asha,Bengaluru,400 | 2,Ravi,Hyderabad,180 | 3,Meera,Chennai,90

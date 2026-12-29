@@ -5,6 +5,7 @@ level: Beginner
 needs: [mysql-setup]
 goals: ["Find a command and its form quickly", "Know the common error numbers"]
 icon: key
+cover: { viz: tables/hiddenCommit, step: 2 }
 tested: ["MySQL 9.7.4"]
 data: shop
 takeaways: ["`SHOW CREATE TABLE` tells the truth about a table.", "Structure changes commit at once. Write `ALGORITHM=INSTANT` to be sure that a change is cheap.", "Check error numbers in code, not texts."]
@@ -95,6 +96,8 @@ SELECT IFNULL(NULL, 'x') AS a, IF(3 > 2, 'yes', 'no') AS b, NULLIF(5, 5) AS c, G
 ## Transactions and locks
 
 `START TRANSACTION [READ ONLY]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT a`, `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED`, `SELECT … FOR UPDATE [NOWAIT | SKIP LOCKED]`, `SELECT GET_LOCK('import', 5)`.
+
+<Viz name="tables/hiddenCommit" />
 
 ## Users
 

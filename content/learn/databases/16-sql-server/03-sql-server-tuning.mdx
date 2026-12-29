@@ -5,6 +5,7 @@ level: Advanced
 needs: [sql-server-tsql, query-planner]
 goals: ["Switch from locking reads to snapshots", "Design clustered, covering, filtered and columnstore indexes", "Find and pin a plan with Query Store"]
 icon: chart
+cover: { viz: engine/rcsi, step: 2 }
 untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
 checked: 2026-12-29
 takeaways: ["`READ_COMMITTED_SNAPSHOT ON`: readers and writers stop waiting for each other.", "A narrow, rising, never-changing clustered key.", "Query Store remembers every plan. Switch it on before you need it."]
@@ -14,6 +15,8 @@ sources: [["Index architecture and design guide", "https://learn.microsoft.com/e
 ## Transactions and the famous setting
 
 By default, `READ COMMITTED` here means: a reader takes shared **locks**. If somebody is changing a row, you wait for him, and he waits for readers. A long report can hold up the whole shop.
+
+<Viz name="engine/rcsi" />
 
 The other way, which [most databases](/learn/databases/isolation-levels) use from the start, is to show the last committed version:
 

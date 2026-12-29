@@ -87,6 +87,8 @@ Before version 19 there were `VACUUM FULL`, which locks out even readers for the
 
 ## Autovacuum
 
+<Viz name="servers/vacuum" />
+
 A background worker does this for you. It visits a table when about 20% of its rows are dead: `50 + 0.2 × rows`. For a table with 500 rows, good. For one with 500 million, 100 million dead rows is late. Version 18 added an upper limit of 100 million. Set your busy big tables lower:
 
 ```sql pg

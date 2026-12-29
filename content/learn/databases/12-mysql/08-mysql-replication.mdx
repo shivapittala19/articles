@@ -5,6 +5,7 @@ level: Advanced
 needs: [mysql-innodb, write-ahead-log]
 goals: ["Set up a replica with GTIDs", "Say what you can lose with each kind", "Describe InnoDB Cluster and its three parts"]
 icon: server
+cover: { viz: servers/replica, step: 3 }
 tested: ["MySQL 9.7.4"]
 checked: 2026-12-29
 takeaways: ["The binary log carries row changes. Each transaction has a global number, the GTID.", "Asynchronous by default. Semi-synchronous waits until one replica has it. A group agrees by majority.", "Make replicas `super_read_only`, or someone will write there."]
@@ -83,6 +84,8 @@ SHOW REPLICA STATUS;
 
 ## Three strengths
 
+<Viz name="servers/replica" />
+
 | | A commit waits for | If the source burns |
 |---|---|---|
 | **Asynchronous**, the default | Nobody | The last moments may be lost |
@@ -90,6 +93,8 @@ SHOW REPLICA STATUS;
 | **Group replication** | A majority has agreed on the order | Nothing is lost, and the group chooses a new primary by itself |
 
 ## Automatic failover: InnoDB Cluster
+
+<Viz name="servers/group" />
 
 Three parts that come from MySQL itself:
 

@@ -5,6 +5,7 @@ level: Intermediate
 needs: [relationships, normalization]
 goals: ["Keep the history of a value and ask for any day", "Store a tree and walk through it", "Avoid the EAV trap"]
 icon: split
+cover: { viz: tables/history, step: 4 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["A value that changes over time is a table with from and until.", "Trees: a parent column plus a recursive query covers most cases.", "Fields that differ from row to row: a JSON column, not a table of names and values."]
@@ -14,6 +15,8 @@ sources: [["PostgreSQL: Range types", "https://www.postgresql.org/docs/current/r
 Tables for customers and orders are easy. Then someone asks: "What did the coffee cost in March?" Or "Can we undo the delete?" Or "Categories can have subcategories, right?" Here are the answers that hold up.
 
 ## What was true on that day?
+
+<Viz name="tables/history" />
 
 `products.price` knows only today. Give prices their own table with a period:
 
@@ -83,6 +86,8 @@ INSERT 0 1
 If the law says "delete", a soft delete isn't one. For personal data, really remove it or make it anonymous. Another way that keeps the main table clean: move deleted rows to an archive table.
 
 ## Trees
+
+<Viz name="tables/recursive" />
 
 Categories in categories, employees and managers, comments and answers. The simple way is a column that points to the parent. A **recursive query** walks it:
 

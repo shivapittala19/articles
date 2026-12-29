@@ -5,6 +5,7 @@ level: Advanced
 needs: [postgresql-transactions, write-ahead-log]
 goals: ["Set up streaming replication with a slot", "Choose between asynchronous and synchronous", "Explain failover and split brain, and what Patroni does about them"]
 icon: server
+cover: { viz: servers/replica, step: 4 }
 tested: ["PostgreSQL 19.0"]
 checked: 2026-12-29
 takeaways: ["Streaming replication copies everything, byte by byte. Logical replication copies chosen tables, row by row.", "Asynchronous may lose the last moment. Synchronous makes each commit wait.", "PostgreSQL can promote a replica, but doesn't decide **when**. That's the job of Patroni or your cloud."]
@@ -88,6 +89,8 @@ Before 19, or if you prefer it simple: send a user's reads to the primary for a 
 ```sql
 ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (replica1, replica2)';
 ```
+
+<Viz name="servers/replica" />
 
 Now a commit waits until at least one of the two has the log on disk.
 

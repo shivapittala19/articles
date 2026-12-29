@@ -6,7 +6,7 @@ export const trace: Viz = {
   code: "",
   run() {
     const { frames, shot } = film();
-    const S: [string, number, number][] = [["checkout 930 ms", 0, 930], ["check login", 20, 170], ["read cart", 180, 400], ["price × 5", 410, 850], ["save", 860, 920]];
+    const S: [string, number, number][] = [["checkout 930 ms", 0, 930], ["login", 20, 170], ["read cart", 180, 400], ["price × 5", 410, 850], ["save", 860, 920]];
     const spans = (n: number, t: Record<number, Tone> = {}) => [{ type: "spans" as const, label: "one request, from left to right", max: 930, items: S.slice(0, n).map(([text, from, to], i) => ({ text, from, to, tone: t[i] })) }];
     shot("An alert: checkout is slow for 1 in 20 people. The **metric** tells you something is wrong, but not what.", undefined, spans(1, { 0: "clash" }));
     shot("Open a **trace** of one slow request. Every service it touched adds a bar with its start and end.", undefined, spans(5));
@@ -15,7 +15,7 @@ export const trace: Viz = {
     const z = (t: Tone) => [{ type: "spans" as const, label: "inside the price step", max: 440, items: [0, 1, 2, 3, 4].map((i) => ({ text: "query", from: i * 88, to: i * 88 + 82, tone: t })) }];
     shot("Zoom in: five queries, **one after another**, one for each item in the cart. People with small carts never noticed.", undefined, z("clash"));
     shot("The **logs** carry the same request ID. They show the query, and a release at 14:10 that added the loop.", undefined, [...z("clash"), chips(["request 7f3a", "14:12:09", "SELECT price WHERE id = 18"], { label: "log lines for this request" })]);
-    shot("Ask for all five prices in one query. The step drops from 440 to 90 ms. Metric, trace, log: **that something is wrong, where, and why**.", undefined, [{ type: "spans", label: "after the fix", max: 930, items: [{ text: "checkout 580 ms", from: 0, to: 580, tone: "done" }, { text: "check login", from: 20, to: 170 }, { text: "read cart", from: 180, to: 400 }, { text: "price", from: 410, to: 500, tone: "done" }, { text: "save", from: 510, to: 570 }] }]);
+    shot("Ask for all five prices in one query. The step drops from 440 to 90 ms. Metric, trace, log: **that something is wrong, where, and why**.", undefined, [{ type: "spans", label: "after the fix", max: 930, items: [{ text: "checkout 580 ms", from: 0, to: 580, tone: "done" }, { text: "login", from: 20, to: 170 }, { text: "read cart", from: 180, to: 400 }, { text: "price", from: 410, to: 500, tone: "done" }, { text: "save", from: 510, to: 570 }] }]);
     return frames;
   },
 };

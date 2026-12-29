@@ -5,6 +5,7 @@ level: Beginner
 needs: [first-database]
 goals: ["Pick a primary key and defend the choice", "Explain candidate, alternate, composite, natural and surrogate keys", "Write rules that the database enforces"]
 icon: key
+cover: { viz: tables/keys, step: 5 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["A primary key names one row, for ever. It's unique and never NULL.", "Use a number or UUID without meaning as the primary key, and a UNIQUE rule for the natural one.", "A constraint in the table is worth more than a check in every app."]
 related: [relationships, normalization, data-types, system-design/unique-ids]
@@ -30,6 +31,8 @@ Rows have **no order**. Without `ORDER BY`, the database may give them to you in
 ## All those keys
 
 Take a table of employees with `id`, `email`, `passport_no`, `name` and `department`.
+
+<Viz name="tables/keys" />
 
 | Key | Meaning | Here |
 |---|---|---|

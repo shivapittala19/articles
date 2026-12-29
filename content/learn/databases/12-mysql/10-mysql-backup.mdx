@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mysql-setup, mysql-replication]
 goals: ["Pick a tool for the size of your data", "Find the bad transaction in the binary log", "Recover everything except that one"]
 icon: bucket
+cover: { viz: servers/skipOne, step: 4 }
 tested: ["MySQL 9.7.4"]
 checked: 2026-12-29
 takeaways: ["Up to some GB: a dump. Above that: MySQL Shell or XtraBackup.", "`--single-transaction` gives a consistent dump without locking, for InnoDB.", "Backup plus binary log means any moment. With GTIDs you can leave out exactly one transaction."]
@@ -60,6 +61,8 @@ CLONE INSTANCE FROM 'clone_user'@'10.0.1.11':3306 IDENTIFIED BY '…';
 ## Back to one second before
 
 Somebody ran `DELETE FROM t`. You have last night's dump, and the [binary log](/learn/databases/write-ahead-log) since then. I played it through.
+
+<Viz name="servers/skipOne" />
 
 **1. Find it.** The log is unreadable, but there's a translator:
 

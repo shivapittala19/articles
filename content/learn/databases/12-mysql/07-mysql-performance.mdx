@@ -5,6 +5,7 @@ level: Advanced
 needs: [mysql-innodb]
 goals: ["Find the most expensive kinds of query", "Read EXPLAIN ANALYZE", "Tune memory and connections with a reason"]
 icon: chart
+cover: { viz: engine/composite, step: 3 }
 tested: ["MySQL 9.7.4"]
 takeaways: ["`sys.statement_analysis` ranks queries by total time.", "`EXPLAIN ANALYZE` shows estimated and real rows for each step.", "A big enough buffer pool, a small enough connection pool, and the right index: that's most of it."]
 related: [mysql-innodb, query-planner, mysql-operations, system-design/connection-pools]
@@ -57,6 +58,8 @@ EXPLAIN ANALYZE SELECT id, total FROM orders WHERE customer_id = 77 AND status =
         -> Filter: ((orders.customer_id = 77) and (orders.`status` = 'open'))  (cost=30183 rows=299665) (actual time=18.4..53.9 rows=2 loops=1)
             -> Table scan on orders  (cost=30183 rows=299665) (actual time=0.25..41.3 rows=300000 loops=1)
 ```
+
+<Viz name="engine/composite" />
 
 `(cost=… rows=…)` is the estimate, `(actual time=first..last rows=… loops=…)` the truth. The old table form of `EXPLAIN` is still common. There, look at these columns:
 
@@ -114,6 +117,8 @@ SELECT ROUND(100 * (1 - (SELECT variable_value FROM performance_schema.global_st
 After a restart, InnoDB loads the pages it had before (`innodb_buffer_pool_dump_at_shutdown` is on), so it's warm again quickly.
 
 ## 5. Habits that cost
+
+<Viz name="tables/paging" />
 
 | Habit | Better |
 |---|---|

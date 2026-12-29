@@ -5,6 +5,7 @@ level: Intermediate
 needs: [first-database]
 goals: ["Name the steps between SQL text and result", "Read an execution plan from the inside out", "Tell a database engine from a storage engine"]
 icon: fn
+cover: { viz: engine/pipeline, step: 2 }
 tested: ["PostgreSQL 19.0", "MySQL 9.7.4"]
 data: shop
 takeaways: ["Text, then tree, then plan, then rows. The plan is where the time is won or lost.", "EXPLAIN shows the plan. EXPLAIN ANALYZE also runs it and shows what really happened.", "The storage engine keeps the pages. In MySQL you can swap it, in PostgreSQL it's nearly always the same one."]
@@ -17,16 +18,7 @@ When a query is slow, one of these steps went wrong. So it's worth walking throu
 
 ## The five steps
 
-```mermaid From text to rows.
-flowchart TD
-  S[SQL text] --> P[1 Parser: is it correct SQL?]
-  P --> A[2 Analyser: do these tables exist, and may you read them?]
-  A --> R[3 Rewriter: replace views by what they stand for]
-  R --> O[4 Planner: which way is cheapest?]
-  O --> E[5 Executor: do it]
-  E --> D[(Storage engine: pages in memory and on disk)]
-  class O look
-```
+<Viz name="engine/pipeline" />
 
 **1. Parser.** Turns the text into a tree. Knows grammar, not your tables. A missing comma stops here:
 

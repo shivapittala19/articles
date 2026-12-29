@@ -5,6 +5,7 @@ level: Beginner
 needs: [relationships]
 goals: ["Find entities, attributes and relationships in ordinary sentences", "Read and draw crow's foot notation", "Turn a diagram into tables step by step"]
 icon: split
+cover: { viz: tables/entities, step: 5 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Nouns become tables, verbs become relationships, details become columns.", "Always ask both ways: how many of these for one of those, and can it be none?", "Draw before you build. A wrong line costs a minute, a wrong table costs a month."]
 related: [normalization, data-types, schema-patterns]
@@ -17,6 +18,8 @@ A small hospital wants a system for appointments. You ask the receptionist how i
 Everything you need is in there.
 
 ## Step 1: find the things
+
+<Viz name="tables/entities" />
 
 - **Nouns** that you'd keep a list of are **entities**: patient, doctor, department, appointment, prescription, medicine.
 - **Details** about them are **attributes**: name, date of birth, start time.

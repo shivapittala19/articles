@@ -5,6 +5,7 @@ level: Advanced
 needs: [b-trees]
 goals: ["Explain why growing a hash table is the hard part", "Walk through extendible hashing", "Say when a hash index beats a B-tree, and when it can't be used"]
 icon: fn
+cover: { viz: engine/extendible, step: 4 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["A hash finds exact matches in one step, and knows nothing about order.", "Extendible hashing splits one bucket at a time, so growth never stops the world.", "Databases use hashes mostly in memory: for joins, for GROUP BY, and to spread data over machines."]
 related: [b-trees, join-algorithms, partitioning, system-design/consistent-hashing]
@@ -33,6 +34,8 @@ Three ways out:
 ### Extendible hashing, step by step
 
 Use the last few **bits** of the hash. A directory with 2ⁿ entries points to buckets. Several entries may point to the same bucket. If a bucket is full, it's split by looking at **one more bit**, and only its own keys move. The directory doubles only when the bucket already used all the bits, and doubling means copying a list of pointers.
+
+<Viz name="engine/extendible" />
 
 ```python
 class Bucket:

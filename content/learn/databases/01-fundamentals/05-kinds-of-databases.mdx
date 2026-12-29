@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Tell structured, semi-structured and unstructured data apart", "Name the families of databases and a typical use of each", "Start a choice with the questions you'll ask, not with a product"]
 icon: globe
+cover: { viz: tables/shapes, step: 1 }
 checked: 2026-12-29
 takeaways: ["Choose by the questions you'll ask most, and by what must never go wrong.", "NoSQL isn't one thing. It's at least five very different ideas.", "A relational database is the right first choice for most apps. Add a second one when you can name the problem it solves."]
 related: [oltp-and-olap, acid-and-base, system-design/sql-or-nosql, cloud/nosql-databases]
@@ -56,6 +57,8 @@ Ask first: **what will I ask most often?**
 Some products are in two families, and **distributed SQL** (CockroachDB, Spanner, YugabyteDB) tries to combine tables and transactions with many machines. It pays with slower writes, because machines must agree first.
 
 ## The same thing in four shapes
+
+<Viz name="tables/shapes" />
 
 An order, as a relational database sees it: one row in `orders`, two in `order_items`, and pointers to `customers` and `products`. As a document it's all in one:
 

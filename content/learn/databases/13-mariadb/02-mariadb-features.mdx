@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mariadb, mysql-queries]
 goals: ["Ask a table what it contained last week", "Use RETURNING and sequences", "Write portable JSON queries"]
 icon: fn
+cover: { viz: tables/versions, step: 4 }
 tested: ["MariaDB 10.11"]
 data: shop
 takeaways: ["`WITH SYSTEM VERSIONING` keeps every old version of a row, without a trigger.", "`INSERT … RETURNING` saves a second query.", "For JSON, `JSON_VALUE` and `JSON_TABLE` work in both databases."]
@@ -12,6 +13,8 @@ related: [mariadb, mysql-queries, schema-patterns]
 sources: [["MariaDB: System-versioned tables", "https://mariadb.com/docs/server/reference/sql-structure/temporal-tables/system-versioned-tables"], ["MariaDB: INSERT...RETURNING", "https://mariadb.com/docs/server/reference/sql-statements/data-manipulation/inserting-loading-data/insertreturning"], ["MariaDB: CREATE SEQUENCE", "https://mariadb.com/docs/server/reference/sql-structure/sequences/create-sequence"], ["MariaDB: Vectors", "https://mariadb.com/docs/server/reference/sql-structure/vectors"]]
 ---
 ## A table that remembers
+
+<Viz name="tables/versions" />
 
 "What was the price last Tuesday?" Normally you need a [history table and a trigger](/learn/databases/schema-patterns). Here, two words are enough:
 

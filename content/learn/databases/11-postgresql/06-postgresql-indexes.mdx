@@ -5,6 +5,7 @@ level: Intermediate
 needs: [b-trees, postgresql-queries]
 goals: ["Match the kind of index to the question", "Build an index without stopping writes", "Find indexes that are useless or missing"]
 icon: key
+cover: { viz: engine/kinds, step: 2 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["B-tree for nearly everything. GIN for things inside a value. GiST for places and overlaps. BRIN for huge tables in time order.", "Always `CREATE INDEX CONCURRENTLY` on a live table.", "Drop indexes with zero scans, after checking the replicas too."]
 related: [b-trees, hashing, postgresql-performance, system-design/indexes, system-design/search-indexes]
@@ -35,6 +36,8 @@ SET max_parallel_workers_per_gather = 0;
 ```
 
 ## The kinds
+
+<Viz name="engine/kinds" />
 
 | Kind | Answers | Example |
 |---|---|---|
@@ -121,6 +124,8 @@ The BRIN finds the right neighbourhood and reads it all. Slower than the B-tree 
 ## Four tricks
 
 **1. Several columns.** First those you compare with `=`, then the range or the order.
+
+<Viz name="engine/composite" />
 
 ```sql pg
 CREATE INDEX tickets_customer_time ON tickets (customer, created_at DESC);

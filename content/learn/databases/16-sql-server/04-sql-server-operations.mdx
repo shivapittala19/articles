@@ -5,6 +5,7 @@ level: Advanced
 needs: [sql-server, sql-server-tuning]
 goals: ["Choose a recovery model and restore to a point in time", "Explain availability groups", "Secure and monitor an instance"]
 icon: server
+cover: { viz: servers/logChain, step: 4 }
 untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
 checked: 2026-12-29
 takeaways: ["`FULL` recovery without log backups is the classic outage.", "Availability groups: up to three replicas in step with automatic failover, and more that lag a little.", "Verify by restoring. `CHECKDB` on the restored copy, and you've tested both."]
@@ -12,6 +13,8 @@ related: [sql-server, postgresql-replication, postgresql-backup, cloud/relationa
 sources: [["Back up and restore overview", "https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/back-up-and-restore-of-sql-server-databases"], ["Recovery models", "https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/recovery-models-sql-server"], ["Always On availability groups", "https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/overview-of-always-on-availability-groups-sql-server"], ["Securing SQL Server", "https://learn.microsoft.com/en-us/sql/relational-databases/security/securing-sql-server"], ["Azure SQL documentation", "https://learn.microsoft.com/en-us/azure/azure-sql/"]]
 ---
 ## Backup starts with the recovery model
+
+<Viz name="servers/logChain" />
 
 | Model | The log | You can go back to |
 |---|---|---|

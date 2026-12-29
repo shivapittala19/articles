@@ -5,6 +5,7 @@ level: Advanced
 needs: [b-trees, query-planner]
 goals: ["Choose between range, list and hash", "See whether a query skips partitions", "Tell partitioning from sharding"]
 icon: split
+cover: { viz: engine/partitions, step: 2 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Partition mainly to **delete** and to maintain. Speed is a bonus for queries that name the key.", "A query without the partition key looks into every partition.", "Partitioning is one server, many pieces. Sharding is many servers."]
 related: [postgresql-operations, oltp-and-olap, system-design/sharding, system-design/time-series]
@@ -78,6 +79,8 @@ SELECT count(*) FROM events WHERE happened >= '2026-12-10' AND happened < '2026-
                Index Cond: ((happened >= '2026-12-10 00:00:00+05:30'::timestamp with time zone) AND (happened < '2026-12-11 00:00:00+05:30'::timestamp with time zone))
 (5 rows)
 ```
+
+<Viz name="engine/partitions" />
 
 Only December is touched. This is called **pruning**, and it only works if the condition names the partition key **as it is**. Now a query that doesn't:
 

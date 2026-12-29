@@ -5,6 +5,7 @@ level: Advanced
 needs: [oracle-sql, query-planner]
 goals: ["Explain read consistency with undo", "Choose between B-tree, bitmap and function-based indexes", "Read a plan with real row counts"]
 icon: chart
+cover: { viz: engine/undo, step: 4 }
 untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
 checked: 2026-12-29
 takeaways: ["Readers never block writers. Old versions come from undo.", "Bitmap indexes are for warehouses. In a busy app they lock whole ranges.", "Compare E-Rows with A-Rows. Then look at the wait events."]
@@ -14,6 +15,8 @@ sources: [["Oracle 19c: SQL tuning guide", "https://docs.oracle.com/en/database/
 ## Transactions
 
 A transaction starts with the first change. There's no `BEGIN`. Every query sees the data as it was **when the query started**, however long it runs. If a block has changed since, Oracle builds the old state from **undo**. If the undo has been overwritten meanwhile, the query ends with `ORA-01555: snapshot too old`. The cure is more undo space, or shorter queries.
+
+<Viz name="engine/undo" />
 
 | Level | In Oracle |
 |---|---|

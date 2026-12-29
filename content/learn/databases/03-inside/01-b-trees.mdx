@@ -67,6 +67,8 @@ Relational databases use B+ trees and call them B-trees. So does everyone else.
 
 This is the clever part. A page that has no room is **split**: half of the keys move to a new page, and the first key of the new page is copied into the parent as a signpost. If the parent is full too, it splits as well. In the rare case that this reaches the root, a new root appears on top.
 
+<Viz name="engine/split" />
+
 So the tree grows **upwards**, and all leaves are always at the same depth. No rotations, no rebalancing.
 
 Here's the whole thing, with only four keys per page so that you can see it happen:

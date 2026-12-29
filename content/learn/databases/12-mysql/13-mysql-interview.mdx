@@ -5,6 +5,7 @@ level: Advanced
 needs: [mysql-transactions, mysql-innodb]
 goals: ["Build and test a safe reservation of stock", "Answer the usual MySQL questions with reasons"]
 icon: brain
+cover: { viz: servers/stock, step: 3 }
 tested: ["MySQL 9.7.4"]
 takeaways: ["Check and change in one statement, then look at the number of rows.", "Test with many buyers at once, not one after the other."]
 related: [mysql-transactions, mysql-replication, postgresql-interview, system-design/e-commerce]
@@ -13,6 +14,8 @@ sources: [["MySQL 9.7 Reference Manual", "https://dev.mysql.com/doc/refman/9.7/e
 ## The project: ten lamps, forty buyers
 
 **The problem.** A shop sells the last ten lamps at half price, at 12:00 sharp. Forty people click in the same second. Exactly ten may succeed. Someone who doesn't pay within ten minutes loses the reservation.
+
+<Viz name="servers/stock" />
 
 ```mermaid
 erDiagram

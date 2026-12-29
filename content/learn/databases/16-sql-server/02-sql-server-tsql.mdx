@@ -5,6 +5,7 @@ level: Intermediate
 needs: [sql-server, first-database]
 goals: ["Write queries with TOP, OUTPUT, APPLY and CTEs", "Write a procedure that handles errors and transactions correctly", "Avoid the traps of MERGE, NOLOCK and scalar functions"]
 icon: fn
+cover: { viz: tables/triggerSet, step: 1 }
 untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
 checked: 2026-12-29
 takeaways: ["Start each procedure with `SET NOCOUNT, XACT_ABORT ON`.", "`TRY … CATCH` with `THROW` is the modern way to deal with errors.", "`NOLOCK` isn't a speed switch. It returns wrong data."]
@@ -167,6 +168,8 @@ BEGIN
   WHERE i.price <> d.price;
 END;
 ```
+
+<Viz name="tables/triggerSet" />
 
 A trigger fires **once for each statement**, not for each row. `inserted` and `deleted` are tables, and may hold a thousand rows. `SELECT @id = id FROM inserted` takes one of them and forgets the rest. That's the most common bug in triggers.
 

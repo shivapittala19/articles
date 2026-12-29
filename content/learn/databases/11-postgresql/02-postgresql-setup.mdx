@@ -5,6 +5,7 @@ level: Beginner
 needs: [postgresql]
 goals: ["Get a running server on your system", "Create a user and a database for your app", "Fix the usual connection errors"]
 icon: server
+cover: { viz: servers/door, step: 2 }
 tested: ["PostgreSQL 19.0"]
 checked: 2026-12-29
 takeaways: ["Your app gets its own role, which owns its own database. Never the superuser.", "Change `shared_buffers`, `work_mem`, `max_wal_size` and `random_page_cost`. Leave the rest until you know why.", "`pg_hba.conf` decides who may knock, from where, and how they prove who they are."]
@@ -150,6 +151,8 @@ SELECT pg_reload_conf();
 A different value for one role only: `ALTER ROLE reports SET work_mem = '256MB'`.
 
 ## Who may come in: pg_hba.conf
+
+<Viz name="servers/door" />
 
 Lines are read from the top, and the **first** one that fits decides:
 

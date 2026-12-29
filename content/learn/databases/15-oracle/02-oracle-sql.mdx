@@ -5,6 +5,7 @@ level: Intermediate
 needs: [oracle, first-database]
 goals: ["Write queries that also run on 19c", "Use MERGE, CONNECT BY and analytic functions", "Know which modern forms need 23ai or later"]
 icon: fn
+cover: { viz: tables/rownum, step: 1 }
 untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
 checked: 2026-12-29
 takeaways: ["`DATE` contains a time. Always.", "On 19c: `FROM dual`, no `BOOLEAN`, no `IF EXISTS`, one row for each `INSERT`. All four are solved since 23ai.", "Use bind variables, in every single query."]
@@ -64,6 +65,8 @@ Add `1` to a `DATE` and it's one day later. Always write formats out with `TO_DA
 `''` is NULL. `'a' || NULL` is `'a'`. `NVL(x, 0)` is Oracle's older `COALESCE`. `DECODE(status, 'o', 'open', 'p', 'paid', '?')` is an older `CASE`.
 
 ## The first rows
+
+<Viz name="tables/rownum" />
 
 ```sql
 SELECT name, price FROM products ORDER BY price DESC FETCH FIRST 3 ROWS ONLY;      -- since 12c

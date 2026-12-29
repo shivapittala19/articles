@@ -5,6 +5,7 @@ level: Intermediate
 needs: [tables-and-keys, relationships]
 goals: ["Spot the three anomalies in a bad table", "Bring a table to third normal form and say why each step was needed", "Know what BCNF, 4NF and 5NF add"]
 icon: split
+cover: { viz: tables/normalize, step: 6 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["The key, the whole key, and nothing but the key.", "If you must change one fact in several rows, it's in the wrong table.", "Third normal form is the right starting point for nearly every app."]
 related: [denormalization, er-diagrams, system-design/data-modelling]
@@ -29,6 +30,8 @@ All three have the same cause: **one table talks about several things.** Normali
 ## The idea behind it: what decides what?
 
 Write `city → state`: if you know the city, you know the state. (Assume that for now.) This is called a **functional dependency**. Every step below asks the same question: *what does this column really depend on?*
+
+<Viz name="tables/normalize" />
 
 ## First normal form: one value in each cell
 

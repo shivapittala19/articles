@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-objects, postgresql-indexes, postgresql-plpgsql]
 goals: ["Design tables around the rule that matters most", "Prove that a race can't break it", "Measure and improve the search"]
 icon: box
+cover: { viz: servers/race, step: 3 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Put the most important rule into the database. Then no race can break it.", "Ranges make \"is it free?\" a single operator.", "Test the race itself, not only the happy path."]
 related: [postgresql-interview, isolation-levels, system-design/ticket-booking]
@@ -196,6 +197,8 @@ SELECT book(1, 8, '2027-06-04', '2027-06-05') IS NOT NULL AS booked;
 ```
 
 ## 5. The race
+
+<Viz name="servers/race" />
 
 One test is worth more than all promises. Twenty guests, one room, the same night, at once:
 

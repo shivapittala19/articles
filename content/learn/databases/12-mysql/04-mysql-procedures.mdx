@@ -5,6 +5,7 @@ level: Intermediate
 needs: [mysql-queries]
 goals: ["Write a procedure with error handling", "Use a trigger for a rule that must always hold", "Schedule a job with an event"]
 icon: fn
+cover: { viz: servers/procedure, step: 2 }
 tested: ["MySQL 9.7.4"]
 data: shop
 takeaways: ["`DELIMITER` belongs to the client, not to SQL. It's only needed in the terminal.", "`DECLARE … HANDLER` is MySQL's way of catching errors.", "Events are a small cron inside the database. Check that `event_scheduler` is on."]
@@ -35,6 +36,8 @@ SELECT id, order_total(id) AS total FROM orders WHERE customer_id = 1;
 You must say what it does: `DETERMINISTIC`, `READS SQL DATA` or `NO SQL`. Otherwise MySQL refuses, because of replication.
 
 ## A procedure
+
+<Viz name="servers/procedure" />
 
 The body contains `;`, and the terminal would send the first piece too early. So you change the end mark for a moment:
 

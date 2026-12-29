@@ -5,6 +5,7 @@ level: Advanced
 needs: [isolation-levels, mysql-innodb]
 goals: ["Predict what a locking read sees", "Read who blocks whom", "Decide whether to switch to READ COMMITTED"]
 icon: lock
+cover: { viz: engine/lostUpdate, step: 3 }
 tested: ["MySQL 9.7.4"]
 data: shop
 takeaways: ["Plain SELECT reads an old snapshot. `FOR UPDATE` and `UPDATE` read the newest version.", "At repeatable read, InnoDB locks gaps too. Many deadlocks come from there.", "An UPDATE without a fitting index locks every row it reads."]
@@ -53,6 +54,8 @@ Above a million, reads get slow. Look for the oldest transaction in the second l
 
 ## Repeatable read, with two kinds of sight
 
+<Viz name="engine/lostUpdate" />
+
 It's MySQL's default. The snapshot is taken at the **first read**, not at `START TRANSACTION`. And:
 
 | Statement | Sees |
@@ -74,6 +77,8 @@ SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;
 ```
 
 ## Gap locks
+
+<Viz name="engine/gapLock" />
 
 To prevent phantoms, InnoDB locks not only the rows it finds but also the **gaps** between them. Look at the locks yourself:
 

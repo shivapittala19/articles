@@ -5,6 +5,7 @@ level: Intermediate
 needs: [sqlite, first-database]
 goals: ["Explain type affinity, and avoid it with STRICT", "Work with dates, which have no type", "Search text with FTS5"]
 icon: fn
+cover: { viz: tables/affinity, step: 3 }
 tested: ["SQLite 3.55"]
 data: shop
 takeaways: ["Create tables with `STRICT`. Otherwise a number column accepts `'hello'`.", "Foreign keys must be switched on for each connection.", "Dates are text in the form `2026-12-29`. Then sorting and comparing just work."]
@@ -26,6 +27,8 @@ SELECT age, typeof(age) AS type, name FROM relaxed;
 │ unknown │ text    │ NULL     │
 ╰─────────┴─────────┴──────────╯
 ```
+
+<Viz name="tables/affinity" />
 
 Two surprises. The type belongs to the **value**, not to the column. The column only has a preference, called *affinity*: `'42'` becomes a number, `'unknown'` stays text. And `VARCHAR(3)` limits nothing.
 

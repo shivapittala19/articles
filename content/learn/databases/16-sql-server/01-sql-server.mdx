@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Describe the engine's main parts", "Pick an edition", "Get it running in Docker and create a login"]
 icon: db
+cover: { viz: servers/commitMs, step: 3 }
 untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
 checked: 2026-12-29
 takeaways: ["One instance holds many databases, each with its own data file and transaction log.", "Express is free up to 50 GB per database. Developer editions are free for everything except production.", "Logins open the door of the server. Users are who you are inside a database."]
@@ -45,6 +46,8 @@ flowchart TD
   S -->|log flush at commit| L[(Transaction log .ldf)]
   class B look
 ```
+
+<Viz name="servers/commitMs" />
 
 - It's **one process** with its own small scheduler (SQLOS) that divides threads over the cores.
 - A table is either a **clustered index**, sorted by its key like in [InnoDB](/learn/databases/mysql-innodb), or a *heap* without any order.

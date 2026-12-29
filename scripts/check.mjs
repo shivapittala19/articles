@@ -44,6 +44,12 @@ for (const p of pages) {
       for (const id of ids) if (!svg.includes(`data-id="${id}"`)) fail(`${p}: a diagram colours "${id}", which isn't in it`);
     } catch (e) { fail(`${p}: a diagram can't be drawn: ${e.message}`); }
   }
+  let fenced = false;
+  for (const l of text.split("\n")) {
+    if (/^\s*```/.test(l)) fenced = !fenced;
+    else if (fenced && l.startsWith("<Viz")) fail(`${p}: ${l} is inside a block of code`);
+  }
+  if (p.startsWith("learn/databases/") && !text.includes("<Viz ")) fail(`${p}: has no animation. Every lesson here explains its main idea in steps`);
   for (const [, v] of text.matchAll(/(?:<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
 }
 console.log(`${names.size} animations, ${diagrams} diagrams and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);

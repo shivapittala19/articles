@@ -5,6 +5,7 @@ level: Beginner
 needs: [what-is-a-database]
 goals: ["Create a table and put rows into it", "Ask questions with SELECT, WHERE, GROUP BY and JOIN", "Know what a transaction does when something goes wrong"]
 icon: box
+cover: { viz: tables/clauses, step: 4 }
 tested: ["SQLite 3.55"]
 data: shop
 takeaways: ["SELECT says which columns, FROM where, WHERE which rows, GROUP BY how to sum up, ORDER BY in which order.", "UPDATE and DELETE without WHERE hit every row. Write the WHERE first.", "BEGIN and ROLLBACK are your undo button, until you COMMIT."]
@@ -210,15 +211,7 @@ SELECT stock FROM products WHERE id = 5;
 
 You write `SELECT` first, but the database thinks about it near the end:
 
-```mermaid What happens to the rows, from top to bottom.
-flowchart TD
-  F[FROM and JOIN: bring the rows together] --> W[WHERE: throw rows out]
-  W --> G[GROUP BY: make piles]
-  G --> H[HAVING: throw piles out]
-  H --> S[SELECT: choose and calculate]
-  S --> O[ORDER BY: sort]
-  O --> L[LIMIT: keep the first few]
-```
+<Viz name="tables/clauses" />
 
 This explains a lot of errors. You can't use `WHERE count(*) > 2`, because the piles don't exist yet. That's what `HAVING` is for:
 

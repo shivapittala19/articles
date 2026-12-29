@@ -5,6 +5,7 @@ level: Intermediate
 needs: [first-database]
 goals: ["Explain each letter of ACID with something that breaks without it", "Say what BASE gives up and what it wins", "Use CAP and PACELC correctly in a discussion"]
 icon: lock
+cover: { viz: engine/promise, step: 2 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["ACID: all or nothing, rules hold, no interference, and a commit stays.", "BASE: always answer, and agree a little later.", "CAP only talks about a broken network. PACELC adds the normal day: fast or up to date?"]
@@ -16,6 +17,8 @@ sources: [["PostgreSQL: Transactions", "https://www.postgresql.org/docs/current/
 ## ACID
 
 A **transaction** is a group of changes that belong together. ACID is what a database promises about them.
+
+<Viz name="engine/promise" />
 
 **Atomic**: all of it, or none. Here the second step fails, and the first one is undone as well:
 

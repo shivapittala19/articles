@@ -5,6 +5,7 @@ level: Advanced
 needs: [join-algorithms, b-trees]
 goals: ["Compute a selectivity from statistics by hand", "Explain why join order explodes", "Fix a wrong estimate at its cause"]
 icon: brain
+cover: { viz: engine/planner, step: 4 }
 tested: ["PostgreSQL 19.0"]
 takeaways: ["Plans are chosen by estimated rows. A bad plan is nearly always a bad estimate.", "The planner assumes that columns are independent. When they aren't, tell it with extended statistics.", "Hints treat the symptom. Statistics treat the cause."]
 related: [join-algorithms, postgresql-performance, mysql-performance, system-design/query-optimization]
@@ -70,6 +71,8 @@ print(below(250, [0, 100, 500, 1000], 400_000))                            # 183
 ## Step 2: what does it cost?
 
 Rows become pages and processor time, with a price for each: 1 for a page read in order, 4 for a page at a random place, 0.01 for looking at a row. The sum is the `cost` in a plan. It isn't milliseconds. It's only for comparing plans with each other.
+
+<Viz name="engine/planner" />
 
 ```sql pg
 EXPLAIN SELECT * FROM orders WHERE total < 100;

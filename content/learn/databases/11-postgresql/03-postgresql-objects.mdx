@@ -5,6 +5,7 @@ level: Intermediate
 needs: [postgresql-setup, data-types]
 goals: ["Organise tables in schemas", "Use enums, domains, arrays, ranges and jsonb where they fit", "Choose between a view, a materialized view and a table"]
 icon: box
+cover: { viz: tables/sequence, step: 3 }
 tested: ["PostgreSQL 19.0"]
 data: shop
 takeaways: ["A schema is a folder. `search_path` decides where names are looked up.", "Ranges and exclusion rules solve bookings. `jsonb` solves fields that differ.", "A view is a saved question, a materialized view a saved answer."]
@@ -187,6 +188,8 @@ UPDATE 1
 **Others**: `uuid`, `inet` and `cidr` for network addresses, `interval` for durations, `bytea` for bytes, `tsvector` for text search, `hstore` for simple key-value pairs.
 
 ## Numbers from a sequence
+
+<Viz name="tables/sequence" />
 
 An identity column takes its values from a **sequence**. After loading data with fixed ids, the sequence doesn't know about them:
 
