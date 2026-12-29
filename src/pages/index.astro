@@ -7,7 +7,6 @@ import Row from "@/components/Row.astro";
 import { day, findLessons, getPosts, getSheets, getTracks, platforms } from "@/content";
 import { site } from "@/site";
 const tracks = await getTracks(), sheets = await getSheets();
-const lessons = tracks.reduce((n, t) => n + t.lessons.length, 0);
 const tries = await findLessons(["system-design/cache-patterns", "dsa/binary-search", "databases/b-trees", "cloud/serverless"], "dsa", "The start page");
 const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(await getPosts("problems")).map((p) => ({ p, to: "problems" }))].sort((a, b) => +b.p.data.date - +a.p.data.date).slice(0, 5);
 ---
@@ -16,7 +15,7 @@ const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(
     <section class="welcome">
       <div>
         <h1>Welcome. What would you like to learn?</h1>
-        <p class="summary">{lessons} lessons on algorithms, cloud, system design and databases. Each one explains its idea with a picture that moves, one step at a time, at your speed.</p>
+        <p class="summary">Algorithms, cloud, system design and databases. Every lesson explains its idea with a picture that moves, one step at a time, at your speed.</p>
         <button type="button" class="ask" data-search><Icon name="search" /><span>Search for a topic</span><kbd>/</kbd></button>
         <p class="tries">For example {tries.map((l, i) => <>{i > 0 && ", "}<a href={l.url}>{l.title}</a></>)}</p>
         <a class="resume" data-resume href="/learn" hidden><Icon name="play" size={16} /><span>Continue with <strong></strong></span></a>
@@ -24,13 +23,12 @@ const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(
       <Viz name="sorting/quick" title="Quicksort, sorting seven numbers" code={false} autoplay />
     </section>
     {tracks.map((t) => (
-      <section class="course" id={t.id} data-track={JSON.stringify(t.lessons.map((l) => l.url))}>
+      <section class="course" id={t.id}>
         <header>
           <Pic icon={t.icon} tone={t.tone} />
           <h2><a href={t.url}>{t.title}</a></h2>
           <p>{t.summary}</p>
-          <p class="go"><a class="btn" data-continue href={t.url}>See all {t.lessons.length} lessons</a>{t.lessons.some((l) => l.entry.data.problems.length) && <a class="btn" href={`${t.url}/practice`}>Practice problems</a>}</p>
-          <div class="meter"><i></i></div>
+          <p class="go"><a class="btn" href={t.url}>See all lessons</a>{t.lessons.some((l) => l.entry.data.problems.length) && <a class="btn" href={`${t.url}/practice`}>Practice problems</a>}</p>
         </header>
         <div class="topics">
           {t.id === "cloud" && <>
@@ -40,7 +38,7 @@ const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(
           </>}
           {(t.groups.length ? t.groups : [{ title: "", parts: t.parts }]).map((g) => <>
             {g.title && <h3>{g.title}</h3>}
-            <ul>{g.parts.map((p) => <li><a href={p.url}><Pic icon={p.icon} code={p.code} tone={p.code ? t.tone : undefined} /><span><strong>{p.title.replace(/^Level \d+: /, "")}</strong><span>{p.lessons.length} lessons</span></span></a></li>)}</ul>
+            <ul>{g.parts.map((p) => <li><a href={p.url}><Pic icon={p.icon} code={p.code} tone={p.code ? t.tone : undefined} /><span><strong>{p.title}</strong></span></a></li>)}</ul>
           </>)}
         </div>
       </section>

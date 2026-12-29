@@ -11,7 +11,7 @@ const tracks = await getTracks(), more = await getMore(), sheets = await getShee
   const problems = t.lessons.some((l) => l.entry.data.problems.length);
   return (
     <section data-course={t.id} data-name={t.short}>
-      <button type="button" class="m-course" data-fold aria-expanded="false"><Pic icon={t.icon} tone={t.tone} /><strong>{t.short}</strong><span>{t.lessons.length} lessons</span><Icon name="next" size={18} /></button>
+      <button type="button" class="m-course" data-fold aria-expanded="false"><Pic icon={t.icon} tone={t.tone} /><strong>{t.short}</strong><Icon name="next" size={18} /></button>
       <div class="m-body">
         <ul class="m-parts">
           <li class="m-all"><a href={t.url}>The whole course</a>{problems && <a href={`${t.url}/practice`}>Practice problems</a>}</li>
@@ -24,9 +24,9 @@ const tracks = await getTracks(), more = await getMore(), sheets = await getShee
             {g.title && <li class="m-label">{g.title}</li>}
             {g.parts.map((p) => (
               <li>
-                <button type="button" class="m-part" data-part aria-expanded="false"><Pic icon={p.icon} code={p.code} /><span>{p.title.replace(/^Level \d+: /, "")}</span><small>{p.lessons.length}</small></button>
+                <button type="button" class="m-part" data-part aria-expanded="false"><Pic icon={p.icon} code={p.code} /><span>{p.title}</span></button>
                 <div class="m-lessons">
-                  <p><a href={p.url} data-hit={p.title.replace(/^Level \d+: /, "")}>{p.title}</a></p>
+                  <p><a href={p.url} data-hit={p.title}>{p.title}</a></p>
                   <p>{p.summary}</p>
                   <ul>{p.lessons.map((l) => <li><a href={l.url}>{l.title}</a></li>)}</ul>
                 </div>

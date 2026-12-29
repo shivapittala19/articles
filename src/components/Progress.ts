@@ -18,14 +18,6 @@ function paint() {
     el.setAttribute("aria-pressed", String(on));
     el.querySelector("span")!.textContent = on ? "Finished" : "Mark as finished";
   });
-  document.querySelectorAll<HTMLElement>("[data-track]").forEach((el) => {
-    const urls: string[] = JSON.parse(el.dataset.track!), n = urls.filter((u) => done.has(u)).length;
-    el.querySelector<HTMLElement>(".meter i")?.style.setProperty("width", `${(n / urls.length) * 100}%`);
-    const text = el.querySelector("[data-count]");
-    if (text) text.textContent = `${n} of ${urls.length} lessons finished`;
-    const go = el.querySelector<HTMLAnchorElement>("[data-continue]"), next = urls.find((u) => !done.has(u));
-    if (go && n && next) (go.href = next), (go.textContent = "Continue learning");
-  });
 }
 document.addEventListener("change", (e) => {
   const t = e.target as HTMLInputElement;

@@ -10,8 +10,8 @@ const lessons = (part) => readdirSync(`${root}/${part}`).filter((f) => f.endsWit
   const data = load(readFileSync(`${root}/${part}/${file}`, "utf8").split(/^---$/m)[1]);
   return { file, slug: file.replace(/^\d+-|\.mdx$/g, ""), ...data };
 });
-const line = (l, dir = "") => `| [${l.title}](${dir}${l.file}) | ${l.summary.replaceAll("|", "\\|")} | ${l.level ?? ""} |`;
-const table = "| Lesson | What it's about | Level |\n|---|---|---|";
+const line = (l, dir = "") => `| [${l.title}](${dir}${l.file}) | ${l.summary.replaceAll("|", "\\|")} |`;
+const table = "| Lesson | What it's about |\n|---|---|";
 const all = parts.map((p) => ({ id: p, ...meta.parts[p], lessons: lessons(p) }));
 const files = {};
 
@@ -34,7 +34,6 @@ ${meta.summary}
 
 Read it at [${site.replace("https://", "")}](${site}). This file is made by \`npm run readmes\`.
 
-${all.reduce((n, p) => n + p.lessons.length, 0)} lessons so far.
 ${meta.groups.map((g) => {
   const mine = all.filter((p) => g.parts.includes(p.id));
   return mine.length ? `\n## ${g.title}\n\n${g.summary}\n\n${mine.map((p) => `### [${p.title}](${p.id}/README.md)\n\n${p.summary}\n\n${p.lessons.map((l) => `- [${l.title}](${p.id}/${l.file})`).join("\n")}`).join("\n\n")}\n` : "";

@@ -13,7 +13,7 @@ export async function getStaticPaths() {
 }
 const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
 const { Content, headings } = await render(lesson.entry);
-const { problems, needs, checked, goals, takeaways, related, sources, level, tested, untested, data } = lesson.entry.data;
+const { problems, needs, checked, goals, takeaways, related, sources, tested, untested, data, graph } = lesson.entry.data;
 const part = track.parts.find((p) => p.id === lesson.part)!;
 const before = needs.map((n) => {
   const found = track.lessons.find((l) => l.slug === n);
@@ -39,13 +39,12 @@ const side = group?.parts ?? track.parts;
     ))}
   </nav>
   <Fragment slot="facts">
-    {goals.length > 0 && !group && <span>{part.title}</span>}
-    {group ? <span>{part.title}, {part.lessons.indexOf(lesson) + 1} of {part.lessons.length}</span> : <span>Lesson {i + 1} of {track.lessons.length}</span>}
-    {level && <span class="depth" data-depth={level}>{level}</span>}
+    <span><a href={part.url}>{part.title}</a></span>
     <span>{lesson.minutes} min read</span>
     {tested.length > 0 && <span>Examples run on {tested.join(", ")}</span>}
     {untested && <span>{untested}</span>}
     {data && <span><a href={`/data/${data}.sql`} download>Download the sample data</a></span>}
+    {graph && <span><a href={`/data/${graph}.cypher`} download>Download the sample graph</a></span>}
     {checked && <span>Facts checked {day(checked)}</span>}
     {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
   </Fragment>

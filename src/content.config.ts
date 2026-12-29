@@ -41,6 +41,8 @@ const learn = defineCollection({
     untested: z.string().optional(),
     /** Sample data the page starts from: a file in public/data, without .sql. */
     data: z.string().optional(),
+    /** The same for graph lessons: a file in public/data, without .cypher. */
+    graph: z.string().optional(),
   }),
 });
 

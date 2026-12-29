@@ -28,6 +28,8 @@ export const commitMy = commit("MySQL", { worker: "Thread", hello: "Each connect
 export const commitOra = commit("Oracle", { worker: "Server process", hello: "The listener has handed the connection to a **server process**. It works in the shared memory, the SGA.", cache: "Buffer cache", log: "Redo log", logNote: "The process `LGWR` does it, for several sessions at once.", files: "Data files", later: "`DBWn`" });
 export const commitMs = commit("SQL Server", { worker: "Worker", hello: "One process with many **workers**, which SQL Server schedules itself. One of them takes your request.", cache: "Buffer pool", log: "Log (.ldf)", logNote: "Each database has its own transaction log.", files: "Data (.mdf)", later: "A checkpoint" });
 
+export const commitNeo = commit("Neo4j", { worker: "Transaction", hello: "Your program speaks **Bolt** with the server. A transaction is opened, and Cypher is turned into a plan.", cache: "Page cache", log: "Transaction log", logNote: "In a cluster, a majority of the servers must have it too.", files: "Store files", later: "A checkpoint" });
+
 export const door: Viz = {
   title: "Who may come in? pg_hba.conf",
   code: "",

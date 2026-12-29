@@ -19,23 +19,17 @@ const viz = track.lessons.reduce((n, l) => n + (l.entry.body?.match(/<Viz /g)?.l
 ---
 <Base title={track.title} description={track.summary}>
   <div class="wrap">
-    <header class="track-head" data-track={JSON.stringify(track.lessons.map((l) => l.url))}>
+    <header class="track-head">
       <h1>{track.title}</h1>
       <p class="summary">{track.summary}</p>
-      <p class="tally">{track.lessons.length} lessons{viz > 0 && `, ${viz} interactive animations`}{count > 0 && ` and ${count} practice problems`}</p>
-      <div class="actions">
-        <a class="btn main" data-continue href={track.lessons[0].url}>Start with lesson 1</a>
-        {count > 0 && <a class="btn" href={`${track.url}/practice`}>All practice problems</a>}
-      </div>
+      {count > 0 && <div class="actions"><a class="btn" href={`${track.url}/practice`}>Practice problems</a></div>}
       {clouds && <div class="pick"><p>Show pictures and examples for</p><Clouds /></div>}
-      <div class="meter"><i></i></div>
-      <p class="quiet-text" data-count>0 of {track.lessons.length} lessons finished</p>
     </header>
     {big && groups.map((g) => (
       <nav class="jump" aria-label={g.title}>
         <h2>{g.title}</h2>
         {g.summary && <p>{g.summary}</p>}
-        <ul class={track.groups.length ? "tiles" : undefined}>{g.parts.map((p) => <li><a href={`#${anchor(p.id)}`}>{track.groups.length > 0 && <span class="pic" aria-hidden="true" set:html={icon(p.icon ?? "db")} />}{p.title}</a><span>{p.lessons.length} lessons</span></li>)}</ul>
+        <ul class={track.groups.length ? "tiles" : undefined}>{g.parts.map((p) => <li><a href={`#${anchor(p.id)}`}>{track.groups.length > 0 && <span class="pic" aria-hidden="true" set:html={icon(p.icon ?? "db")} />}{p.title}</a></li>)}</ul>
       </nav>
     ))}
     {viz > 0 && (

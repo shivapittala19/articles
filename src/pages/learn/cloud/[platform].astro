@@ -12,11 +12,11 @@ const others = platforms.filter((x) => x !== p);
 ---
 <Base title={p.name} description={`${p.full}: which service solves which problem, with pictures and examples.`}>
   <div class="wrap">
-    <header class="track-head" data-track={JSON.stringify(track.lessons.map((l) => l.url))}>
+    <header class="track-head">
       <p class="crumbs"><a href={track.url}>{track.title}</a></p>
       <h1>{p.full === p.name ? p.name : <>{p.full}</>}</h1>
       <p class="summary">{p.summary} Here is what each service is for. Every picture and example in the lessons now shows {p.name}.</p>
-      <div class="actions"><a class="btn main" data-continue href={track.lessons[0].url}>Start with lesson 1</a>{others.map((o) => <a class="btn" href={o.url}>{o.name} instead</a>)}</div>
+      <div class="actions">{others.map((o) => <a class="btn" href={o.url}>{o.name} instead</a>)}</div>
     </header>
     {track.parts.map((part) => (
       <section class="part" id={anchor(part.id)}>

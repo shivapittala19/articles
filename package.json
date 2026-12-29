@@ -10,7 +10,8 @@
     "new": "node scripts/new.mjs",
     "check": "node --no-warnings scripts/check.mjs; a=$?; node scripts/readmes.mjs --check || a=1; python3 scripts/check_code.py && exit $a",
     "readmes": "node scripts/readmes.mjs",
-    "check:sql": "python3 scripts/check_sql.py"
+    "check:sql": "python3 scripts/check_sql.py",
+    "check:cypher": "python3 scripts/check_cypher.py"
   },
   "dependencies": {
     "@astrojs/mdx": "^8.2.1",
