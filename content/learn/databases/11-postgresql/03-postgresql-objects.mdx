@@ -1,0 +1,283 @@
+---
+title: Schemas, types and views
+summary: What lives inside a PostgreSQL database. Schemas, rich types such as ranges and JSON, sequences, views and materialized views.
+level: Intermediate
+needs: [postgresql-setup, data-types]
+goals: ["Organise tables in schemas", "Use enums, domains, arrays, ranges and jsonb where they fit", "Choose between a view, a materialized view and a table"]
+icon: box
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["A schema is a folder. `search_path` decides where names are looked up.", "Ranges and exclusion rules solve bookings. `jsonb` solves fields that differ.", "A view is a saved question, a materialized view a saved answer."]
+related: [data-types, schema-patterns, postgresql-queries, postgresql-plpgsql]
+sources: [["PostgreSQL: Schemas", "https://www.postgresql.org/docs/current/ddl-schemas.html"], ["PostgreSQL: Data types", "https://www.postgresql.org/docs/current/datatype.html"], ["PostgreSQL: Views", "https://www.postgresql.org/docs/current/sql-createview.html"], ["PostgreSQL: JSON functions and operators", "https://www.postgresql.org/docs/current/functions-json.html"], ["PostgreSQL: Range types", "https://www.postgresql.org/docs/current/rangetypes.html"]]
+---
+```mermaid From the server down to a row.
+flowchart TD
+  C[Cluster: one server] --> D[Database]
+  D --> S1[Schema public]
+  D --> S2[Schema reports]
+  S1 --> T[Tables, views, sequences, functions, types]
+```
+
+Roles belong to the cluster. Everything else belongs to one database, and a query can't reach into another one.
+
+## Schemas
+
+```sql pg
+CREATE SCHEMA reports;
+CREATE VIEW reports.open_orders AS
+  SELECT o.id, c.name, o.ordered_on FROM public.orders o JOIN public.customers c ON c.id = o.customer_id
+  WHERE o.status = 'open';
+
+SHOW search_path;
+SELECT * FROM reports.open_orders;
+```
+```text out
+CREATE SCHEMA
+CREATE VIEW
+   search_path
+-----------------
+ "$user", public
+(1 row)
+
+ id  |   name    | ordered_on
+-----+-----------+------------
+ 108 | Sara Khan | 2026-12-01
+(1 row)
+```
+
+Without a schema name, PostgreSQL looks through `search_path` from left to right. `"$user"` is a schema with the name of your role, if there is one. Good uses for schemas: separating parts of a large system, giving a team its own corner, one for each customer if there are few.
+
+Since version 15, ordinary users may **not** create tables in `public`. If you see `permission denied for schema public`, make your role the owner of the database, or give it a schema of its own.
+
+## Types worth knowing
+
+The basic ones are in [choosing data types](/learn/databases/data-types). PostgreSQL has some that others don't.
+
+**Domain**: a type with a rule, for several tables.
+
+```sql pg
+CREATE DOMAIN pin_code AS text CHECK (VALUE ~ '^[1-9][0-9]{5}$');
+CREATE TABLE addresses (id int PRIMARY KEY, pin pin_code NOT NULL);
+```
+
+```sql pg error
+INSERT INTO addresses VALUES (1, '012345');
+```
+```text out
+ERROR:  value for domain pin_code violates check constraint "pin_code_check"
+```
+
+**Enum**: a fixed list with an order. You can add values later. Removing one means building a new type.
+
+```sql pg
+CREATE TYPE size AS ENUM ('S', 'M', 'L', 'XL');
+SELECT 'M'::size < 'XL'::size AS smaller, enum_range(NULL::size) AS all_values;
+```
+```text out
+CREATE TYPE
+ smaller | all_values
+---------+------------
+ t       | {S,M,L,XL}
+(1 row)
+```
+
+**Array**: a short list that belongs to the row.
+
+```sql pg
+CREATE TABLE posts (id int PRIMARY KEY, title text, tags text[] NOT NULL DEFAULT '{}');
+INSERT INTO posts VALUES (1, 'Indexes', '{sql,performance}'), (2, 'Joins', '{sql}'), (3, 'Chai', '{food}');
+CREATE INDEX ON posts USING gin (tags);
+
+SELECT title FROM posts WHERE tags @> '{sql}' ORDER BY id;
+SELECT tag, count(*) FROM posts, unnest(tags) AS tag GROUP BY tag ORDER BY count(*) DESC, tag;
+```
+```text out
+CREATE TABLE
+INSERT 0 3
+CREATE INDEX
+  title
+---------
+ Indexes
+ Joins
+(2 rows)
+
+     tag     | count
+-------------+-------
+ sql         |     2
+ food        |     1
+ performance |     1
+(3 rows)
+```
+
+`@>` means "contains". `unnest` turns an array into rows.
+
+**Range**: from and until, as one value. With an exclusion rule it prevents double bookings:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+CREATE TABLE meetings (
+  room   int,
+  during tstzrange,
+  EXCLUDE USING gist (room WITH =, during WITH &&)
+);
+INSERT INTO meetings VALUES (1, '[2027-01-04 10:00, 2027-01-04 11:00)');
+```
+
+```sql pg error
+INSERT INTO meetings VALUES (1, '[2027-01-04 10:30, 2027-01-04 11:30)');
+```
+```text out
+ERROR:  conflicting key value violates exclusion constraint "meetings_room_during_excl"
+DETAIL:  Key (room, during)=(1, ["2027-01-04 10:30:00+05:30","2027-01-04 11:30:00+05:30")) conflicts with existing key (room, during)=(1, ["2027-01-04 10:00:00+05:30","2027-01-04 11:00:00+05:30")).
+```
+
+Read it as: no two rows may have an equal room **and** overlapping times. It holds even if two people click at the same moment.
+
+**jsonb**: JSON in a parsed form, with indexes.
+
+| Write | Get |
+|---|---|
+| `data->'a'` | The value as JSON |
+| `data->>'a'` | The value as text |
+| `data#>>'{a,b}'` | A deeper value |
+| `data @> '{"a": 1}'` | Contains? Can use a GIN index |
+| `data ? 'a'` | Is there a key `a`? |
+| `data \|\| '{"b": 2}'` | Merge |
+| `data - 'a'` | Without `a` |
+
+```sql pg
+CREATE TABLE events (id int PRIMARY KEY, data jsonb NOT NULL);
+INSERT INTO events VALUES
+  (1, '{"type": "login", "user": {"id": 7, "city": "Pune"}}'),
+  (2, '{"type": "order", "user": {"id": 7}, "items": [{"sku": "tea", "n": 2}, {"sku": "cup", "n": 1}]}');
+
+SELECT id, data->>'type' AS type, data#>>'{user,city}' AS city FROM events;
+
+SELECT e.id, i.sku, i.n
+FROM events e, JSON_TABLE(e.data, '$.items[*]' COLUMNS (sku text PATH '$.sku', n int PATH '$.n')) AS i;
+
+UPDATE events SET data = jsonb_set(data, '{user,city}', '"Goa"') WHERE id = 1 RETURNING data;
+```
+```text out
+CREATE TABLE
+INSERT 0 2
+ id | type  | city
+----+-------+------
+  1 | login | Pune
+  2 | order |
+(2 rows)
+
+ id | sku | n
+----+-----+---
+  2 | tea | 2
+  2 | cup | 1
+(2 rows)
+
+                        data
+-----------------------------------------------------
+ {"type": "login", "user": {"id": 7, "city": "Goa"}}
+(1 row)
+
+UPDATE 1
+```
+
+`JSON_TABLE` is standard SQL and in PostgreSQL since 17. Changing one field writes the whole value again, so don't keep a counter inside a large JSON.
+
+**Others**: `uuid`, `inet` and `cidr` for network addresses, `interval` for durations, `bytea` for bytes, `tsvector` for text search, `hstore` for simple key-value pairs.
+
+## Numbers from a sequence
+
+An identity column takes its values from a **sequence**. After loading data with fixed ids, the sequence doesn't know about them:
+
+```sql pg error
+CREATE TABLE tickets (id int GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, topic text);
+INSERT INTO tickets VALUES (1, 'imported'), (2, 'imported');
+INSERT INTO tickets (topic) VALUES ('new');
+```
+```text out
+CREATE TABLE
+INSERT 0 2
+ERROR:  duplicate key value violates unique constraint "tickets_pkey"
+DETAIL:  Key (id)=(1) already exists.
+```
+
+Repair it:
+
+```sql pg
+SELECT setval(pg_get_serial_sequence('tickets', 'id'), (SELECT max(id) FROM tickets));
+INSERT INTO tickets (topic) VALUES ('new') RETURNING id;
+```
+```text out
+ setval
+--------
+      2
+(1 row)
+
+ id
+----
+  3
+(1 row)
+
+INSERT 0 1
+```
+
+`GENERATED ALWAYS` refuses ids given by hand, and so avoids the problem. The older `serial` is still widely seen. Use identity for new tables.
+
+## Views
+
+A **view** is a saved query with a name. It stores nothing:
+
+```sql pg
+CREATE VIEW order_totals AS
+SELECT o.id, o.customer_id, o.status, sum(i.quantity * i.unit_price) AS total
+FROM orders o JOIN order_items i ON i.order_id = o.id
+GROUP BY o.id;
+
+SELECT c.name, sum(t.total) AS paid FROM order_totals t JOIN customers c ON c.id = t.customer_id
+WHERE t.status IN ('paid', 'shipped') GROUP BY c.name ORDER BY paid DESC LIMIT 3;
+```
+```text out
+CREATE VIEW
+    name     |  paid
+-------------+---------
+ Asha Rao    | 5460.00
+ Ravi Kumar  | 2400.00
+ John Mathew | 1250.00
+(3 rows)
+```
+
+The planner puts its definition into your query and optimises the whole. So a view isn't slower, and it isn't faster either. Simple views can even be updated through.
+
+A **materialized view** stores the result. Quick to read, and as old as the last `REFRESH`. See [denormalization](/learn/databases/denormalization).
+
+| | View | Materialized view | Summary table |
+|---|---|---|---|
+| Data | Always current | As of the last refresh | As current as your code makes it |
+| Reading | Computes each time | Quick, can have indexes | Quick |
+| Effort | None | A scheduled refresh, which computes everything | Triggers or jobs, but only the changes |
+
+## Procedures, functions, triggers
+
+They have [their own page](/learn/databases/postgresql-plpgsql).
+
+<Note kind="trap" title="Common mistake: views on views on views">
+Each layer hides joins. The fifth view looks innocent and reads 20 tables, twice each. If a query on a view is slow, run `EXPLAIN` and count the tables. Then write the query directly.
+</Note>
+
+## Interview questions
+
+<Check q="json or jsonb?">
+`jsonb`, nearly always. It's parsed once, can be indexed, and is quick to read. `json` keeps the exact text with spaces and the order of keys, which matters if you must give back precisely what you received, for example to check a signature.
+</Check>
+<Check q="What does search_path have to do with security?">
+If an attacker can create objects in a schema that's searched first, a function may call his version of a table or function. That's why functions with `SECURITY DEFINER` must set their own `search_path`.
+</Check>
+<Check q="Is a view a good way to hide columns?">
+Yes: give the role rights on the view and none on the table. For hiding **rows**, use a view with `security_barrier`, or row-level security.
+</Check>
+
+## Try it yourself
+
+1. Write a domain for email addresses. How strict should it be?
+2. Build a table for hotel prices with a `daterange`, and make sure that a room never has two prices for one night.

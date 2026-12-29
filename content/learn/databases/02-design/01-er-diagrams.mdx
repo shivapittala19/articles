@@ -1,0 +1,172 @@
+---
+title: "From a conversation to a diagram"
+summary: Listen to how people describe their work, find the things and their connections, and draw an entity relationship diagram that everyone can check.
+level: Beginner
+needs: [relationships]
+goals: ["Find entities, attributes and relationships in ordinary sentences", "Read and draw crow's foot notation", "Turn a diagram into tables step by step"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+takeaways: ["Nouns become tables, verbs become relationships, details become columns.", "Always ask both ways: how many of these for one of those, and can it be none?", "Draw before you build. A wrong line costs a minute, a wrong table costs a month."]
+related: [normalization, data-types, schema-patterns]
+sources: [["Chen: The entity-relationship model (1976)", "https://dl.acm.org/doi/10.1145/320434.320440"], ["Mermaid: Entity relationship diagrams", "https://mermaid.js.org/syntax/entityRelationshipDiagram.html"], ["PostgreSQL: CREATE TABLE", "https://www.postgresql.org/docs/current/sql-createtable.html"]]
+---
+A small hospital wants a system for appointments. You ask the receptionist how it works. She says:
+
+> A **patient** calls and wants to see a **doctor**. Each doctor belongs to a **department**. We make an **appointment** for a day and a time. At the appointment the doctor may write a **prescription**, with one or more **medicines** and how much of each.
+
+Everything you need is in there.
+
+## Step 1: find the things
+
+- **Nouns** that you'd keep a list of are **entities**: patient, doctor, department, appointment, prescription, medicine.
+- **Details** about them are **attributes**: name, date of birth, start time.
+- **Verbs** between them are **relationships**: a doctor *belongs to* a department, a patient *has* appointments.
+
+Test for an entity: does it have its own life, and can there be several? "Phone number" sounds like a detail. If patients have several and you want to note which one is for emergencies, it's an entity.
+
+## Step 2: ask "how many?", in both directions
+
+| Question | Answer | Means |
+|---|---|---|
+| One doctor: how many departments? | Exactly one | |
+| One department: how many doctors? | None or many. A new one is still empty | One to many |
+| One appointment: how many prescriptions? | None or one | One to zero-or-one |
+| One prescription: how many medicines? | One or more | |
+| One medicine: in how many prescriptions? | None or many | Many to many |
+
+People answer the first question quickly and forget the second. Always ask both, and always ask "can it be none?" The answer to that decides about `NOT NULL`.
+
+## Step 3: draw it
+
+The ends of the lines are called **crow's feet**. Read the sign that's closest to a box as "how many of this":
+
+| Sign | Means |
+|---|---|
+| Two bars | Exactly one |
+| Circle and bar | None or one |
+| Circle and crow's foot | None or many |
+| Bar and crow's foot | One or many |
+
+```mermaid Appointments in a small hospital. Check it with the receptionist, not with another programmer.
+erDiagram
+  DEPARTMENT ||--o{ DOCTOR : employs
+  DOCTOR ||--o{ APPOINTMENT : has
+  PATIENT ||--o{ APPOINTMENT : books
+  APPOINTMENT ||--o| PRESCRIPTION : "ends with"
+  PRESCRIPTION ||--|{ PRESCRIPTION_ITEM : lists
+  MEDICINE ||--o{ PRESCRIPTION_ITEM : "is on"
+```
+
+Read one line aloud, both ways: *"A patient books none or many appointments. An appointment is for exactly one patient."* If the receptionist frowns, you've found a mistake for free. "Well, for babies the mother comes too…"
+
+Between prescription and medicine there's a table that nobody mentioned, for the amount of each. [Many to many](/learn/databases/relationships) always needs one.
+
+## Step 4: tables
+
+The rules are mechanical:
+
+1. Each entity becomes a table with a primary key.
+2. One to many: a foreign key on the side of the many.
+3. One to one: a foreign key that's also `UNIQUE`, on the side that may be missing.
+4. Many to many: a table with both keys.
+5. "Must have" becomes `NOT NULL`.
+
+```sql pg
+CREATE TABLE departments (
+  id   int  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL UNIQUE
+);
+CREATE TABLE doctors (
+  id            int  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  department_id int  NOT NULL REFERENCES departments,
+  name          text NOT NULL
+);
+CREATE TABLE patients (
+  id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL,
+  born date NOT NULL CHECK (born > '1890-01-01')
+);
+CREATE TABLE appointments (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  doctor_id  int    NOT NULL REFERENCES doctors,
+  patient_id bigint NOT NULL REFERENCES patients,
+  starts_at  timestamptz NOT NULL,
+  UNIQUE (doctor_id, starts_at)
+);
+CREATE TABLE prescriptions (
+  id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  appointment_id bigint NOT NULL UNIQUE REFERENCES appointments,
+  written_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE medicines (
+  id   int  GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name text NOT NULL UNIQUE
+);
+CREATE TABLE prescription_items (
+  prescription_id bigint REFERENCES prescriptions ON DELETE CASCADE,
+  medicine_id     int    REFERENCES medicines,
+  per_day         int    NOT NULL CHECK (per_day > 0),
+  days            int    NOT NULL CHECK (days > 0),
+  PRIMARY KEY (prescription_id, medicine_id)
+);
+```
+
+Now check it with the questions people will really ask. If one is awkward to write, the model isn't right yet:
+
+```sql pg
+INSERT INTO departments (name) VALUES ('Children'), ('Heart');
+INSERT INTO doctors (department_id, name) VALUES (1, 'Dr. Menon'), (2, 'Dr. Bose');
+INSERT INTO patients (name, born) VALUES ('Kabir', '2019-04-02'), ('Leela', '1957-11-23');
+INSERT INTO appointments (doctor_id, patient_id, starts_at) VALUES
+  (1, 1, '2027-01-04 09:00+05:30'), (2, 2, '2027-01-04 09:30+05:30');
+
+SELECT d.name AS doctor, p.name AS patient, dep.name AS department
+FROM appointments a
+JOIN doctors d       ON d.id = a.doctor_id
+JOIN departments dep ON dep.id = d.department_id
+JOIN patients p      ON p.id = a.patient_id
+WHERE a.starts_at >= '2027-01-04+05:30' AND a.starts_at < '2027-01-05+05:30'
+ORDER BY a.starts_at;
+```
+```text out
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+  doctor   | patient | department
+-----------+---------+------------
+ Dr. Menon | Kabir   | Children
+ Dr. Bose  | Leela   | Heart
+(2 rows)
+```
+
+## Three levels of drawing
+
+| | Shows | For whom |
+|---|---|---|
+| **Conceptual** | Things and lines, no columns | The receptionist, the boss |
+| **Logical** | Columns and keys, no product | The team |
+| **Physical** | Types, indexes, partitions of a real database | Whoever builds and runs it |
+
+Start with the first. If you begin with column types, the people who know the work stop listening.
+
+<Note kind="trap" title="Common mistake: one table with a type column for everything">
+"Patients and doctors are both people, so let's make one table `people` with `type`." Then half of the columns are empty in each row, and an appointment can be booked with a patient as the doctor. If two things have different rules, they deserve different tables. A shared table for the common part is possible, and rarely worth it.
+</Note>
+
+## Interview questions
+
+<Check q="What's a weak entity?">
+Something that can't exist or be identified alone. An order line is "line 3 **of order 101**". Its key contains the key of its parent, and it's deleted with it.
+</Check>
+<Check q="How do you model a value that was true at a certain time, like a salary?">
+As its own table: employee, amount, valid from. A column `salary` in `employees` only knows today. See [patterns](/learn/databases/schema-patterns).
+</Check>
+<Check q="You get an existing database with 200 tables and no diagram. What now?">
+Let a tool draw it from the foreign keys, for example DBeaver, SchemaSpy or pgAdmin. If there are no foreign keys, look at column names ending in `_id`, and at the joins in the code.
+</Check>
+
+## Try it yourself
+
+1. "A **member** borrows **books**. The library has several **copies** of each book. A member can reserve a book that's out." Draw it. Does the reservation point to the book or to the copy?
+2. In the hospital, rooms are added: an appointment takes place in a room. Which rule stops two appointments in one room at the same time?

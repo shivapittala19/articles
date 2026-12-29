@@ -491,3 +491,24 @@ html:not([data-cloud]) .only { display: block; font-weight: 600; margin-top: 1em
 .jump ul { list-style: none; margin: 0; padding: 0; columns: 20rem 2; column-gap: 48px; }
 .jump li { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding-block: 6px; break-inside: avoid; }
 .jump li span { color: var(--soft); font-size: 0.875rem; white-space: nowrap; }
+
+/* Big courses: tiles for each group, and a level on each lesson. */
+.jump > p { color: var(--soft); margin: 0 0 16px; max-width: 60ch; }
+.jump .tiles { columns: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 10px; }
+.jump .tiles li { position: relative; align-items: center; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.jump .tiles a { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 550; }
+.jump .tiles a::after { content: ""; position: absolute; inset: 0; border-radius: 10px; }
+.jump .tiles li:hover { border-color: var(--edge); }
+.jump .tiles a .pic { color: inherit; }
+.jump .tiles svg { display: block; width: 26px; height: 26px; fill: none; stroke: var(--soft); stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
+.part .also p { margin: 0; padding: 16px 0 6px; color: var(--soft); max-width: 70ch; }
+.where { display: grid; gap: 2px; margin: 0 0 14px; font-weight: 600; }
+.where a { font-weight: 400; color: var(--soft); }
+.depth::before { content: ""; display: inline-block; width: 0.6em; height: 0.6em; margin-right: 0.45em; border-radius: 50%; background: var(--done); }
+.depth[data-depth="Intermediate"]::before { background: var(--look); }
+.depth[data-depth="Advanced"]::before { background: var(--clash); }
+/* What the database answered, joined to the query above it. */
+.prose > .code:has(> .result) { margin-top: 0; }
+.prose > .code:has(+ .code > .result) > pre { border-radius: 10px 10px 0 0; }
+.prose pre.result { border-top: 0; border-radius: 0 0 10px 10px; background: color-mix(in srgb, var(--ink) 4%, var(--ground, transparent)) !important; font-size: 0.8125rem; line-height: 1.5; }
+.prose pre.result code { color: var(--soft); }

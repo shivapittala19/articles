@@ -28,7 +28,11 @@ const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(
           <a class="btn" data-continue href={t.url}>See all lessons</a>
         </header>
         <ol class="parts">
-          {t.parts.map((p) => {
+          {t.groups.map((g) => {
+            const c = g.parts.flatMap((p) => p.lessons).find((l) => l.entry.data.cover)?.entry.data.cover;
+            return <li><a href={`${t.url}#${g.parts[0].id.replace(/^\d+-/, "")}`}>{c && <Thumb {...c} />}<span class="what"><strong>{g.title}</strong><span>{g.parts.map((p) => p.title).join(", ")}</span></span></a></li>;
+          })}
+          {!t.groups.length && t.parts.map((p) => {
             const c = p.lessons.find((l) => l.entry.data.cover)?.entry.data.cover;
             return <li><a href={p.lessons[0].url}>{c && <Thumb {...c} />}<span class="what"><strong>{p.title}</strong><span>{p.lessons.map((l) => l.title).join(", ")}</span></span></a></li>;
           })}

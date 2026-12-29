@@ -1,0 +1,255 @@
+---
+title: PostgreSQL command reference
+summary: Every important command with its form, an example, what comes back, the usual error and a piece of advice. Made for looking things up.
+level: Beginner
+needs: [postgresql-setup]
+goals: ["Find the right command quickly", "Know what each one locks", "Recognise the error before you search for it"]
+icon: key
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["`\\h COMMAND` in psql shows the exact form for your version.", "DDL can be rolled back in PostgreSQL. Put changes into a transaction.", "What locks: `ALTER TABLE`, `DROP`, `TRUNCATE`, plain `CREATE INDEX`."]
+related: [postgresql-queries, postgresql-setup, postgresql-operations]
+sources: [["PostgreSQL: SQL commands", "https://www.postgresql.org/docs/current/sql-commands.html"], ["PostgreSQL: psql", "https://www.postgresql.org/docs/current/app-psql.html"], ["PostgreSQL: Server applications", "https://www.postgresql.org/docs/current/reference-server.html"]]
+---
+In square brackets: optional. `…` means more of the same.
+
+## Databases and schemas
+
+### CREATE DATABASE
+
+```sql
+CREATE DATABASE name [OWNER role] [TEMPLATE template0] [ENCODING 'UTF8'];
+```
+
+| | |
+|---|---|
+| Does | Creates an empty database, as a copy of `template1` |
+| Example | `CREATE DATABASE shop OWNER shop_owner;` |
+| Returns | `CREATE DATABASE` |
+| Usual error | `source database "template1" is being accessed by other users`: close other sessions there |
+| Advice | Can't run inside a transaction. `DROP DATABASE shop WITH (FORCE)` ends open connections first |
+
+### CREATE SCHEMA
+
+`CREATE SCHEMA [IF NOT EXISTS] name [AUTHORIZATION role];` A folder for tables. Drop it with everything inside: `DROP SCHEMA name CASCADE`.
+
+## Tables
+
+### CREATE TABLE
+
+```sql pg
+CREATE TABLE IF NOT EXISTS coupons (
+  code       text PRIMARY KEY,
+  percent    int  NOT NULL CHECK (percent BETWEEN 1 AND 90),
+  valid_to   date,
+  product_id int  REFERENCES products (id) ON DELETE SET NULL
+);
+```
+```text out
+CREATE TABLE
+```
+
+| | |
+|---|---|
+| Also | `CREATE TEMP TABLE` (only for your session), `CREATE UNLOGGED TABLE` (fast, empty after a crash), `CREATE TABLE x AS SELECT …`, `CREATE TABLE x (LIKE y INCLUDING ALL)` |
+| Usual error | `relation "coupons" already exists` |
+| Advice | `IF NOT EXISTS` checks only the name, not whether the columns are the same |
+
+### ALTER TABLE
+
+```sql pg
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+ALTER TABLE coupons ADD COLUMN note text;
+ALTER TABLE coupons ALTER COLUMN percent SET DEFAULT 10;
+ALTER TABLE coupons RENAME COLUMN valid_to TO valid_until;
+ALTER TABLE coupons ADD CONSTRAINT short_code CHECK (length(code) <= 20) NOT VALID;
+COMMIT;
+ALTER TABLE coupons VALIDATE CONSTRAINT short_code;
+```
+```text out
+BEGIN
+SET
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+ALTER TABLE
+COMMIT
+ALTER TABLE
+```
+
+| Change | On a big table |
+|---|---|
+| Add a column, also with a constant default | Instant |
+| Drop a column | Instant. The space comes back later |
+| `varchar(20)` to `varchar(50)` or `text` | Instant |
+| `int` to `bigint` | **Rewrites everything**, and locks it |
+| `SET NOT NULL` | Reads everything, unless a valid `CHECK (x IS NOT NULL)` exists. Since 18 it can be added `NOT VALID` |
+| Foreign key or check | Add `NOT VALID`, then `VALIDATE` separately. That second step blocks nobody |
+
+Usual error: `canceling statement due to lock timeout`. Good. Try again in a moment.
+
+### DROP and TRUNCATE
+
+```sql pg error
+DROP TABLE products;
+```
+```text out
+ERROR:  cannot drop table products because other objects depend on it
+DETAIL:  constraint order_items_product_id_fkey on table order_items depends on table products
+constraint coupons_product_id_fkey on table coupons depends on table products
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+```
+
+`CASCADE` drops the **constraints and views** that depend on it, not the rows of other tables. `TRUNCATE orders RESTART IDENTITY CASCADE` empties the table **and** all tables that point to it. Try both in a transaction first.
+
+## Rows
+
+| Command | Form | Returns |
+|---|---|---|
+| `INSERT` | `INSERT INTO t (a, b) VALUES (1, 2), (3, 4) [ON CONFLICT …] [RETURNING …];` | `INSERT 0 2` |
+| `UPDATE` | `UPDATE t SET a = 1 [FROM other] WHERE … [RETURNING …];` | `UPDATE n` |
+| `DELETE` | `DELETE FROM t [USING other] WHERE … [RETURNING …];` | `DELETE n` |
+| `MERGE` | `MERGE INTO t USING s ON … WHEN MATCHED THEN … WHEN NOT MATCHED THEN …;` | `MERGE n` |
+| `COPY` | `COPY t FROM STDIN CSV HEADER;` | `COPY n` |
+
+Explained with examples in [writing queries](/learn/databases/postgresql-queries). The usual errors:
+
+| Error | Code | Means |
+|---|---|---|
+| `duplicate key value violates unique constraint` | 23505 | It exists already |
+| `violates foreign key constraint` | 23503 | The parent is missing, or children exist |
+| `null value in column … violates not-null constraint` | 23502 | A value is missing |
+| `violates check constraint` | 23514 | A rule said no |
+| `value too long for type character varying(20)` | 22001 | |
+| `invalid input syntax for type integer: "x"` | 22P02 | Wrong type |
+
+Check for the **code** in your app, not for the text. The text changes with the language.
+
+## SELECT
+
+```sql
+[WITH name AS (…)]
+SELECT [DISTINCT] columns
+FROM table [JOIN …]
+WHERE condition
+GROUP BY … HAVING …
+WINDOW …
+[UNION | INTERSECT | EXCEPT …]
+ORDER BY … LIMIT n OFFSET m
+[FOR UPDATE [SKIP LOCKED]];
+```
+
+| Usual error | Cure |
+|---|---|
+| `column "x" must appear in the GROUP BY clause or be used in an aggregate function` | Add it to `GROUP BY`, or decide which one you want: `max(x)` |
+| `column "total" does not exist` in `WHERE`, though you named it in `SELECT` | `WHERE` runs earlier. Use a subquery |
+| `operator does not exist: text = integer` | Convert one side: `x::int` |
+
+## Functions you'll need
+
+```sql pg
+SELECT initcap('asha rao') AS a, split_part('a@b.in', '@', 2) AS b, regexp_replace('98-45', '\D', '', 'g') AS c,
+       to_char(1234567.5, 'FM9,999,990.00') AS d, format('%s of %s', 3, 7) AS e;
+SELECT date '2027-02-28' + 1 AS next_day, date '2027-01-31' + interval '1 month' AS next_month,
+       age(date '2026-12-29', date '2025-01-14') AS how_long, extract(isodow FROM date '2026-12-29') AS weekday;
+SELECT coalesce(NULL, 'x') AS a, nullif(5, 5) AS b, greatest(1, 7, 3) AS c, 7 / 2 AS d, 7 / 2.0 AS e, 7 % 2 AS f;
+```
+```text out
+    a     |  b   |  c   |      d       |   e
+----------+------+------+--------------+--------
+ Asha Rao | b.in | 9845 | 1,234,567.50 | 3 of 7
+(1 row)
+
+  next_day  |     next_month      |        how_long        | weekday
+------------+---------------------+------------------------+---------
+ 2027-03-01 | 2027-02-28 00:00:00 | 1 year 11 mons 15 days |       2
+(1 row)
+
+ a | b | c | d |         e          | f
+---+---+---+---+--------------------+---
+ x |   | 7 | 3 | 3.5000000000000000 | 1
+(1 row)
+```
+
+`7 / 2` is 3, because both are whole numbers.
+
+## Indexes, views and the rest
+
+| Command | Form |
+|---|---|
+| Index | `CREATE [UNIQUE] INDEX CONCURRENTLY [name] ON t [USING gin] (a, lower(b)) [INCLUDE (c)] [WHERE …];` |
+| Rebuild | `REINDEX (CONCURRENTLY) INDEX name;` |
+| View | `CREATE OR REPLACE VIEW v AS SELECT …;` |
+| Materialized view | `CREATE MATERIALIZED VIEW m AS SELECT …;` and `REFRESH MATERIALIZED VIEW CONCURRENTLY m;` |
+| Function | `CREATE OR REPLACE FUNCTION f(a int) RETURNS int LANGUAGE sql RETURN a + 1;` |
+| Trigger | `CREATE TRIGGER t AFTER INSERT ON x FOR EACH ROW EXECUTE FUNCTION f();` |
+| Extension | `CREATE EXTENSION IF NOT EXISTS pg_trgm;` |
+| Comment | `COMMENT ON COLUMN orders.status IS 'open, paid, shipped or cancelled';` |
+
+## Transactions
+
+`BEGIN [ISOLATION LEVEL SERIALIZABLE]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT a`, `ROLLBACK TO a`. And yes, for structure too:
+
+```sql pg
+BEGIN;
+DROP TABLE order_items;
+SELECT to_regclass('order_items') IS NULL AS gone;
+ROLLBACK;
+SELECT to_regclass('order_items') IS NULL AS gone;
+```
+```text out
+BEGIN
+DROP TABLE
+ gone
+------
+ t
+(1 row)
+
+ROLLBACK
+ gone
+------
+ f
+(1 row)
+```
+
+MySQL and Oracle commit by themselves before and after each `CREATE` or `DROP`. There, this wouldn't work.
+
+## Rights
+
+```sql
+CREATE ROLE name [LOGIN PASSWORD '…'];
+GRANT SELECT, INSERT ON t TO role;
+GRANT USAGE ON SCHEMA s TO role;       -- without this one, the first doesn't help
+REVOKE ALL ON t FROM role;
+REASSIGN OWNED BY old TO new; DROP OWNED BY old; DROP ROLE old;
+```
+
+`role "old" cannot be dropped because some objects depend on it`: run the last line in each database.
+
+## Maintenance and looking around
+
+| Command | Does | Blocks |
+|---|---|---|
+| `VACUUM (ANALYZE) t` | Frees dead rows, renews statistics | Nobody |
+| `REPACK (CONCURRENTLY) t` | Rewrites it compactly. Since 19 | Only a moment |
+| `VACUUM FULL t` | The same, the old way | Everyone |
+| `ANALYZE t` | Statistics only | Nobody |
+| `EXPLAIN (ANALYZE, BUFFERS) …` | Shows and **runs** the query | Like the query |
+| `SHOW x`, `SET x = …`, `SET LOCAL x = …` | Settings, for the session or one transaction | |
+| `ALTER SYSTEM SET x = …` | For the server. Then `SELECT pg_reload_conf()` | |
+| `CHECKPOINT` | Writes all changed pages now | |
+
+## On the command line
+
+| Program | Example |
+|---|---|
+| `psql` | `psql -h host -U shop -d shop -c "SELECT 1"`, or `-f file.sql -v ON_ERROR_STOP=1` |
+| `pg_dump`, `pg_restore` | `pg_dump -Fc shop > shop.dump`, `pg_restore -d new shop.dump` |
+| `pg_basebackup` | [Physical backup](/learn/databases/postgresql-backup) |
+| `createdb`, `dropdb`, `createuser` | Short forms of the SQL |
+| `pg_ctl` | `pg_ctl -D data start`, `stop -m fast`, `reload`, `promote` |
+| `pgbench` | [Measuring](/learn/databases/postgresql-performance) |
+| `pg_upgrade` | [New major version](/learn/databases/postgresql-operations) |
+
+With `-f`, add `ON_ERROR_STOP=1`. Otherwise psql goes on after an error, and half of your script has run.

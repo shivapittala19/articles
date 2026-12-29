@@ -1,0 +1,193 @@
+---
+title: Inside the query planner
+summary: How a database guesses the number of rows, turns guesses into costs, and picks an order for your joins. And how to help when it guesses wrong.
+level: Advanced
+needs: [join-algorithms, b-trees]
+goals: ["Compute a selectivity from statistics by hand", "Explain why join order explodes", "Fix a wrong estimate at its cause"]
+icon: brain
+tested: ["PostgreSQL 19.0"]
+takeaways: ["Plans are chosen by estimated rows. A bad plan is nearly always a bad estimate.", "The planner assumes that columns are independent. When they aren't, tell it with extended statistics.", "Hints treat the symptom. Statistics treat the cause."]
+related: [join-algorithms, postgresql-performance, mysql-performance, system-design/query-optimization]
+sources: [["Selinger et al.: Access path selection (1979)", "https://dl.acm.org/doi/10.1145/582095.582099"], ["PostgreSQL: How the planner uses statistics", "https://www.postgresql.org/docs/current/planner-stats-details.html"], ["PostgreSQL: Extended statistics", "https://www.postgresql.org/docs/current/planner-stats.html#PLANNER-STATS-EXTENDED"], ["PostgreSQL: pg_plan_advice", "https://www.postgresql.org/docs/current/pgplanadvice.html"], ["MySQL: Optimizer hints", "https://dev.mysql.com/doc/refman/9.7/en/optimizer-hints.html"]]
+---
+There are two shops you can walk to. One is nearer, the other has a shorter queue. You don't measure, you estimate and go. The planner does the same: it can't try all ways, so it **guesses** the cost of each.
+
+The idea is from IBM's System R in 1979, and every relational database still works this way.
+
+## Step 1: how many rows?
+
+Now and then the database takes a sample of each table and notes a summary:
+
+```sql pg
+CREATE TABLE orders (id int PRIMARY KEY, status text, city text, state text, total int);
+INSERT INTO orders
+SELECT i,
+       CASE WHEN i % 50 = 0 THEN 'open' ELSE 'done' END,
+       (ARRAY['Bengaluru', 'Mysuru', 'Mumbai', 'Pune'])[1 + i % 4],
+       (ARRAY['Karnataka', 'Karnataka', 'Maharashtra', 'Maharashtra'])[1 + i % 4],
+       i % 1000
+FROM generate_series(1, 400000) i;
+ANALYZE orders;
+
+SELECT attname, n_distinct, most_common_vals, most_common_freqs
+FROM pg_stats WHERE tablename = 'orders' AND attname IN ('status', 'city');
+```
+```text out keep
+CREATE TABLE
+INSERT 0 400000
+ANALYZE
+ attname | n_distinct |        most_common_vals        |             most_common_freqs
+---------+------------+--------------------------------+-------------------------------------------
+ status  |          2 | {done,open}                    | {0.98123336,0.018766666}
+ city    |          4 | {Mysuru,Mumbai,Pune,Bengaluru} | {0.25256667,0.24986666,0.24886666,0.2487}
+(2 rows)
+```
+
+For numbers and dates there's a **histogram** too: limits that divide the values into groups of the same size. From these, the fraction of rows that a condition keeps is computed. It's called **selectivity**:
+
+```python
+def equals(value, common, rows, distinct):
+    """Known common values are looked up. The others share what's left."""
+    if value in common:
+        return rows * common[value]
+    rest = 1 - sum(common.values())
+    return rows * rest / max(1, distinct - len(common))
+
+def below(value, limits, rows):
+    """Limits of a histogram: each step holds the same number of rows."""
+    steps = len(limits) - 1
+    if value <= limits[0]: return 0
+    if value >= limits[-1]: return rows
+    for i in range(steps):
+        a, b = limits[i], limits[i + 1]
+        if value < b:
+            return rows * (i + (value - a) / (b - a)) / steps
+
+print(round(equals("open", {"done": 0.98, "open": 0.02}, 400_000, 2)))   # 8000
+print(below(250, [0, 100, 500, 1000], 400_000))                            # 183333.33
+```
+
+## Step 2: what does it cost?
+
+Rows become pages and processor time, with a price for each: 1 for a page read in order, 4 for a page at a random place, 0.01 for looking at a row. The sum is the `cost` in a plan. It isn't milliseconds. It's only for comparing plans with each other.
+
+```sql pg
+EXPLAIN SELECT * FROM orders WHERE total < 100;
+```
+```text out keep
+                          QUERY PLAN
+--------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..8054.00 rows=39965 width=30)
+   Filter: (total < 100)
+(2 rows)
+```
+
+`random_page_cost = 4` comes from the days of spinning disks. On an SSD, set it to `1.1`. Then the planner uses indexes more readily, which is usually right.
+
+## Step 3: in which order?
+
+For joining tables A, B, C, D you can start anywhere. With 4 tables there are 120 different trees, with 10 more than 17 **billion**. Nobody can try them all. The trick of 1979 is dynamic programming: find the best way for each pair, use those for each group of three, and so on. Never compute the same group twice.
+
+```python
+from itertools import combinations
+from math import factorial
+
+def orders_possible(n):
+    return factorial(2 * n - 2) // factorial(n - 1)
+
+def best_order(sizes, keep):
+    """sizes: rows of each table. keep[{a, b}]: which part of all pairs matches."""
+    best = {frozenset([t]): (0, t) for t in sizes}
+    def rows(group):
+        n = 1
+        for t in group: n *= sizes[t]
+        for a, b in combinations(group, 2): n *= keep.get(frozenset([a, b]), 1)
+        return n
+    for size in range(2, len(sizes) + 1):
+        for group in map(frozenset, combinations(sizes, size)):
+            best[group] = min(
+                ((best[left][0] + best[group - left][0] + rows(group), (best[left][1], best[group - left][1]))
+                for k in range(1, size) for left in map(frozenset, combinations(sorted(group), k))),
+                key=lambda plan: plan[0])
+    return best[frozenset(sizes)]
+
+sizes = {"customers": 100, "orders": 10_000, "items": 50_000}
+keep = {frozenset(["customers", "orders"]): 1 / 10_000, frozenset(["orders", "items"]): 1 / 10_000}
+cost, tree = best_order(sizes, keep)
+print(cost, tree)       # 600.0: customers with orders first, items last
+```
+
+Starting with the hundred customers leaves 100 orders, and then 500 items. Starting with orders and items makes 50,000 rows first.
+
+From about 12 tables on, databases stop searching completely. PostgreSQL switches to a genetic algorithm, MySQL prunes. If you have a query with 15 joins, the order in which you write them may matter after all.
+
+## When the guess is wrong
+
+The planner assumes that conditions are **independent**. Half of the orders are from Karnataka, a quarter from Bengaluru. So both together: an eighth? No. Whoever is in Bengaluru is in Karnataka.
+
+```sql pg
+EXPLAIN SELECT * FROM orders WHERE city = 'Bengaluru' AND state = 'Karnataka';
+
+CREATE STATISTICS orders_place (dependencies, ndistinct, mcv) ON city, state FROM orders;
+ANALYZE orders;
+
+EXPLAIN SELECT * FROM orders WHERE city = 'Bengaluru' AND state = 'Karnataka';
+```
+```text out keep
+                               QUERY PLAN
+------------------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..9054.00 rows=49866 width=30)
+   Filter: ((city = 'Bengaluru'::text) AND (state = 'Karnataka'::text))
+(2 rows)
+
+CREATE STATISTICS
+ANALYZE
+                               QUERY PLAN
+------------------------------------------------------------------------
+ Seq Scan on orders  (cost=0.00..9054.00 rows=101587 width=31)
+   Filter: ((city = 'Bengaluru'::text) AND (state = 'Karnataka'::text))
+(2 rows)
+```
+
+First about 50,000 rows, afterwards 100,000, which is the truth. A factor of two is harmless. With four such conditions it becomes a factor of a hundred, and then the planner takes a [nested loop](/learn/databases/join-algorithms) it shouldn't.
+
+| Why the estimate is off | What helps |
+|---|---|
+| Statistics are old | `ANALYZE`, or let autovacuum do it more often |
+| Columns depend on each other | `CREATE STATISTICS` |
+| Very uneven values | `ALTER TABLE … ALTER COLUMN … SET STATISTICS 1000` |
+| A function around the column | An index on the expression. It also collects statistics |
+| The value is unknown while planning | See below |
+
+## One plan for all values?
+
+A prepared statement `WHERE status = $1` can be planned with the value (exact, but again each time) or without it (once, but a compromise). For `open`, 2% of the rows, an index is right. For `done` it isn't.
+
+PostgreSQL plans the first five calls with the value. Then it keeps the general plan if that one doesn't look more expensive. SQL Server keeps the plan of whoever came **first**, which is known as parameter sniffing. Newer versions of both have remedies. If one query is sometimes quick and sometimes slow with the same text, think of this.
+
+## Forcing a plan
+
+Oracle, MySQL and SQL Server know **hints**: comments in the query that say "use this index". PostgreSQL refused them for decades. Version 19 brought `pg_plan_advice`, an extension that can describe a plan and hold on to it.
+
+Use them as a bandage at night. A hint is right for the data of today, and nobody remembers it in two years when the data is different.
+
+<Note kind="trap" title="Common mistake: tuning on the laptop">
+With 500 rows, every plan is a sequential scan, and every query is quick. The planner decides by the size of the tables. Test with data of the real size, or at least restore the real statistics. `pg_dump --statistics-only` does exactly that since PostgreSQL 18.
+</Note>
+
+## Interview questions
+
+<Check q="The planner reads the whole table although there's an index. Is it broken?">
+Probably not. If the condition keeps a large part of the table, reading all of it in order is cheaper than jumping around. Check estimated against actual rows first. If the estimate is right, compare the costs with `random_page_cost`.
+</Check>
+<Check q="What does 'cost=8.45' mean?">
+The estimated effort in units where reading one page in order is 1. It allows comparing plans of the same query. It isn't a time.
+</Check>
+<Check q="How does the planner handle a WHERE on two columns?">
+It multiplies the selectivities, as if the columns had nothing to do with each other. That's wrong for city and state, or for brand and model. Extended statistics repair it.
+</Check>
+
+## Try it yourself
+
+1. What does `best_order` say if `customers` has a million rows and `items` only ten?
+2. In your own database, find the plan line with the biggest gap between `rows=` estimated and actual. What does the planner not know?

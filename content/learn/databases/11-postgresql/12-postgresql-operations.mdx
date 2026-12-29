@@ -1,0 +1,167 @@
+---
+title: Running PostgreSQL day by day
+summary: "What to watch, what to do every week, how to upgrade, and twelve problems with their first three steps."
+level: Intermediate
+needs: [postgresql-transactions, postgresql-performance]
+goals: ["Set up the eight alarms that matter", "Upgrade to a new major version safely", "Find the cause of the usual outages quickly"]
+icon: bell
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["Watch: connections, oldest transaction, replication lag, disk, dead rows, slow queries, failed archives, age.", "Minor versions: install within weeks. Major versions: test, then `pg_upgrade`.", "In an outage look first at `pg_stat_activity` and at the disk."]
+related: [postgresql-performance, postgresql-backup, postgresql-replication, locks-and-deadlocks, system-design/observability]
+sources: [["PostgreSQL: Monitoring database activity", "https://www.postgresql.org/docs/current/monitoring.html"], ["PostgreSQL: Upgrading a cluster", "https://www.postgresql.org/docs/current/upgrading.html"], ["PostgreSQL: pg_upgrade", "https://www.postgresql.org/docs/current/pgupgrade.html"], ["postgres_exporter", "https://github.com/prometheus-community/postgres_exporter"]]
+---
+A PostgreSQL server that's set up well needs little care. But that little can't be skipped.
+
+## Eight things to watch
+
+| What | Where | Alarm when |
+|---|---|---|
+| Is it answering? | `pg_isready`, and a real query | Twice no |
+| Connections | `pg_stat_activity` against `max_connections` | Above 80% |
+| Oldest open transaction | `xact_start` | Older than 15 minutes |
+| Replication lag | `pg_stat_replication` | Above 30 seconds |
+| Slots nobody reads | `pg_replication_slots` | Any that's inactive for an hour |
+| Free disk | The system | Below 20% |
+| Failed archiving | `pg_stat_archiver` | One failure in the last 10 minutes |
+| Transaction age | `age(datfrozenxid)` | Above 500 million |
+
+All of it in one query for a quick look:
+
+```sql pg
+SELECT
+  (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')      AS connections,
+  current_setting('max_connections')                                               AS allowed,
+  (SELECT coalesce(max(now() - xact_start), '0') < interval '15 min'
+     FROM pg_stat_activity WHERE state <> 'idle')                                  AS transactions_ok,
+  (SELECT count(*) FROM pg_replication_slots WHERE NOT active)                     AS dead_slots,
+  (SELECT failed_count FROM pg_stat_archiver)                                      AS archive_failures,
+  (SELECT max(age(datfrozenxid)) < 500000000 FROM pg_database)                     AS age_ok;
+```
+```text out keep
+ connections | allowed | transactions_ok | dead_slots | archive_failures | age_ok
+-------------+---------+-----------------+------------+------------------+--------
+           1 | 100     | t               |          0 |                0 | t
+(1 row)
+```
+
+For graphs: `postgres_exporter` with [Prometheus and Grafana](/learn/cloud/observability). Give it a role with `pg_monitor`, not a superuser. For reading the logs, pgBadger makes a good report.
+
+## Where's the space?
+
+```sql pg
+CREATE TABLE a (id int PRIMARY KEY, body text);
+INSERT INTO a SELECT i, repeat(md5(i::text), 4) FROM generate_series(1, 100000) i;
+CREATE INDEX a_body ON a (body);
+
+SELECT relname,
+       pg_size_pretty(pg_table_size(oid))          AS table_size,
+       pg_size_pretty(pg_indexes_size(oid))        AS indexes,
+       pg_size_pretty(pg_total_relation_size(oid)) AS total
+FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace
+ORDER BY pg_total_relation_size(oid) DESC LIMIT 10;
+```
+```text out
+CREATE TABLE
+INSERT 0 100000
+CREATE INDEX
+ relname | table_size | indexes | total
+---------+------------+---------+-------
+ a       | 16 MB      | 19 MB   | 35 MB
+(1 row)
+```
+
+If the indexes are larger than the table, as here, check whether [all of them are needed](/learn/databases/postgresql-indexes).
+
+## The calendar
+
+| How often | What |
+|---|---|
+| By itself | Vacuum and analyze, if you [let it](/learn/databases/postgresql-transactions) |
+| Daily | Backup finished? Look at new errors in the log |
+| Weekly | Top ten queries, largest tables, unused indexes |
+| Monthly | Restore a backup as a test. Create partitions ahead |
+| Quarterly | Install the minor version. Practise a failover |
+| Yearly | Plan the major version |
+
+Jobs inside the database run with the extension pg_cron: `SELECT cron.schedule('0 3 * * *', 'CALL clean_visits(10000)')`.
+
+## Upgrades
+
+**Minor**, 19.1 to 19.2: bug fixes and security only. Install the package, restart, done. Standby first, then switch over. Read the notes, since now and then an index must be rebuilt.
+
+**Major**, 18 to 19: the files on disk differ. Three ways:
+
+| Way | Downtime | Effort |
+|---|---|---|
+| Dump and restore | Hours for large ones | Small |
+| `pg_upgrade --link` or `--swap` | Minutes | Medium |
+| [Logical replication](/learn/databases/postgresql-replication) to a new server | Seconds | Large |
+
+```bash
+# both versions installed, both servers stopped
+/usr/lib/postgresql/19/bin/pg_upgrade \
+  -b /usr/lib/postgresql/18/bin -B /usr/lib/postgresql/19/bin \
+  -d /var/lib/postgresql/18/main -D /var/lib/postgresql/19/main \
+  --link --check          # first only check, then without --check
+```
+
+Since version 18 the planner's statistics are taken along, so the first hour isn't slow any more. Still run `vacuumdb --analyze-in-stages --missing-stats-only`. After `--link`, there's **no way back** once the new server has started. Practise on a copy, and have a backup.
+
+What to read before going to 19: the default for large values is LZ4, JIT is off, RADIUS login is gone, `standard_conforming_strings` can't be switched off, and logins with MD5 passwords give a warning.
+
+## Twelve problems
+
+**It doesn't start.** Read the end of the log. Usually it's a typing error in the settings, a full disk, or a port in use.
+
+**The disk is full.** Look at `pg_wal` first. If it's large: a dead slot, or failing archiving. Fix that cause and the log shrinks by itself. **Never delete files in `pg_wal`.** To get air quickly, enlarge the disk.
+
+**Too many clients.** `SELECT usename, state, count(*) FROM pg_stat_activity GROUP BY 1, 2`. If most are `idle`, you need a pool. If most are `idle in transaction`, the app forgets to finish.
+
+**Everything hangs, and the processor is idle.** Locks. [Find the one at the front](/learn/databases/locks-and-deadlocks).
+
+**The processor is at 100%.** What's `active`? The most expensive query, then its plan.
+
+**One query suddenly slow.** Plan changed? `ANALYZE` the table and compare estimated with real rows.
+
+**All queries slow since the restart.** The memory is empty. It gets better in minutes. `pg_prewarm` helps.
+
+**A replica falls behind.** One long query on it blocks the replay, or its disk is slower than the primary's.
+
+**`could not resize shared memory segment`** in Docker: `/dev/shm` has only 64 MB. Start with `--shm-size=1g`.
+
+**`cache lookup failed`, `invalid page in block`.** Damage. Stop. Copy the whole folder before you try anything, then restore from a backup.
+
+**`out of shared memory … max_locks_per_transaction`.** One transaction touches thousands of tables or partitions. Raise the setting (its default doubled to 128 in version 19), or touch fewer.
+
+**`deadlock detected`, now and then.** Let the app try again. Often? Lock in a [fixed order](/learn/databases/locks-and-deadlocks).
+
+To end something:
+
+```sql
+SELECT pg_cancel_backend(4711);       -- stops the query, politely
+SELECT pg_terminate_backend(4711);    -- ends the connection
+```
+
+Never use `kill -9` on a PostgreSQL process. The whole server then restarts itself to be safe, and throws everybody out.
+
+<Note kind="trap" title="Common mistake: an alarm for everything">
+An alarm at 70% processor load wakes you every night, and it means nothing. After two weeks you ignore them all. Wake people only for what **users** feel or what will stop the server within hours. The rest goes on a board for the morning.
+</Note>
+
+## Interview questions
+
+<Check q="The disk of the primary is at 97% and rising. What do you do, in order?">
+Find out what grows. If it's `pg_wal`: drop the dead slot or repair the archiving. If it's temporary files: end the query that makes them. If it's tables: enlarge the disk now, clean up later. A `DELETE` doesn't free any space on the disk, and writes even more log.
+</Check>
+<Check q="How do you add a NOT NULL column with a default to a table with a billion rows?">
+Since version 11 a constant default is stored only in the catalogue, so `ADD COLUMN … NOT NULL DEFAULT 0` is instant. It still needs a short exclusive lock. Set `lock_timeout` and repeat if it's busy.
+</Check>
+<Check q="Which log settings do you turn on from the first day?">
+Slow queries, lock waits (on by default since 19), checkpoints, connections, temporary files, and a prefix with time, process, user, database and application.
+</Check>
+
+## Try it yourself
+
+1. Put the overview query into a small script that sends you a message when something is wrong.
+2. Practise: fill a test server's disk with a dead replication slot, and get it running again.

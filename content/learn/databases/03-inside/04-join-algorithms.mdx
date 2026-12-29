@@ -1,0 +1,210 @@
+---
+title: How databases join
+summary: Nested loops, hash joins and merge joins, written in a few lines each, measured on a million rows, and how to see which one you got.
+level: Advanced
+needs: [how-a-query-runs, hashing]
+goals: ["Explain three ways to join two tables", "Predict which one the planner takes", "Recognise a nested loop that went wrong"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+takeaways: ["Few rows on one side and an index on the other: nested loop.", "Many rows on both sides: hash join. It needs memory for the smaller side.", "Both sides already sorted: merge join.", "The classic disaster is a nested loop chosen because the planner expected 1 row and got 100,000."]
+related: [query-planner, hashing, postgresql-performance]
+sources: [["PostgreSQL: Planner and optimizer", "https://www.postgresql.org/docs/current/planner-optimizer.html"], ["MySQL: Hash join optimization", "https://dev.mysql.com/doc/refman/9.7/en/hash-joins.html"], ["SQL Server: Joins", "https://learn.microsoft.com/en-us/sql/relational-databases/performance/joins"]]
+---
+You write `JOIN`. You never write **how**. There are three ways, and between the best and the worst for your data there can be a factor of a thousand.
+
+The task: customers on one side, orders on the other, put matching rows together.
+
+## Three ways in Python
+
+```python
+def nested_loop(left, right):
+    """For each row on the left, look through all on the right."""
+    steps, out = 0, []
+    for a in left:
+        for b in right:
+            steps += 1
+            if a[0] == b[0]:
+                out.append((a[0], a[1], b[1]))
+    return out, steps
+
+def nested_loop_index(left, index):
+    """The same, but with an index on the right. One lookup for each left row."""
+    out = [(k, v, w) for k, v in left for w in index.get(k, [])]
+    return out, len(left)
+
+def hash_join(small, big):
+    """Put the small side into a hash table. Go through the big side once."""
+    table = {}
+    for k, v in small:
+        table.setdefault(k, []).append(v)
+    out = [(k, v, w) for k, w in big for v in table.get(k, [])]
+    return out, len(small) + len(big)
+
+def merge_join(left, right):
+    """Sort both, then walk along them side by side, like closing a zip."""
+    left, right, out = sorted(left), sorted(right), []
+    i = j = steps = 0
+    while i < len(left) and j < len(right):
+        steps += 1
+        if left[i][0] < right[j][0]:
+            i += 1
+        elif left[i][0] > right[j][0]:
+            j += 1
+        else:
+            k, start = left[i][0], j
+            while i < len(left) and left[i][0] == k:
+                j = start
+                while j < len(right) and right[j][0] == k:
+                    out.append((k, left[i][1], right[j][1]))
+                    j += 1
+                i += 1
+    return out, steps
+```
+
+| | Work for m and n rows | Needs | Best when |
+|---|---|---|---|
+| Nested loop | m × n | Nothing | One side is tiny |
+| Nested loop with index | m lookups | An index on the inner side | m is small |
+| Hash join | m + n | Memory for the smaller side, and `=` in the condition | Both are big |
+| Merge join | m + n, plus sorting | Sorted input | Both come sorted from an index, or the result must be sorted anyway |
+
+## Watch the planner choose
+
+```sql pg
+CREATE TABLE customers (id int PRIMARY KEY, city text);
+CREATE TABLE orders (id int PRIMARY KEY, customer_id int, total numeric(10,2));
+INSERT INTO customers SELECT i, 'City ' || i % 100 FROM generate_series(1, 50000) i;
+INSERT INTO orders SELECT i, 1 + (i::bigint * 7919) % 50000, i % 1000 FROM generate_series(1, 1000000) i;
+CREATE INDEX ON orders (customer_id);
+VACUUM ANALYZE;
+SET max_parallel_workers_per_gather = 0;
+```
+
+**One customer.** Few rows outside, an index inside: a nested loop.
+
+```sql pg
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT * FROM customers c JOIN orders o ON o.customer_id = c.id WHERE c.id = 4711;
+```
+```text out keep
+                                     QUERY PLAN
+-------------------------------------------------------------------------------------
+ Nested Loop (actual rows=20.00 loops=1)
+   ->  Index Scan using customers_pkey on customers c (actual rows=1.00 loops=1)
+         Index Cond: (id = 4711)
+         Index Searches: 1
+   ->  Bitmap Heap Scan on orders o (actual rows=20.00 loops=1)
+         Recheck Cond: (customer_id = 4711)
+         Heap Blocks: exact=20
+         ->  Bitmap Index Scan on orders_customer_id_idx (actual rows=20.00 loops=1)
+               Index Cond: (customer_id = 4711)
+               Index Searches: 1
+ Planning Time: 0.155 ms
+ Execution Time: 0.084 ms
+(12 rows)
+```
+
+**All of them.** Now 50,000 index lookups would be silly. A hash table of the customers, and one walk through the orders:
+
+```sql pg
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT c.city, sum(o.total) FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.city;
+```
+```text out keep
+                                QUERY PLAN
+--------------------------------------------------------------------------
+ HashAggregate (actual rows=100.00 loops=1)
+   Group Key: c.city
+   Batches: 1  Memory Usage: 88kB
+   ->  Hash Join (actual rows=1000000.00 loops=1)
+         Hash Cond: (o.customer_id = c.id)
+         ->  Seq Scan on orders o (actual rows=1000000.00 loops=1)
+         ->  Hash (actual rows=50000.00 loops=1)
+               Buckets: 65536  Batches: 1  Memory Usage: 2661kB
+               ->  Seq Scan on customers c (actual rows=50000.00 loops=1)
+ Planning Time: 0.176 ms
+ Execution Time: 224.497 ms
+(11 rows)
+```
+
+`Batches: 1` is good: the table fit into `work_mem`. More than one means that it was split and written to disk.
+
+**Forced to use the wrong one.** This is what a bad choice costs:
+
+```sql pg
+SET enable_hashjoin = off; SET enable_mergejoin = off; SET enable_memoize = off;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT c.city, sum(o.total) FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.city;
+RESET ALL;
+```
+```text out keep
+SET
+SET
+SET
+                                               QUERY PLAN
+--------------------------------------------------------------------------------------------------------
+ Finalize HashAggregate (actual rows=100.00 loops=1)
+   Group Key: c.city
+   Batches: 1  Memory Usage: 1816kB
+   ->  Nested Loop (actual rows=50000.00 loops=1)
+         ->  Partial GroupAggregate (actual rows=50000.00 loops=1)
+               Group Key: o.customer_id
+               ->  Index Scan using orders_customer_id_idx on orders o (actual rows=1000000.00 loops=1)
+                     Index Searches: 1
+         ->  Index Scan using customers_pkey on customers c (actual rows=1.00 loops=50000)
+               Index Cond: (id = o.customer_id)
+               Index Searches: 50000
+ Planning Time: 0.149 ms
+ Execution Time: 597.535 ms
+(13 rows)
+
+RESET
+```
+
+Nearly three times as long, although the planner found a way to soften it. It added up the orders of each customer **before** joining (`Partial GroupAggregate`, new in PostgreSQL 19), so it needed only 50,000 lookups and not a million. And everything was in memory. With a disk involved, the gap becomes much larger.
+
+Never leave such a setting off on a real server. It's a tool for finding out **why** the planner decided as it did.
+
+## The disaster with one row
+
+A nested loop is wonderful for one row and terrible for many. The planner decides with an **estimate**. If it expects 1 row and gets 100,000, it runs 100,000 lookups. Look for this in a plan:
+
+```text
+Nested Loop  (cost=… rows=1 …) (actual … rows=98213 …)
+```
+
+`rows=1` expected, 98,213 came. The cure is almost never "forbid nested loops", but [better statistics](/learn/databases/query-planner).
+
+## Not everything is a pair
+
+- **Semi join**: `WHERE EXISTS (…)` or `IN (…)`. Stops at the first match and never doubles rows. Better than a join followed by `DISTINCT`.
+- **Anti join**: `WHERE NOT EXISTS (…)`. Customers without orders.
+- **Conditions with `<` or `BETWEEN`** can't use a hash. What remains is a nested loop or, in some databases, special range joins.
+
+| | Nested loop | Hash | Merge |
+|---|---|---|---|
+| PostgreSQL, Oracle, SQL Server | Yes | Yes | Yes |
+| MySQL | Yes | Since 8.0.18 | No |
+| MariaDB | Yes | A form of it, if you raise `join_cache_level` | No |
+| SQLite | Yes | No. It may build a temporary index | No |
+
+<Note kind="trap" title="Common mistake: NOT IN with a NULL">
+`WHERE id NOT IN (SELECT customer_id FROM orders)` returns **nothing at all** as soon as one `customer_id` is NULL, since "is it different from unknown?" is unknown. Write `NOT EXISTS`. It's correct, and the planner can turn it into an anti join.
+</Note>
+
+## Interview questions
+
+<Check q="Which join needs no equality in the condition?">
+The nested loop. It can test any condition. Hash joins need `=`. Merge joins need something that can be ordered.
+</Check>
+<Check q="Why does the hash join put the smaller table into memory?">
+The table must fit. If it doesn't, both sides are split into parts on disk and joined part by part. So the smaller side is the cheaper one to keep.
+</Check>
+<Check q="A report was quick for months and takes an hour today. The plan shows a nested loop. What happened?">
+Probably the estimate is off: new data that the statistics don't know, such as today's date, for which they expect one row. Run `ANALYZE`, compare estimated and actual rows, and think about when statistics are collected.
+</Check>
+
+## Try it yourself
+
+1. Count `steps` for 1,000 customers and 10,000 orders with each function. From which size does the loop hurt?
+2. Set `work_mem = '64kB'` and repeat the big join. What happens to `Batches`, and to the time?

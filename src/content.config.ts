@@ -34,6 +34,13 @@ const learn = defineCollection({
     icon: z.string().optional(),
     /** When limits, prices and names were last checked. Shown on the page. */
     checked: z.coerce.date().optional(),
+    level: z.enum(["Beginner", "Intermediate", "Advanced"]).optional(),
+    /** The versions every example on the page was run on. */
+    tested: z.array(z.string()).default([]),
+    /** For products I can't run here. Shown on the page, so nobody takes the examples for tested ones. */
+    untested: z.string().optional(),
+    /** Sample data the page starts from: a file in public/data, without .sql. */
+    data: z.string().optional(),
   }),
 });
 
@@ -43,7 +50,15 @@ const tracks = defineCollection({
     title: z.string(),
     summary: z.string(),
     order: z.number().default(99),
-    parts: z.record(z.string(), z.object({ title: z.string(), summary: z.string() })).default({}),
+    parts: z.record(z.string(), z.object({
+      title: z.string(),
+      summary: z.string(),
+      icon: z.string().optional(),
+      /** Lessons of other courses that belong to this part: another-track/slug. */
+      see: z.array(z.string()).default([]),
+    })).default({}),
+    /** For big courses: parts that belong together, such as all relational databases. */
+    groups: z.array(z.object({ title: z.string(), summary: z.string(), parts: z.array(z.string()) })).default([]),
   }),
 });
 

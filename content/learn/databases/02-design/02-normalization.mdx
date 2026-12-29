@@ -1,0 +1,193 @@
+---
+title: Normalization
+summary: Every fact in one place. First to third normal form and beyond, step by step on one messy table, with a program that finds the keys for you.
+level: Intermediate
+needs: [tables-and-keys, relationships]
+goals: ["Spot the three anomalies in a bad table", "Bring a table to third normal form and say why each step was needed", "Know what BCNF, 4NF and 5NF add"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+takeaways: ["The key, the whole key, and nothing but the key.", "If you must change one fact in several rows, it's in the wrong table.", "Third normal form is the right starting point for nearly every app."]
+related: [denormalization, er-diagrams, system-design/data-modelling]
+sources: [["Codd: Further normalization of the data base relational model (1971)", "https://forum.thethirdmanifesto.com/wp-content/uploads/asgarosforum/987737/00-efc-further-normalization.pdf"], ["Kent: A simple guide to five normal forms", "https://www.bkent.net/Doc/simple5.htm"], ["Microsoft: Database normalization description", "https://learn.microsoft.com/en-us/troubleshoot/microsoft-365-apps/access/database-normalization-description"]]
+---
+Here's how the shop's orders looked in the spreadsheet:
+
+| order | date | customer | phone | city | state | products |
+|---|---|---|---|---|---|---|
+| 101 | 3 Sep | Asha | 98450, 98451 | Bengaluru | Karnataka | coffee x2, tumbler x4 |
+| 102 | 17 Sep | Ravi | 90000 | Hyderabad | Telangana | cooker x1 |
+| 103 | 5 Oct | Asha | 98450, 98451 | Bengaluru | Karnataka | tea x3 |
+
+It looks practical. Now try to use it:
+
+- **Update anomaly.** Asha moves. You change row 101 and forget 103. Now she lives in two cities.
+- **Insert anomaly.** A new customer registers and hasn't ordered yet. There's no row to put her in.
+- **Delete anomaly.** Order 102 is cancelled and removed. Ravi's phone number is gone too.
+
+All three have the same cause: **one table talks about several things.** Normalization is the way of taking it apart.
+
+## The idea behind it: what decides what?
+
+Write `city → state`: if you know the city, you know the state. (Assume that for now.) This is called a **functional dependency**. Every step below asks the same question: *what does this column really depend on?*
+
+## First normal form: one value in each cell
+
+`98450, 98451` and `coffee x2, tumbler x4` are lists. You can't search, count or check them. So: one value per cell, one row per line.
+
+| order | product | quantity | date | customer | city | state |
+|---|---|---|---|---|---|---|
+| 101 | coffee | 2 | 3 Sep | Asha | Bengaluru | Karnataka |
+| 101 | tumbler | 4 | 3 Sep | Asha | Bengaluru | Karnataka |
+| 103 | tea | 3 | 5 Oct | Asha | Bengaluru | Karnataka |
+
+(The phone numbers go into their own table.) The key is now `(order, product)`. There's **more** repetition than before. That's fine, we aren't finished.
+
+## Second normal form: the whole key
+
+`quantity` depends on order **and** product. But `date` and `customer` depend on the order alone, on half of the key. That's why they repeat. Move them out:
+
+- `orders(order, date, customer, city, state)`
+- `order_items(order, product, quantity)`
+
+This only matters for keys with several columns. With a single-column key you're through automatically.
+
+## Third normal form: nothing but the key
+
+In `orders`, the city depends on the customer, not on the order. And the state depends on the city. These are chains: order → customer → city → state. Cut them:
+
+- `orders(order, date, customer)`
+- `customers(customer, name, city)`
+- `cities(city, state)`
+
+There's an old line for these three steps, a play on the oath in court: each column depends on **the key, the whole key, and nothing but the key**.
+
+```mermaid Every fact now has one home.
+flowchart TD
+  O[orders: date, customer] --> C[customers: name, city]
+  C --> S[cities: state]
+  I[order_items: quantity] --> O
+  I --> P[products: name, price]
+  F[customer_phones: phone] --> C
+```
+
+The three problems are gone. Asha's city is changed in one row, a new customer needs no order, and deleting an order leaves the customer alone.
+
+## Let a program find the keys
+
+With seven columns you can see the dependencies. With thirty you can't. The computation is small. Start with some columns, and keep adding what they decide:
+
+```python
+from itertools import combinations
+
+def closure(columns, rules):
+    """Everything you know, once you know these columns."""
+    known = set(columns)
+    changed = True
+    while changed:
+        changed = False
+        for left, right in rules:
+            if set(left) <= known and not set(right) <= known:
+                known |= set(right)
+                changed = True
+    return known
+
+def candidate_keys(columns, rules):
+    """The smallest sets that decide everything."""
+    keys = []
+    for size in range(1, len(columns) + 1):
+        for group in combinations(sorted(columns), size):
+            if any(set(k) <= set(group) for k in keys):
+                continue                                # contains a smaller key already
+            if closure(group, rules) == set(columns):
+                keys.append(group)
+    return keys
+
+def problems(columns, rules):
+    """Rules that break BCNF: something decides a column without being a key."""
+    return [(left, right) for left, right in rules
+            if not set(right) <= set(left) and closure(left, rules) != set(columns)]
+
+columns = ["order", "product", "quantity", "date", "customer", "city", "state"]
+rules = [
+    (["order", "product"], ["quantity"]),
+    (["order"], ["date", "customer"]),
+    (["customer"], ["city"]),
+    (["city"], ["state"]),
+]
+print(candidate_keys(columns, rules))     # [('order', 'product')]
+print(problems(columns, rules)[0])        # (['order'], ['date', 'customer'])
+```
+
+Each rule in `problems` tells you which table to split off: the left side becomes its key, the right side its columns.
+
+## The forms after the third
+
+You'll meet them in exams more often than at work. In one line each:
+
+| Form | Forbids | Example |
+|---|---|---|
+| **BCNF** | Anything that decides a column without being a key, also when that column is part of a key | Each teacher teaches one subject, and a student has one teacher per subject. In `(student, subject, teacher)`, the teacher decides the subject |
+| **4NF** | Two independent lists in one table | A person's languages **and** hobbies in one table: 3 languages and 4 hobbies make 12 rows |
+| **5NF** | A table that could be rebuilt from three smaller ones | Rare: supplier, part and project, where each pair is a fact of its own |
+| **6NF** | More than one non-key column | Used for data with history, where each fact changes at its own time |
+
+A table in 3NF is nearly always in BCNF as well.
+
+## In SQL
+
+```sql pg
+CREATE TABLE cities    (name text PRIMARY KEY, state text NOT NULL);
+CREATE TABLE customers (id int PRIMARY KEY, name text NOT NULL, city text REFERENCES cities);
+CREATE TABLE orders    (id int PRIMARY KEY, customer_id int NOT NULL REFERENCES customers, ordered_on date NOT NULL);
+
+INSERT INTO cities VALUES ('Bengaluru', 'Karnataka'), ('Mysuru', 'Karnataka');
+INSERT INTO customers VALUES (1, 'Asha', 'Bengaluru');
+INSERT INTO orders VALUES (101, 1, '2026-09-03'), (103, 1, '2026-10-05');
+
+UPDATE customers SET city = 'Mysuru' WHERE id = 1;
+
+SELECT o.id, c.name, c.city, s.state
+FROM orders o JOIN customers c ON c.id = o.customer_id JOIN cities s ON s.name = c.city
+ORDER BY o.id;
+```
+```text out
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2
+INSERT 0 1
+INSERT 0 2
+UPDATE 1
+ id  | name |  city  |   state
+-----+------+--------+-----------
+ 101 | Asha | Mysuru | Karnataka
+ 103 | Asha | Mysuru | Karnataka
+(2 rows)
+```
+
+One row changed, and every order shows the new city.
+
+And that's a good moment to stop and think. Should last year's **delivery** show the new address? No. "Where Asha lives" and "where order 101 was sent" are two facts. If the second matters, copy it into the order. That isn't breaking the rules. It's noticing that they're different facts.
+
+<Note kind="trap" title="Common mistake: going on for ever">
+Do you need a table `cities`, if you only print the state on a letter twice a year? A table for genders, one for the days of the week? Every split costs a join and a decision. Split where facts **change**, or where they'd contradict each other. Not to win a prize.
+</Note>
+
+<Trade gain={["Each fact changes in one place", "Small rows, more of them in a page", "New questions work without rebuilding"]} cost={["More joins", "More tables to understand", "Reports need [prepared numbers](/learn/databases/denormalization) at some point"]} />
+
+## Interview questions
+
+<Check q="Explain 1NF, 2NF and 3NF in one sentence each.">
+1NF: one value in each cell, and a key. 2NF: nothing depends on only a part of a composite key. 3NF: nothing depends on another column that isn't a key.
+</Check>
+<Check q="A table has a single-column primary key. Can it break 2NF?">
+Not because of that key, since it has no parts. It can still break 3NF. And check for another candidate key with several columns.
+</Check>
+<Check q="Is a JSON column against the first normal form?">
+By the strict definition, yes, if you look inside it. If the database treats it as one value, such as the settings of a user that are always read as a whole, it's fine. If you search and join by its contents, those contents want to be columns.
+</Check>
+
+## Try it yourself
+
+1. Normalize: `student, course, teacher, teacher_room, grade`. A course has one teacher, a teacher has one room. Check your answer with `problems`.
+2. Use `candidate_keys` on `a, b, c` with `a → b`, `b → c`, `c → a`. Why are there three?

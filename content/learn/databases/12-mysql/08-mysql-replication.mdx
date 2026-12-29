@@ -1,0 +1,167 @@
+---
+title: MySQL replication and high availability
+summary: Two servers with GTIDs, tried out step by step. Then semi-sync, InnoDB Cluster with automatic failover, reading from replicas, and growing further.
+level: Advanced
+needs: [mysql-innodb, write-ahead-log]
+goals: ["Set up a replica with GTIDs", "Say what you can lose with each kind", "Describe InnoDB Cluster and its three parts"]
+icon: server
+tested: ["MySQL 9.7.4"]
+checked: 2026-12-29
+takeaways: ["The binary log carries row changes. Each transaction has a global number, the GTID.", "Asynchronous by default. Semi-synchronous waits until one replica has it. A group agrees by majority.", "Make replicas `super_read_only`, or someone will write there."]
+related: [mysql-backup, mysql-operations, postgresql-replication, system-design/replication, system-design/sharding]
+sources: [["MySQL: Replication", "https://dev.mysql.com/doc/refman/9.7/en/replication.html"], ["MySQL: Group Replication", "https://dev.mysql.com/doc/refman/9.7/en/group-replication.html"], ["MySQL: InnoDB Cluster", "https://dev.mysql.com/doc/mysql-shell/9.7/en/mysql-innodb-cluster.html"], ["Vitess", "https://vitess.io/docs/"]]
+---
+```mermaid The source writes its binary log. The replica copies and repeats it.
+flowchart TD
+  A[App] -->|writes| S[(Source)]
+  S -->|binary log| I[Receiver thread]
+  I --> R[Relay log]
+  R --> W[Several applier threads]
+  W --> T[(Replica)]
+  A -->|reads| T
+  class S look
+```
+
+The words have changed. *Source* and *replica* are what older texts call master and slave. The old commands, such as `SHOW SLAVE STATUS`, were removed in 8.4.
+
+## Set it up
+
+Both servers need an own number and GTIDs:
+
+```ini
+[mysqld]
+server_id = 1                       # 2 on the replica
+gtid_mode = ON
+enforce_gtid_consistency = ON
+```
+
+A **GTID** is a name for each transaction: the server's id and a number, `4f13107e-…:7`. With it, a replica knows exactly what it has and what's missing, and you never deal with file names and positions.
+
+On the source:
+
+```sql
+CREATE USER 'repl'@'10.0.%' IDENTIFIED BY 'a-long-random-one';
+GRANT REPLICATION SLAVE ON *.* TO 'repl'@'10.0.%';
+```
+
+Copy the existing data to the new server, for example with the [clone plugin](/learn/databases/mysql-backup). Then on the replica:
+
+```sql
+CHANGE REPLICATION SOURCE TO
+  SOURCE_HOST = '10.0.1.11', SOURCE_USER = 'repl', SOURCE_PASSWORD = '…',
+  SOURCE_AUTO_POSITION = 1, SOURCE_SSL = 1;
+START REPLICA;
+SET PERSIST super_read_only = ON;
+```
+
+I did this with two servers on one machine. The first row arrived at once, and writing on the replica gave:
+
+```text
+ERROR 1290 (HY000): The MySQL server is running with the --super-read-only option so it cannot execute this statement
+```
+
+`read_only` alone isn't enough. Administrators can still write with it.
+
+## Is it healthy?
+
+```sql
+SHOW REPLICA STATUS;
+```
+
+| Field | Should be |
+|---|---|
+| `Replica_IO_Running`, `Replica_SQL_Running` | `Yes`, both |
+| `Seconds_Behind_Source` | Near 0. NULL means that it's broken |
+| `Last_SQL_Error` | Empty |
+| `Retrieved_Gtid_Set`, `Executed_Gtid_Set` | Nearly the same |
+
+`Seconds_Behind_Source` lies when the connection hangs. Safer: write the time into a small table every second, and compare on the replica (`pt-heartbeat`).
+
+**Why it falls behind**: one huge transaction, a table without a primary key, or a weaker disk. Applying in parallel is the default (4 workers, `replica_parallel_workers`).
+
+**It stopped with "duplicate entry"**: somebody wrote on the replica. Don't simply skip the error. The two are now different, and the honest repair is to copy it anew.
+
+## Three strengths
+
+| | A commit waits for | If the source burns |
+|---|---|---|
+| **Asynchronous**, the default | Nobody | The last moments may be lost |
+| **Semi-synchronous** | One replica has **received** it | Nothing committed is lost, as long as that replica survives. After a timeout it falls back to asynchronous |
+| **Group replication** | A majority has agreed on the order | Nothing is lost, and the group chooses a new primary by itself |
+
+## Automatic failover: InnoDB Cluster
+
+Three parts that come from MySQL itself:
+
+```mermaid Three servers vote. The router sends the app to the right one.
+flowchart TD
+  A[App] --> R[MySQL Router]
+  R -->|writes| P[(Primary)]
+  R -->|reads| S1[(Secondary)]
+  R -->|reads| S2[(Secondary)]
+  P <--> S1
+  P <--> S2
+  class P look
+```
+
+- **Group Replication** keeps three (or five, up to nine) servers in agreement.
+- **MySQL Router** sits next to the app, and knows who's the primary.
+- **MySQL Shell** sets it all up:
+
+```js
+// in mysqlsh, connected as an administrator
+var c = dba.createCluster("shop");
+c.addInstance("admin@db2:3306");
+c.addInstance("admin@db3:3306");
+c.status();
+```
+
+If the primary dies, the other two choose a new one within seconds. If two of three die, the last one **stops writing**. That's right: it can't know whether the others are dead or only unreachable. Three servers survive the loss of one, five the loss of two.
+
+**Multi-primary mode** lets you write to all of them. Conflicts are found at commit, and the later one is rolled back. It doesn't make writing faster, since everyone still applies everything. Most stay with one primary.
+
+Rules for a group: only InnoDB, a primary key in each table, and small transactions. Between data centres, connect two clusters asynchronously as a **ClusterSet**.
+
+Without the cluster: Orchestrator is a well-known tool that watches replicas and switches over.
+
+## Reading from replicas
+
+A user saves and reloads, and sees the old text. Let the replica wait for his transaction:
+
+```sql
+-- on the source, after the commit
+SELECT @@GLOBAL.gtid_executed;
+-- on the replica, before reading: wait up to one second
+SELECT WAIT_FOR_EXECUTED_GTID_SET('4f13107e-03ae-11f2-b613-02fc00000001:1-7', 1);
+```
+
+ProxySQL can do it for you, and divides reads and writes on the way.
+
+## Growing
+
+1. Better queries, a bigger machine
+2. Replicas for reading
+3. Old data [in partitions](/learn/databases/partitioning), or out of the way
+4. Split by topic
+5. **Sharding**: Vitess, which YouTube built for MySQL, or the app decides. Read [what it costs](/learn/system-design/sharding) first
+
+<Note kind="trap" title="Common mistake: the forgotten binary log">
+Binary logs are kept for 30 days by default (`binlog_expire_logs_seconds`). On a busy server, that's a full disk. Set it to the days you need for replicas and [recovery](/learn/databases/mysql-backup), and watch the space. Never delete the files by hand. Use `PURGE BINARY LOGS BEFORE …`.
+</Note>
+
+## Interview questions
+
+<Check q="Statement or row format?">
+Row, the default. It sends the changed rows. The statement format sends the SQL, which is shorter but wrong for things like `UUID()` or `LIMIT` without an order. It's deprecated.
+</Check>
+<Check q="Why three servers and not two in a cluster?">
+A majority must agree. With two, the loss of one leaves one of two, and that's no majority. It would have to stop.
+</Check>
+<Check q="How do you upgrade without downtime?">
+Upgrade the replicas first, one after the other, since a newer replica can read from an older source. Then switch over and upgrade the old source last.
+</Check>
+
+## Try it yourself
+
+1. Start two servers with Docker Compose, set up replication, and stop the source in the middle of inserts. What's missing on the replica?
+2. Your cluster has servers in two data centres, two here and one there. Which failure stops you completely?

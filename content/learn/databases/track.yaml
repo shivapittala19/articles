@@ -1,0 +1,44 @@
+title: Databases
+summary: From your first table to running a database for thousands of people. How databases work inside, then the well-known ones in depth, one after another. The examples were run on real servers wherever possible, and each page says on which version.
+order: 4
+groups:
+  - title: How databases work
+    summary: Start here. These ideas are the same in every database.
+    parts: [01-fundamentals, 02-design, 03-inside]
+  - title: Relational databases
+    summary: Tables, rows and SQL. Pick the one you use, or read PostgreSQL first.
+    parts: [11-postgresql, 12-mysql, 13-mariadb, 14-sqlite, 15-oracle, 16-sql-server]
+parts:
+  01-fundamentals:
+    title: Fundamentals
+    summary: What a database is, how data is shaped in it, and what happens when you ask it something.
+    icon: box
+    see: [system-design/sql-or-nosql, system-design/consistency-models, system-design/cap-and-pacelc]
+  02-design:
+    title: Design and modelling
+    summary: From a conversation with the shop owner to tables that stay correct for years.
+    icon: split
+    see: [system-design/data-modelling, system-design/multi-tenancy, system-design/zero-downtime]
+  03-inside:
+    title: Inside the engine
+    summary: Trees, logs, locks and plans. Knowing them turns guessing into understanding.
+    icon: fn
+    see: [system-design/inside-a-database, system-design/indexes, system-design/transactions, system-design/mvcc, system-design/connection-pools, system-design/replication, system-design/sharding, system-design/distributed-transactions]
+  11-postgresql:
+    title: PostgreSQL
+    summary: The open-source database that does nearly everything, and says exactly what it's doing.
+  12-mysql:
+    title: MySQL
+    summary: The database behind much of the web. InnoDB, replication, and its own ideas about SQL.
+  13-mariadb:
+    title: MariaDB
+    summary: MySQL's sibling, which went its own way.
+  14-sqlite:
+    title: SQLite
+    summary: A whole database in one file, without a server.
+  15-oracle:
+    title: Oracle Database
+    summary: The database of banks and airlines, and the language PL/SQL.
+  16-sql-server:
+    title: SQL Server
+    summary: Microsoft's database, and the language T-SQL.

@@ -1,0 +1,208 @@
+---
+title: PL/SQL
+summary: "Oracle's own language: blocks, cursors, exceptions, packages and triggers, and the one trick that makes loops fifty times faster."
+level: Intermediate
+needs: [oracle-sql]
+goals: ["Write a block with variables, conditions, loops and exceptions", "Organise code in packages", "Replace row-by-row work with BULK COLLECT and FORALL"]
+icon: fn
+untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
+takeaways: ["A block is DECLARE, BEGIN, EXCEPTION, END. Everything is built from it.", "Packages are the unit: a public part, and a private body.", "Row by row is slow by slow. One SQL statement first, bulk operations second, loops last."]
+related: [oracle-sql, postgresql-plpgsql, sql-server-tsql, mysql-procedures]
+sources: [["Oracle 26ai: PL/SQL language reference", "https://docs.oracle.com/en/database/oracle/oracle-database/26/lnpls/toc.htm"], ["Oracle 19c: PL/SQL packages and types", "https://docs.oracle.com/en/database/oracle/oracle-database/19/arpls/index.html"], ["utPLSQL", "https://www.utplsql.org/"]]
+---
+Whole banks are written in it. PL/SQL dates from 1988, borrows its form from Ada, and is a full programming language inside the database. If you know [PL/pgSQL](/learn/databases/postgresql-plpgsql), you'll feel at home: that one was modelled on this one.
+
+## A block
+
+```sql
+SET SERVEROUTPUT ON
+
+DECLARE
+  v_name   products.name%TYPE;              -- the type of that column
+  v_price  products.price%TYPE := 0;
+  c_limit  CONSTANT NUMBER := 1000;
+BEGIN
+  SELECT name, price INTO v_name, v_price FROM products WHERE id = 5;
+
+  IF v_price > c_limit THEN
+    DBMS_OUTPUT.PUT_LINE(v_name || ' is expensive');
+  ELSIF v_price > 0 THEN
+    DBMS_OUTPUT.PUT_LINE(v_name || ' is affordable');
+  ELSE
+    DBMS_OUTPUT.PUT_LINE(v_name || ' is free');
+  END IF;
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN
+    DBMS_OUTPUT.PUT_LINE('No such product');
+  WHEN TOO_MANY_ROWS THEN
+    DBMS_OUTPUT.PUT_LINE('More than one');
+END;
+/
+```
+
+The `/` alone in a line tells the tool: send it now. `:=` assigns, `=` compares. `%ROWTYPE` takes a whole row.
+
+## Loops and cursors
+
+```sql
+BEGIN
+  FOR r IN (SELECT name, stock FROM products WHERE stock < 15 ORDER BY stock) LOOP
+    DBMS_OUTPUT.PUT_LINE(r.name || ': ' || r.stock);
+  END LOOP;
+
+  FOR i IN 1 .. 3 LOOP
+    CONTINUE WHEN i = 2;
+    DBMS_OUTPUT.PUT_LINE('Round ' || i);
+  END LOOP;
+END;
+/
+```
+
+The first form is an implicit cursor: opened, read and closed for you. You rarely need `OPEN`, `FETCH` and `CLOSE` by hand. To hand a result to the app, return a `SYS_REFCURSOR`.
+
+## Procedures, functions, packages
+
+You could create them one by one. Nobody does. They go into a **package**: a specification that others see, and a body that they don't.
+
+```sql
+CREATE OR REPLACE PACKAGE shop AS
+  not_enough EXCEPTION;
+  PRAGMA EXCEPTION_INIT(not_enough, -20001);
+
+  FUNCTION  order_total(p_order IN NUMBER) RETURN NUMBER;
+  PROCEDURE place_order(p_customer IN NUMBER, p_product IN NUMBER, p_quantity IN NUMBER, p_order OUT NUMBER);
+END shop;
+/
+
+CREATE OR REPLACE PACKAGE BODY shop AS
+
+  FUNCTION order_total(p_order IN NUMBER) RETURN NUMBER IS
+    v_total NUMBER;
+  BEGIN
+    SELECT SUM(quantity * unit_price) INTO v_total FROM order_items WHERE order_id = p_order;
+    RETURN NVL(v_total, 0);
+  END order_total;
+
+  PROCEDURE place_order(p_customer IN NUMBER, p_product IN NUMBER, p_quantity IN NUMBER, p_order OUT NUMBER) IS
+    v_price products.price%TYPE;
+  BEGIN
+    UPDATE products SET stock = stock - p_quantity
+    WHERE id = p_product AND stock >= p_quantity
+    RETURNING price INTO v_price;
+
+    IF SQL%ROWCOUNT = 0 THEN
+      RAISE_APPLICATION_ERROR(-20001, 'Not enough in stock');
+    END IF;
+
+    INSERT INTO orders (customer_id, status) VALUES (p_customer, 'open') RETURNING id INTO p_order;
+    INSERT INTO order_items (order_id, product_id, quantity, unit_price)
+    VALUES (p_order, p_product, p_quantity, v_price);
+  END place_order;
+
+END shop;
+/
+```
+
+```sql
+DECLARE
+  v_id NUMBER;
+BEGIN
+  shop.place_order(4, 5, 2, v_id);
+  COMMIT;
+EXCEPTION
+  WHEN shop.not_enough THEN ROLLBACK;
+END;
+/
+```
+
+- Your own error numbers go from -20000 to -20999.
+- `SQL%ROWCOUNT` says how many rows the last statement touched.
+- The procedure doesn't commit. The **caller** decides when the work is complete.
+- After an error in compiling, `SHOW ERRORS` tells you where. An object stays in the database even if it's invalid.
+
+## Slow by slow
+
+This changes 100,000 rows, one by one:
+
+```sql
+FOR r IN (SELECT id FROM products) LOOP
+  UPDATE products SET price = price * 1.05 WHERE id = r.id;
+END LOOP;
+```
+
+There are two engines, one for PL/SQL and one for SQL, and the loop switches between them 100,000 times. In this order, try:
+
+**1. One statement.** `UPDATE products SET price = price * 1.05`.
+
+**2. Bulk operations**, if you need logic for each row:
+
+```sql
+DECLARE
+  TYPE t_ids IS TABLE OF products.id%TYPE;
+  v_ids t_ids;
+  CURSOR c IS SELECT id FROM products WHERE category = 'home';
+BEGIN
+  OPEN c;
+  LOOP
+    FETCH c BULK COLLECT INTO v_ids LIMIT 1000;        -- a thousand at once
+    EXIT WHEN v_ids.COUNT = 0;
+    FORALL i IN 1 .. v_ids.COUNT                       -- sent as one package
+      UPDATE products SET price = price * 1.05 WHERE id = v_ids(i);
+  END LOOP;
+  CLOSE c;
+  COMMIT;
+END;
+/
+```
+
+`LIMIT` protects the memory. The gain is commonly a factor of ten or more.
+
+## Triggers
+
+```sql
+CREATE OR REPLACE TRIGGER products_price
+AFTER UPDATE OF price ON products
+FOR EACH ROW
+WHEN (OLD.price <> NEW.price)
+BEGIN
+  INSERT INTO price_log (product_id, old_price, new_price, who, at)
+  VALUES (:OLD.id, :OLD.price, :NEW.price, SYS_CONTEXT('USERENV', 'SESSION_USER'), SYSTIMESTAMP);
+END;
+/
+```
+
+If a row trigger reads or changes **its own table**, you get `ORA-04091: table is mutating`. A *compound trigger* collects the rows and works after the statement.
+
+## Built in
+
+| Package | For |
+|---|---|
+| `DBMS_OUTPUT` | Printing while testing |
+| `DBMS_SCHEDULER` | Jobs |
+| `DBMS_STATS` | [Statistics](/learn/databases/oracle-tuning) |
+| `DBMS_LOB`, `UTL_FILE` | Large objects, files on the server |
+| `DBMS_CRYPTO` | Encryption and hashes |
+| `DBMS_XPLAN` | Showing plans |
+
+Dynamic SQL, with bind variables: `EXECUTE IMMEDIATE 'UPDATE t SET a = :1 WHERE id = :2' USING v_a, v_id;`. Names of tables can't be bound. Check them with `DBMS_ASSERT.SIMPLE_SQL_NAME`.
+
+<Note kind="trap" title="Common mistake: WHEN OTHERS THEN NULL">
+"So that the job doesn't stop." It means: whatever happens, don't tell anybody. Months later, data is missing, and there's no trace. If you catch `OTHERS`, write down `SQLERRM` and `DBMS_UTILITY.FORMAT_ERROR_BACKTRACE`, and then `RAISE`.
+</Note>
+
+## Interview questions
+
+<Check q="Procedure, function, package?">
+A function returns a value and can be used in SQL. A procedure does something and may have several outputs. A package groups them, hides what's internal, keeps variables for the session, and can be changed in its body without making callers invalid.
+</Check>
+<Check q="What does BULK COLLECT do?">
+It fetches many rows into a collection with a single switch between the engines. Use it with `LIMIT`, or a large table fills your memory.
+</Check>
+<Check q="What's an autonomous transaction?">
+A block with `PRAGMA AUTONOMOUS_TRANSACTION` commits on its own, independent of the caller. Right for writing an error log that must survive a rollback. Wrong for nearly everything else.
+</Check>
+
+## Try it yourself
+
+1. Add `cancel_order` to the package: put the stock back, change the status, refuse if it's shipped.
+2. Write a test for `place_order` with utPLSQL, or just a block that raises an error if the result is wrong.

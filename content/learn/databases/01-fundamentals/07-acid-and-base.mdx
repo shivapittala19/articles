@@ -1,0 +1,134 @@
+---
+title: ACID, BASE, CAP and PACELC
+summary: Four short words that describe what a database promises when things go wrong, and how to read them without falling for marketing.
+level: Intermediate
+needs: [first-database]
+goals: ["Explain each letter of ACID with something that breaks without it", "Say what BASE gives up and what it wins", "Use CAP and PACELC correctly in a discussion"]
+icon: lock
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["ACID: all or nothing, rules hold, no interference, and a commit stays.", "BASE: always answer, and agree a little later.", "CAP only talks about a broken network. PACELC adds the normal day: fast or up to date?"]
+related: [isolation-levels, system-design/transactions, system-design/cap-and-pacelc, system-design/consistency-models, system-design/eventual-consistency]
+sources: [["PostgreSQL: Transactions", "https://www.postgresql.org/docs/current/tutorial-transactions.html"], ["Brewer: CAP twelve years later", "https://www.infoq.com/articles/cap-twelve-years-later-how-the-rules-have-changed/"], ["Abadi: Consistency tradeoffs in modern distributed database system design", "https://www.cs.umd.edu/~abadi/papers/abadi-pacelc.pdf"], ["Amazon DynamoDB: Read consistency", "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html"]]
+---
+"Is it ACID?" is the first question in many database discussions, and often nobody in the room means the same thing. Here's each word, with an example you can run.
+
+## ACID
+
+A **transaction** is a group of changes that belong together. ACID is what a database promises about them.
+
+**Atomic**: all of it, or none. Here the second step fails, and the first one is undone as well:
+
+```sql pg error
+BEGIN;
+UPDATE products SET stock = stock - 2 WHERE id = 5;
+UPDATE products SET stock = stock - 2 WHERE id = 6;
+COMMIT;
+```
+```text out
+BEGIN
+UPDATE 1
+ERROR:  new row for relation "products" violates check constraint "products_stock_check"
+DETAIL:  Failing row contains (6, Cotton blanket, home, 890.00, -2).
+ROLLBACK
+```
+
+```sql pg
+SELECT id, name, stock FROM products WHERE id IN (5, 6) ORDER BY id;
+```
+```text out
+ id |      name      | stock
+----+----------------+-------
+  5 | Desk lamp      |    14
+  6 | Cotton blanket |     0
+(2 rows)
+```
+
+There were no blankets left, so the lamps weren't taken either. Look at the last line of the first result: you typed `COMMIT` and PostgreSQL answered `ROLLBACK`.
+
+**Consistent**: your rules hold before and after. The rule here was `CHECK (stock >= 0)`. The database guards only the rules you **told** it.
+
+**Isolated**: two transactions at the same time don't see each other's half-finished work. How strictly is a setting, and it's [the most misunderstood part](/learn/databases/isolation-levels).
+
+**Durable**: once you've heard "committed", it survives a crash. The change is in the [log on disk](/learn/databases/write-ahead-log). Durable isn't the same as safe for ever: if that one disk burns, it's gone. That's what replicas and backups are for.
+
+| Letter | Who does the work |
+|---|---|
+| A | The log, and old versions of rows |
+| C | Your constraints, and your code |
+| I | Locks and [versions](/learn/system-design/mvcc) |
+| D | The log, written through to the disk |
+
+## BASE
+
+Spread the data over 50 machines, and promises become expensive. Before each commit, machines must ask each other. If one doesn't answer, everybody waits.
+
+BASE, a name chosen as the opposite of an acid, describes systems that don't wait:
+
+- **Basically available**: you get an answer, perhaps not the newest.
+- **Soft state**: things may still change by themselves, while copies catch up.
+- **Eventually consistent**: if nobody writes for a moment, all copies become the same.
+
+| | ACID | BASE |
+|---|---|---|
+| Asks first | Is it correct? | Can I answer? |
+| Fits | Payments, stock, bookings | Likes, view counts, feeds, shopping carts |
+| Work for you | Little | You handle old values and conflicts |
+| Typical | PostgreSQL, Oracle, SQLite | Cassandra, DynamoDB by default, DNS |
+
+These are two ends of a line, not two camps. DynamoDB answers a read with the newest value if you ask for a strongly consistent read. PostgreSQL gives you possibly old data if you read from an asynchronous replica.
+
+<Note title="Think of it like this">
+ACID is a notary: everyone in one room, nobody leaves before all have signed. BASE is a rumour in a village: it's quick, it reaches everyone, and for an hour people tell slightly different stories.
+</Note>
+
+## CAP
+
+Three words: **C**onsistency (every read sees the latest write), **A**vailability (every working machine answers), **P**artition tolerance (it goes on although the network between machines is cut).
+
+You often read "pick two". That's misleading, because you don't pick P. Cables break whether you like it or not. The real choice comes **while the network is cut**:
+
+- **CP**: the smaller half refuses to answer. Correct, and partly down.
+- **AP**: both halves go on. Up, and they may disagree afterwards.
+
+And note that the C in CAP isn't the C in ACID. In ACID it means "your rules hold", in CAP "everyone sees the latest value".
+
+A single PostgreSQL server is outside this discussion: there's no network inside it that could be cut.
+
+## PACELC
+
+Networks are cut rarely. What about all the other days? PACELC, said "pass-elk", completes the thought: if there's a **P**artition, choose **A** or **C**; **E**lse choose **L**atency or **C**onsistency.
+
+Because also on a good day, waiting for a second machine costs time. Between two regions that's often 50 ms or more.
+
+| Behaviour | While cut | Normal day | Example |
+|---|---|---|---|
+| PA/EL | Answers | Fast | Cassandra with weak settings |
+| PC/EC | Refuses | Correct | Spanner, CockroachDB |
+| PA/EC | Answers | Correct | MongoDB in Abadi's paper of 2012 |
+
+Most products can be set either way, often for each request. So don't ask "is Cassandra AP?" but "with which settings, for which request?"
+
+<Note kind="trap" title="Common mistake: ACID on the box">
+"ACID-compliant" may mean: for a single document. Or: at the weakest isolation level. Or: durable after one second, not at once. Ask three things. Over how many rows? At which isolation level by default? Is the log on disk before I hear "ok"?
+</Note>
+
+## Interview questions
+
+<Check q="Which letter do foreign keys belong to?">
+Consistency. They're one of the rules the database checks before it accepts a transaction.
+</Check>
+<Check q="Is a bank account ACID and a social network BASE?">
+Within one company it's usually finer than that. Money moves inside one bank's database with ACID. Between two banks it's messages, retries and corrections the next day, which is closer to BASE. And a social network keeps passwords and payments strictly.
+</Check>
+<Check q="Can a database be CA?">
+Only if it runs on one machine, and then CAP says nothing about it. As soon as there are two machines, partitions happen, and you have to decide.
+</Check>
+<Check q="Does eventual consistency mean data is lost?">
+No, by itself it only means "later". Loss comes from how conflicts are settled. If two people change the same thing and the later clock wins, the other change is gone.
+</Check>
+
+## Try it yourself
+
+1. Which letter is broken? A transfer appears in your list, and after a restart it's gone. A report shows money that was never sent. An order points to a customer who doesn't exist.
+2. For a hotel, sort by ACID or BASE: bookings, star ratings, photos, the number of people looking at this room right now.

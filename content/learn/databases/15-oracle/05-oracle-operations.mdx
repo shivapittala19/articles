@@ -1,0 +1,157 @@
+---
+title: "Running Oracle: availability, backup, security, cloud"
+summary: RAC and Data Guard, RMAN and Flashback, roles and auditing, patches, connecting from code, moving away, and the interview.
+level: Advanced
+needs: [oracle, oracle-tuning]
+goals: ["Tell RAC from Data Guard", "Back up and restore with RMAN", "Plan patches, access and monitoring"]
+icon: server
+untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
+checked: 2026-12-29
+takeaways: ["RAC protects from a broken server. Data Guard protects from a broken data centre. You may need both.", "RMAN knows about blocks and logs. Copying files by hand doesn't.", "Each quarter brings a Release Update. Install it."]
+related: [oracle, postgresql-replication, postgresql-backup, system-design/high-availability]
+sources: [["Oracle 19c: Real Application Clusters", "https://docs.oracle.com/en/database/oracle/oracle-database/19/racad/index.html"], ["Oracle 19c: Data Guard concepts", "https://docs.oracle.com/en/database/oracle/oracle-database/19/sbydb/index.html"], ["Oracle 19c: Backup and recovery user's guide", "https://docs.oracle.com/en/database/oracle/oracle-database/19/bradv/index.html"], ["Oracle 19c: Security guide", "https://docs.oracle.com/en/database/oracle/oracle-database/19/dbseg/index.html"], ["python-oracledb", "https://python-oracledb.readthedocs.io/en/latest/"], ["ora2pg", "https://ora2pg.darold.net/"]]
+---
+## Two kinds of safety
+
+```mermaid RAC: several servers, one database. Data Guard: a second database far away.
+flowchart TD
+  A[App] --> N1[Instance 1]
+  A --> N2[Instance 2]
+  N1 <-->|blocks over a fast network| N2
+  N1 --> D[(Shared storage)]
+  N2 --> D
+  D -->|redo| S[(Standby in another city)]
+  class D look
+  class S range
+```
+
+| | RAC | Data Guard |
+|---|---|---|
+| What | Several instances open the **same** files | A copy that applies the redo |
+| Protects from | A broken server | A broken site, storage, damaged blocks |
+| Adds speed | Yes, if the work divides well | Reading on the standby, with the paid option *Active* Data Guard |
+| Weak point | The shared storage | Seconds to minutes to switch |
+
+In RAC, each block is owned by one node at a time and is passed on over the network (*Cache Fusion*). If all nodes want the same block, such as the last page of an index, it gets slower than with one.
+
+**Data Guard's three modes:**
+
+| Mode | A commit waits for the standby | If the standby is gone |
+|---|---|---|
+| Maximum performance | No | Goes on |
+| Maximum availability | Yes | Goes on alone |
+| Maximum protection | Yes | **Stops** |
+
+`SWITCHOVER TO standby` with the tool `dgmgrl` changes the roles as planned, without loss. `FAILOVER` is for emergencies. An *observer* on a third machine can start it automatically.
+
+**Growing further**: Globally Distributed Database shards tables over several databases. **GoldenGate** copies changes to other systems and versions, also in both directions.
+
+## Backup with RMAN
+
+The database must run in `ARCHIVELOG` mode. Then:
+
+```text
+$ rman target /
+CONFIGURE RETENTION POLICY TO RECOVERY WINDOW OF 14 DAYS;
+CONFIGURE CONTROLFILE AUTOBACKUP ON;
+
+BACKUP INCREMENTAL LEVEL 0 DATABASE PLUS ARCHIVELOG;     # Sunday: everything
+BACKUP INCREMENTAL LEVEL 1 DATABASE PLUS ARCHIVELOG;     # daily: changed blocks
+DELETE OBSOLETE;
+```
+
+`LEVEL 1` contains what changed since the last level 0 or 1. With `CUMULATIVE`, since the last level 0. Elsewhere that's called differential.
+
+**Back to a moment:**
+
+```text
+RUN {
+  SET UNTIL TIME "TO_DATE('2026-12-29 16:41:59', 'YYYY-MM-DD HH24:MI:SS')";
+  RESTORE DATABASE;
+  RECOVER DATABASE;
+}
+ALTER DATABASE OPEN RESETLOGS;
+```
+
+`RESTORE DATABASE VALIDATE` reads all backups without changing anything. Do that weekly, and a real test each quarter.
+
+**Before you reach for a backup**, there's Flashback:
+
+| Accident | Command |
+|---|---|
+| Wrong `UPDATE`, noticed at once | `SELECT … AS OF TIMESTAMP`, or `FLASHBACK TABLE t TO TIMESTAMP …` |
+| `DROP TABLE` | `FLASHBACK TABLE t TO BEFORE DROP` |
+| A release went badly wrong | `FLASHBACK DATABASE TO RESTORE POINT before_release` |
+
+To move data, use **Data Pump**: `expdp shop SCHEMAS=shop DUMPFILE=shop.dmp`, and `impdp`. It's an export, not a backup.
+
+## Security
+
+- **Least rights.** One schema owns the tables, and the app logs in as another user with `GRANT SELECT, INSERT …` or, better, only `EXECUTE` on packages. Never as `SYSTEM`.
+- **Profiles** limit passwords, wrong attempts and sessions.
+- **Network**: `sqlnet.ora` can demand encryption, or use TLS. Never open port 1521 to the internet.
+- **On disk**: Transparent Data Encryption, part of a paid option on premises and always on in Oracle's cloud.
+- **Rows**: Virtual Private Database adds a `WHERE` by itself, comparable to [row-level security](/learn/databases/postgresql-security).
+- **Auditing**: unified auditing. `CREATE AUDIT POLICY payments ACTIONS ALL ON shop.payments`, then `AUDIT POLICY payments`.
+- **From administrators**: Database Vault, also a paid option.
+
+## Every week, every quarter
+
+Watch: the alert log for `ORA-` errors, free space in tablespaces **and** in the recovery area (if that's full, the database **stops**), the age of the last backup, the lag of the standby, the longest sessions. Enterprise Manager does this, or any monitoring that reads the `v$` views.
+
+Each January, April, July and October there's a **Release Update** with security fixes. With RAC and `opatchauto`, one node after the other, without an outage. Upgrades to a new release go through `AutoUpgrade`, which checks, upgrades and can fall back.
+
+## From code
+
+```py
+# pip install oracledb. No Oracle client needed ("thin" mode)
+import oracledb
+pool = oracledb.create_pool(user="shop_app", password=secret, dsn="db1/FREEPDB1", min=2, max=10)
+
+with pool.acquire() as conn, conn.cursor() as cur:
+    cur.execute("SELECT id, status FROM orders WHERE customer_id = :c", c=5)
+    print(cur.fetchall())
+    conn.commit()
+```
+
+| Language | Driver |
+|---|---|
+| Java | `ojdbc17`, with UCP or HikariCP. `jdbc:oracle:thin:@//db1:1521/FREEPDB1` |
+| Node.js | `oracledb` |
+| Go | `godror`, or `go-ora` without a client |
+| .NET | `Oracle.ManagedDataAccess.Core` |
+
+Migrations: Flyway, Liquibase (also inside SQLcl). ORMs: Hibernate, SQLAlchemy, EF Core. **ORDS** turns tables and packages into REST services, and **APEX** builds whole web apps in the database, at no extra cost.
+
+## In the cloud
+
+| | What |
+|---|---|
+| Oracle Cloud | Autonomous AI Database, Base Database Service, Exadata |
+| AWS | RDS for Oracle, and Oracle's own machines as *Database@AWS* |
+| Azure, Google Cloud | The same model: *Database@Azure*, *Database@Google Cloud* |
+
+On RDS you can bring your licence or, for Standard Edition 2, rent one.
+
+## Moving away
+
+Many move to PostgreSQL for the price. `ora2pg` translates the structure and much of the PL/SQL, and estimates the effort. The work is in what's left: packages, `''` as NULL, `CONNECT BY`, hints, and the behaviour of commits. Test with real load. Count in months, not in weeks.
+
+## Interview questions
+
+<Check q="RAC or Data Guard for disaster recovery?">
+Data Guard. RAC has one set of files in one place. If that place burns, all nodes are without data. RAC is for the loss of a server and for scaling.
+</Check>
+<Check q="A data file is lost during the day. What do you do?">
+Take only that file offline, then `RESTORE DATAFILE 7; RECOVER DATAFILE 7;`, and back online. The rest goes on working, as long as it isn't the system tablespace.
+</Check>
+<Check q="The database hangs. New logins too. The alert log says ORA-00257. What's that?">
+The archiver can't write, because the recovery area is full. Make space with RMAN (back up and delete archived logs) or enlarge the area, and it continues at once. Never delete the files by hand, since RMAN's records would then be wrong.
+</Check>
+<Check q="What do you need for no loss and failover within a minute?">
+Data Guard in maximum availability with synchronous redo to a site that's near enough, fast-start failover with an observer at a third site, and apps that connect to a **service** and repeat interrupted transactions.
+</Check>
+
+## A project to try
+
+**The shop on Oracle Free.** Load the [sample tables](/data/shop.sql) (change `VARCHAR` to `VARCHAR2`, and write dates as `DATE '…'`). Put the package from [PL/SQL](/learn/databases/oracle-plsql) on top, and give the app a user that may only `EXECUTE` it. Drop a table and bring it back with Flashback. Take an RMAN backup, delete a data file, and recover it. If you've done these five things, you've done what most juniors only read about.

@@ -1,0 +1,159 @@
+---
+title: Backup and recovery in PostgreSQL
+summary: "Dump, base backup, incremental backup, and point-in-time recovery to the second before the mistake. Played through on a real server."
+level: Intermediate
+needs: [postgresql-setup, write-ahead-log]
+goals: ["Choose between a dump and a physical backup", "Restore to any second of the last week", "Prove that your backup works"]
+icon: bucket
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["A dump is for one database, and for moving to a new version. A base backup plus the log is for disasters.", "Archiving the log turns \"last night\" into \"any second\".", "A backup you've never restored is only a hope. Restore one every month, by a script."]
+related: [write-ahead-log, postgresql-replication, system-design/backup-and-recovery]
+sources: [["PostgreSQL: Backup and restore", "https://www.postgresql.org/docs/current/backup.html"], ["PostgreSQL: Continuous archiving and PITR", "https://www.postgresql.org/docs/current/continuous-archiving.html"], ["PostgreSQL: pg_basebackup", "https://www.postgresql.org/docs/current/app-pgbasebackup.html"], ["pgBackRest", "https://pgbackrest.org/user-guide.html"], ["Barman", "https://docs.pgbarman.org/"]]
+---
+Friday, 16:42. Someone runs `DELETE FROM orders` and forgets the `WHERE`. The replica has deleted them too, a millisecond later. What now?
+
+It depends on what you set up last month. How much may you lose (RPO), and how long may it take (RTO)? The [general lesson](/learn/system-design/backup-and-recovery) explains the two numbers. Here are the tools.
+
+| | Dump | Base backup | Base backup + log |
+|---|---|---|---|
+| Tool | `pg_dump` | `pg_basebackup` | pgBackRest, Barman, WAL-G |
+| Contains | SQL or data of **one** database | The files of the whole server | The same, plus every change since |
+| Back to | The start of the dump | The end of the backup | **Any second** |
+| Speed for 1 TB | Many hours | An hour or two | The same, plus replaying |
+| Other version | Yes | No | No |
+
+## A dump
+
+```bash
+pg_dump -Fd -j 4 -f shop.dump shop            # a folder, with 4 workers
+createdb shop_test
+pg_restore -d shop_test -j 4 shop.dump        # all of it
+pg_restore -d shop_test -t orders shop.dump   # one table
+pg_dumpall --globals-only > roles.sql         # roles aren't in the dump!
+```
+
+A dump sees one consistent moment, while everyone goes on working. Good for small databases, for moving to a newer version, for a copy of one table. For a large one it's too slow, mostly because restoring must build every index again.
+
+## A base backup
+
+```bash
+pg_basebackup -D /backup/monday -Ft -z --checkpoint=fast -P
+pg_verifybackup /backup/monday                # checks every file against a list
+```
+
+**Incremental**, since version 17: only what changed since the last one. Set `summarize_wal = on` first.
+
+```bash
+pg_basebackup -D /backup/tuesday --incremental=/backup/monday/backup_manifest
+pg_combinebackup /backup/monday /backup/tuesday -o /restore/tuesday    # needed before you can start it
+```
+
+PostgreSQL has no *differential* backup by that name. An incremental one that always refers to the full one is the same thing.
+
+## Any second: archive the log
+
+Copy each piece of the [log](/learn/databases/write-ahead-log) away as soon as it's full:
+
+```ini
+archive_mode = on
+archive_command = 'test ! -f /archive/%f && cp %p /archive/%f'
+archive_timeout = 60        # at least once a minute, also when little happens
+```
+
+In real life, the command comes from your backup tool and writes to object storage in another region.
+
+```mermaid Take a full copy, then replay the changes until just before the accident.
+flowchart TD
+  B[Base backup, Sunday 02:00] --> W[Log files, Sunday to Friday]
+  W --> T[Stop at Friday 16:41:59]
+  T --> O[(The database, one second before)]
+  class T look
+```
+
+### The real thing
+
+I did this on a test server: a backup, then 100 new rows, then a careless `DELETE FROM t`. To get back:
+
+1. Put the base backup into an empty folder.
+2. Tell it where the log is, and when to stop:
+
+```ini
+restore_command = 'cp /archive/%f %p'
+recovery_target_time = '2026-12-29 22:55:35+05:30'
+recovery_target_action = 'promote'
+```
+
+3. Create an empty file `recovery.signal`, and start.
+
+What the server wrote in its log:
+
+```text
+starting point-in-time recovery to 2026-12-29 22:55:35.482718+05:30
+recovery stopping before commit of transaction 667, time 2026-12-29 22:55:36.690556+05:30
+last completed transaction was at log time 2026-12-29 22:55:34.2743+05:30
+archive recovery complete
+```
+
+Transaction 667 was the `DELETE`. It stopped right before, and all 103 rows were back.
+
+**On a real Friday**, don't do this over the live server. Restore **next to it**, copy the missing rows back, and let the shop go on selling. With `recovery_target_action = 'pause'` you can look first and decide.
+
+If you know that something dangerous is coming, set a mark: `SELECT pg_create_restore_point('before_migration')`, and later `recovery_target_name`.
+
+## Use a tool
+
+Your own scripts forget something: checking, deleting old backups, encrypting, an alarm. **pgBackRest** does all of it:
+
+```ini
+[global]
+repo1-type=s3
+repo1-s3-bucket=shop-backups
+repo1-retention-full=4
+repo1-cipher-type=aes-256-cbc
+[shop]
+pg1-path=/var/lib/postgresql/19/main
+```
+
+```bash
+pgbackrest --stanza=shop --type=full backup      # Sunday
+pgbackrest --stanza=shop --type=diff backup      # other days
+pgbackrest --stanza=shop --type=time --target="2026-12-29 16:41:59+05:30" restore
+```
+
+Barman and WAL-G are good too. In a managed service it's a switch and a number of days. Do check that number, and what happens to the backups when somebody deletes the **server**.
+
+## Test it
+
+A job once a month, without any person:
+
+1. Restore the newest backup on a small machine.
+2. `SELECT max(created_at) FROM orders`: is it from today?
+3. Count a few tables, and compare with yesterday.
+4. Read everything once: `pg_dump … > /dev/null` finds damaged pages.
+5. Write down how long it took. That's your real RTO.
+
+Page checksums are on by default since version 18, so the server notices when a disk gives back wrong bytes. `pg_amcheck` tests tables and indexes for damage.
+
+<Note kind="trap" title="Common mistake: copying the data folder">
+`cp -r /var/lib/postgresql/19/main /backup` on a running server gives you a mixture of pages from different moments. It may even start, and be wrong. Use `pg_basebackup`, or a snapshot of the whole disk that includes the log at the same instant.
+</Note>
+
+<Fit yes={["Dump: below about 100 GB, new versions, single tables", "Base backup and log: everything you'd be sorry to lose"]} no={["Only a replica", "Backups on the same machine, in the same account, with the same password. One attacker gets all of it"]} />
+
+## Interview questions
+
+<Check q="The archive command has failed for three days. What happens?">
+PostgreSQL keeps every log file that wasn't archived. `pg_wal` grows until the disk is full, and then the server stops. And point-in-time recovery ends three days ago. Watch `pg_stat_archiver.failed_count`.
+</Check>
+<Check q="Which is faster to restore, a dump or a base backup?">
+For large databases the base backup, by far: files are copied, indexes are there already. The dump inserts every row and builds each index anew.
+</Check>
+<Check q="Can you restore a single table from a base backup?">
+Not directly. Restore the whole server somewhere else, then dump the one table from there. That's one reason to keep a dump of small, important tables as well.
+</Check>
+
+## Try it yourself
+
+1. Repeat the accident on your laptop: back up, insert, note the time, delete, recover.
+2. How long would your real restore take? Work it out from the size and the speed of your storage. Then measure it.

@@ -1,0 +1,117 @@
+---
+title: "SQLite: a database in a file"
+summary: What it is, how it's built, and when a library without a server beats every server.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Explain what makes SQLite different", "Decide whether your project can use it", "Read and write a database from the terminal and from code"]
+icon: box
+tested: ["SQLite 3.55"]
+data: shop
+checked: 2026-12-29
+takeaways: ["No server, no setup, one file. Your program reads it through a library.", "Many readers at once, one writer at a time.", "It competes with `fopen()`, not with Oracle. That's what its authors say, and it's the best way to think of it."]
+related: [first-database, sqlite-use, sqlite-inside, sqlite-production]
+sources: [["About SQLite", "https://www.sqlite.org/about.html"], ["SQLite: Appropriate uses", "https://www.sqlite.org/whentouse.html"], ["SQLite: Architecture", "https://www.sqlite.org/arch.html"], ["SQLite: Copyright", "https://www.sqlite.org/copyright.html"], ["SQLite: Long term support", "https://www.sqlite.org/lts.html"]]
+---
+It's probably the most widely used database in the world, and hardly anyone notices. It's in every iPhone and Android phone, in Chrome, Firefox and Safari, in cars, televisions and aeroplanes. There's surely more than one copy running next to you right now.
+
+## Its story
+
+In 2000, Richard Hipp worked on software for a warship. The database server was sometimes down, and then the program could do nothing. He wanted a database **without** a server. The result still has only three main developers, and more than 500 times as much test code as program code.
+
+| | |
+|---|---|
+| Version | 3.55, December 2026. The 3 has been there since 2004 |
+| Licence | Public domain. You may do anything |
+| File format | Stable since 2004, and promised until at least 2050. The US Library of Congress recommends it for archives |
+| Contributions | Open source, but not open to outside code |
+
+## How it's built
+
+```mermaid There's no second program. The library works inside yours.
+flowchart TD
+  A[Your program] --> S[SQL parser and planner]
+  S --> V[Virtual machine that runs the steps]
+  V --> B[B-trees]
+  B --> P[Pager: pages, locks, journal]
+  P --> F[(One file)]
+  class V look
+```
+
+A query becomes a small program for a **virtual machine**. You can look at it:
+
+```sql sqlite
+EXPLAIN QUERY PLAN SELECT * FROM products WHERE id = 3;
+EXPLAIN QUERY PLAN SELECT * FROM products WHERE category = 'home';
+```
+```text out
+QUERY PLAN
+`--SEARCH products USING INTEGER PRIMARY KEY (rowid=?)
+QUERY PLAN
+`--SCAN products
+```
+
+There's no network, so a query takes **microseconds**. The famous N+1 problem is hardly one here: 200 small queries are fine.
+
+What it doesn't have: users and passwords, stored procedures, a server to connect to.
+
+## Try it
+
+```bash
+sqlite3 shop.db < shop.sql        # from the sample data
+sqlite3 shop.db
+```
+
+| In the shell | Does |
+|---|---|
+| `.tables`, `.schema orders` | What's there |
+| `.mode box`, `.mode csv`, `.mode json` | How results are shown |
+| `.import --csv --skip 1 data.csv products` | Load a CSV |
+| `.output file.csv` | Send results to a file |
+| `.dump` | Everything as SQL |
+| `.timer on` | Measure |
+| `.quit` | Leave |
+
+In Python, it's already there:
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")               # or a file name
+db.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL) STRICT")
+with db:                                       # commits, or rolls back on an error
+    db.executemany("INSERT INTO notes (body) VALUES (?)", [("Buy tea",), ("Call Ravi",)])
+print(db.execute("SELECT id, body FROM notes ORDER BY id").fetchall())
+```
+
+Other languages: `node:sqlite` in Node.js, `modernc.org/sqlite` or `mattn/go-sqlite3` in Go, `org.xerial:sqlite-jdbc` in Java, `Microsoft.Data.Sqlite` in .NET. In the browser it runs as WebAssembly.
+
+## When to use it
+
+<Fit yes={["Apps on phones and desktops", "The file format of your program. Much better than your own", "Websites with one server and mostly reading. Its own website runs on it", "Tests, prototypes, scripts, analysing a CSV", "Devices without a network"]} no={["Several servers that must write to the same database", "Many writers at the same time, all day", "The file on a network drive. Locks are unreliable there, and the file can break", "Data of many terabytes"]} />
+
+<Trade gain={["Nothing to install, nothing to run", "Very quick, because nothing travels", "Backup is a file", "Tested like software for aircraft"]} cost={["One writer at a time", "No access from other machines", "Few types, and lenient about them unless you say `STRICT`", "No rights: whoever can read the file can read everything"]} />
+
+**Limits** in theory: 281 terabytes, 2,000 columns, rows of 1 GB. In practice, you'll be happy up to some hundred gigabytes.
+
+**Cost**: none. **Learning curve**: an hour.
+
+<Note kind="trap" title="Common mistake: SQLite in tests, PostgreSQL in production">
+It's so convenient. But the two differ in types, in dates, in `ALTER TABLE`, in locking. Tests pass, and production fails. Test on what you run. Using SQLite in **both** places is a fine choice too.
+</Note>
+
+## Interview questions
+
+<Check q="What does 'serverless' mean here?">
+That there's no separate process. The library is part of your program and reads the file itself. It has nothing to do with cloud functions of the same name.
+</Check>
+<Check q="Can several programs use one SQLite file?">
+Yes, on the same machine. Any number may read. One writes at a time, and the others wait. In WAL mode readers and the writer don't disturb each other.
+</Check>
+<Check q="Is SQLite suitable for a website?">
+For many, yes: one server, mostly reading, some hundred writes a second. It ends where you need several servers.
+</Check>
+
+## Try it yourself
+
+1. Find SQLite files on your computer: `find ~ -name "*.sqlite*" -o -name "*.db"`. Open a **copy** of your browser's history.
+2. Load a CSV of yours with `.import`, and ask it something with `GROUP BY`.

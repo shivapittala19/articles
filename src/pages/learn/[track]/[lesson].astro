@@ -4,7 +4,7 @@ import Reading from "@/layouts/Reading.astro";
 import Icon from "@/components/Icon.astro";
 import Problems from "@/components/Problems.astro";
 import { components } from "@/components/mdx";
-import { day, getTracks, type Lesson, type Track } from "@/content";
+import { day, findLessons, getTracks, type Lesson, type Track } from "@/content";
 import { rich } from "@/viz/draw.ts";
 import { site } from "@/site";
 
@@ -13,27 +13,25 @@ export async function getStaticPaths() {
 }
 const { track, lesson, i } = Astro.props as { track: Track; lesson: Lesson; i: number };
 const { Content, headings } = await render(lesson.entry);
-const { problems, needs, checked, goals, takeaways, related, sources } = lesson.entry.data;
+const { problems, needs, checked, goals, takeaways, related, sources, level, tested, untested, data } = lesson.entry.data;
 const part = track.parts.find((p) => p.id === lesson.part)!;
 const before = needs.map((n) => {
   const found = track.lessons.find((l) => l.slug === n);
   if (!found) throw new Error(`${lesson.entry.id} needs "${n}", which is not a lesson in this track.`);
   return found;
 });
-const tracks = await getTracks();
-const more = related.map((r) => {
-  const [t, slug] = r.includes("/") ? r.split("/") : [track.id, r];
-  const found = tracks.find((x) => x.id === t)?.lessons.find((l) => l.slug === slug);
-  if (!found) throw new Error(`${lesson.entry.id} is related to "${r}", which doesn't exist.`);
-  return found;
-});
+const more = await findLessons(related, track.id, lesson.entry.id);
 const next = track.lessons[i + 1], prev = track.lessons[i - 1];
 const all = [...headings, ...(takeaways.length ? [{ depth: 2, slug: "remember", text: "Remember" }] : []), ...(problems.length ? [{ depth: 2, slug: "practice", text: "Practice" }] : []), ...(sources.length ? [{ depth: 2, slug: "sources", text: "Sources" }] : [])];
 const long = track.lessons.length > 40;
+const group = track.groups.find((g) => g.parts.includes(part));
+// In a big course, the list at the side shows the part you're in and its neighbours.
+const side = group?.parts ?? track.parts;
 ---
 <Reading title={lesson.title} summary={lesson.summary} headings={all} crumbs={[{ href: "/learn", label: "Learn" }, { href: track.url, label: track.title }]} source={`${site.repo}/blob/main/content/learn/${lesson.entry.id}.mdx`}>
   <nav slot="side" aria-label={track.title}>
-    {track.parts.map((p) => (
+    {group && <p class="where"><a href={track.url}>{track.title}</a>{group.title}</p>}
+    {side.map((p) => (
       <details open={!long || p.id === lesson.part}>
         <summary>{p.title}</summary>
         <ol>{p.lessons.map((l) => <li data-lesson={l.url}><a href={l.url} aria-current={l === lesson ? "page" : undefined}>{l.title}<Icon name="check" size={15} /></a></li>)}</ol>
@@ -41,9 +39,13 @@ const long = track.lessons.length > 40;
     ))}
   </nav>
   <Fragment slot="facts">
-    {goals.length > 0 && <span>{part.title}</span>}
-    <span>Lesson {i + 1} of {track.lessons.length}</span>
+    {goals.length > 0 && !group && <span>{part.title}</span>}
+    {group ? <span>{part.title}, {part.lessons.indexOf(lesson) + 1} of {part.lessons.length}</span> : <span>Lesson {i + 1} of {track.lessons.length}</span>}
+    {level && <span class="depth" data-depth={level}>{level}</span>}
     <span>{lesson.minutes} min read</span>
+    {tested.length > 0 && <span>Examples run on {tested.join(", ")}</span>}
+    {untested && <span>{untested}</span>}
+    {data && <span><a href={`/data/${data}.sql`} download>Download the sample data</a></span>}
     {checked && <span>Facts checked {day(checked)}</span>}
     {before.length > 0 && <span>Read first: {before.map((b, k) => <>{k > 0 && ", "}<a href={b.url}>{b.title}</a></>)}</span>}
   </Fragment>

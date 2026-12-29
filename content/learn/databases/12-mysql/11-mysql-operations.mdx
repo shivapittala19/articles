@@ -1,0 +1,168 @@
+---
+title: Running MySQL, in the app and in the cloud
+summary: What to watch, upgrades, common failures, drivers for five languages, Kubernetes, managed services, and the tools people really use.
+level: Intermediate
+needs: [mysql-performance, mysql-backup]
+goals: ["Set up monitoring with six numbers", "Plan the way from 8.0 to 9.7", "Connect from your language and pick a managed service"]
+icon: bell
+tested: ["MySQL 9.7.4"]
+checked: 2026-12-29
+takeaways: ["Watch connections, running threads, replication, disk, history list length and slow queries.", "Upgrade one LTS line at a time: 8.0, 8.4, 9.7. Check first with MySQL Shell.", "The way back after an upgrade is a restore. There's no downgrade."]
+related: [mysql-performance, mysql-replication, postgresql-apps, cloud/relational-databases]
+sources: [["MySQL: Upgrading", "https://dev.mysql.com/doc/refman/9.7/en/upgrading.html"], ["MySQL Shell: Upgrade checker", "https://dev.mysql.com/doc/mysql-shell/9.7/en/mysql-shell-utilities-upgrade.html"], ["MySQL connectors and APIs", "https://dev.mysql.com/doc/refman/9.7/en/connectors-apis.html"], ["Percona Monitoring and Management", "https://docs.percona.com/percona-monitoring-and-management/"], ["Amazon RDS for MySQL", "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_MySQL.html"]]
+---
+## Six numbers
+
+```sql mysql
+SELECT variable_name, variable_value >= 0 AS known FROM performance_schema.global_status
+WHERE variable_name IN ('Threads_connected', 'Threads_running', 'Slow_queries', 'Innodb_row_lock_current_waits', 'Aborted_connects', 'Uptime')
+ORDER BY variable_name;
+```
+```text out
++-------------------------------+-------+
+| variable_name                 | known |
++-------------------------------+-------+
+| Aborted_connects              |     1 |
+| Innodb_row_lock_current_waits |     1 |
+| Slow_queries                  |     1 |
+| Threads_connected             |     1 |
+| Threads_running               |     1 |
+| Uptime                        |     1 |
++-------------------------------+-------+
+```
+
+(I print only whether they're there, since the values change every second.)
+
+| Number | Alarm when |
+|---|---|
+| `Threads_running` | Above two or three times the number of cores, for a minute. The best single sign of trouble |
+| `Threads_connected` | Above 80% of `max_connections` |
+| `Seconds_Behind_Source` | Above 30, or NULL |
+| Free disk | Below 20% |
+| History list length | [Above a million](/learn/databases/mysql-transactions) |
+| Errors in the log | Anything new |
+
+Tools: Percona Monitoring and Management, or `mysqld_exporter` with Prometheus and Grafana. For a look right now: `SHOW PROCESSLIST`, or `sys.session`.
+
+## Largest tables
+
+```sql mysql
+SELECT table_name, engine, ROUND((data_length + index_length) / 1024 / 1024, 1) AS mb, data_free > 0 AS has_free_space
+FROM information_schema.tables WHERE table_schema = 'mysql' ORDER BY data_length + index_length DESC LIMIT 2;
+```
+```text out keep
++--------------+--------+------+----------------+
+| TABLE_NAME   | ENGINE | mb   | has_free_space |
++--------------+--------+------+----------------+
+| help_topic   | InnoDB |  1.6 |              1 |
+| help_keyword | InnoDB |  0.3 |              1 |
++--------------+--------+------+----------------+
+```
+
+## Maintenance
+
+Little is needed. InnoDB cleans up by itself. Once a month: test a restore, look for [unused indexes](/learn/databases/mysql-innodb), and run `ANALYZE TABLE` on tables whose data changed a lot. `OPTIMIZE TABLE` only after deleting a large part of one.
+
+## Upgrade
+
+`8.0 → 8.4 → 9.7`, one step at a time.
+
+1. Read what was removed. On the way to 9.7 that's `mysql_native_password`, the old `SLAVE` commands, `MD5()` and `SHA1()` as built-in functions, and several settings.
+2. Let the checker look: `mysqlsh -- util check-for-server-upgrade`.
+3. Upgrade a **replica** first, and let it run for a week with real reads.
+4. Switch over, then upgrade the rest.
+
+The server converts its own tables at the first start. After that, the old version can't read the files any more.
+
+## When something breaks
+
+**It doesn't start.** `sudo journalctl -u mysql`, or `/var/log/mysql/error.log`. Often it's a setting that no longer exists: *unknown variable 'query_cache_size'*.
+
+**Too many connections.** One extra place is reserved for an administrator. Get in, look at `SHOW PROCESSLIST`, end the sleepers, then fix the pool of the app.
+
+**`Lock wait timeout exceeded` (1205).** Somebody holds the row for too long. [Find him](/learn/databases/mysql-transactions). Only the statement was rolled back, not the transaction!
+
+**`MySQL server has gone away` (2006).** The connection was closed: idle for longer than `wait_timeout` (8 hours), a packet above `max_allowed_packet` (64 MB), or a crash. The pool should test connections before using them.
+
+**The table is full (1114).** The disk is, or a temporary table hit its limit.
+
+**`Waiting for table metadata lock`.** An `ALTER` waits for a forgotten transaction, and everybody waits for the `ALTER`.
+
+**Damaged pages.** Copy the data folder first. Fail over to the replica. If there's none, `innodb_force_recovery = 1`, and only as high as needed, to get a dump out.
+
+## From your app
+
+The three rules are the same as [for PostgreSQL](/learn/databases/postgresql-apps): one pool, parameters, time limits.
+
+```py
+# pip install mysql-connector-python
+from mysql.connector.pooling import MySQLConnectionPool
+
+pool = MySQLConnectionPool(pool_size=10, host="db1", database="shop", user="shop_app", password=secret)
+
+def open_orders(customer_id):
+    conn = pool.get_connection()
+    try:
+        cur = conn.cursor(dictionary=True, prepared=True)
+        cur.execute("SELECT id, ordered_on FROM orders WHERE customer_id = ? AND status = ?", (customer_id, "open"))
+        return cur.fetchall()
+    finally:
+        conn.close()                    # goes back to the pool
+```
+
+```js
+// npm install mysql2
+import mysql from "mysql2/promise";
+const pool = mysql.createPool({ uri: process.env.DATABASE_URL, connectionLimit: 10, dateStrings: ["DATE"] });
+const [rows] = await pool.execute("SELECT id FROM orders WHERE customer_id = ? AND status = ?", [5, "open"]);
+```
+
+| Language | Driver | Pool |
+|---|---|---|
+| Java | Connector/J, `jdbc:mysql://` | HikariCP |
+| Go | `go-sql-driver/mysql`, with `?parseTime=true` | In `database/sql` |
+| .NET | MySqlConnector | Built in |
+| PHP | PDO, with `ATTR_EMULATE_PREPARES => false` | Persistent connections, or ProxySQL |
+
+In `mysql2`, use `execute` for real prepared statements. `query` pastes the values into the text itself.
+
+## In the cloud
+
+| | AWS | Azure | Google Cloud | Oracle |
+|---|---|---|---|---|
+| MySQL as it is | RDS | Database for MySQL, flexible server | Cloud SQL | HeatWave |
+| Special | Aurora MySQL: storage shared by all replicas | | | HeatWave: reports in memory on the same data |
+
+On Kubernetes, use an operator: Oracle's MySQL Operator, or Percona's. As code, `engine = "mysql"` in the [Terraform example](/learn/databases/postgresql-apps).
+
+Check two things with each provider: which versions they have, and what they charge for **extended support** of 8.0.
+
+## Tools
+
+| For | Tools |
+|---|---|
+| Clicking | MySQL Workbench, DBeaver, phpMyAdmin. Never leave the last one open to the internet |
+| Command line | `mysql`, MySQL Shell (`mysqlsh`) with SQL, JavaScript and Python |
+| Operations | Percona Toolkit: `pt-query-digest`, `pt-heartbeat`, `pt-table-checksum` |
+| Changing big tables | gh-ost, pt-online-schema-change |
+| Proxy | ProxySQL, MySQL Router |
+| Backup | XtraBackup, MySQL Shell |
+| Migrations | Flyway, Liquibase, or your framework |
+
+<Note kind="trap" title="Common mistake: kill -9">
+The server hangs, someone uses `kill -9`, and it starts recovering. That takes 20 minutes, and looks as if nothing happened. Someone kills it again, and it begins anew. Leave it alone and read the log. It shows the progress.
+</Note>
+
+## Interview questions
+
+<Check q="Threads_running is at 200, normally it's 8. What's going on?">
+Requests come in faster than they finish. Either a lock makes everyone wait, or one query suddenly became slow, or the disk did. Look at the process list: are they all in the same state, at the same query?
+</Check>
+<Check q="How do you find out whether a replica really has the same data?">
+Not by the replication status, which only says that no error happened. Compare checksums piece by piece with `pt-table-checksum`.
+</Check>
+
+## Try it yourself
+
+1. Run the upgrade checker against a copy of your oldest server.
+2. Write down for one of your systems: who gets woken up, by which number, and what's the first command they type?

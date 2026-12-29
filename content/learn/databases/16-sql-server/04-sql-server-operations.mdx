@@ -1,0 +1,163 @@
+---
+title: "Running SQL Server: availability, backup, security, Azure"
+summary: Recovery models and restores to the minute, availability groups, logins and encryption, monitoring, drivers, the cloud, and interview questions.
+level: Advanced
+needs: [sql-server, sql-server-tuning]
+goals: ["Choose a recovery model and restore to a point in time", "Explain availability groups", "Secure and monitor an instance"]
+icon: server
+untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
+checked: 2026-12-29
+takeaways: ["`FULL` recovery without log backups is the classic outage.", "Availability groups: up to three replicas in step with automatic failover, and more that lag a little.", "Verify by restoring. `CHECKDB` on the restored copy, and you've tested both."]
+related: [sql-server, postgresql-replication, postgresql-backup, cloud/relational-databases]
+sources: [["Back up and restore overview", "https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/back-up-and-restore-of-sql-server-databases"], ["Recovery models", "https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/recovery-models-sql-server"], ["Always On availability groups", "https://learn.microsoft.com/en-us/sql/database-engine/availability-groups/windows/overview-of-always-on-availability-groups-sql-server"], ["Securing SQL Server", "https://learn.microsoft.com/en-us/sql/relational-databases/security/securing-sql-server"], ["Azure SQL documentation", "https://learn.microsoft.com/en-us/azure/azure-sql/"]]
+---
+## Backup starts with the recovery model
+
+| Model | The log | You can go back to |
+|---|---|---|
+| `SIMPLE` | Reuses itself after each checkpoint | The last full or differential backup |
+| `FULL` | Keeps everything **until you back it up** | Any second |
+| `BULK_LOGGED` | Like full, with short entries for large loads | Any second, except inside such a load |
+
+```sql
+BACKUP DATABASE shop TO DISK = '/backup/shop_full.bak' WITH COMPRESSION, CHECKSUM, INIT;       -- Sunday
+BACKUP DATABASE shop TO DISK = '/backup/shop_diff.bak' WITH DIFFERENTIAL, COMPRESSION, CHECKSUM, INIT;  -- daily
+BACKUP LOG shop TO DISK = '/backup/shop_1645.trn' WITH COMPRESSION, CHECKSUM;                  -- every 10 minutes
+```
+
+A **differential** backup has everything since the last full one. So for a restore you need the full one, the **latest** differential, and all logs after it. Version 2025 can compress with ZSTD: `WITH COMPRESSION (ALGORITHM = ZSTD)`. Backups can also go directly to Azure or to storage that speaks S3 (`TO URL`).
+
+**Back to 16:41:59:**
+
+```sql
+BACKUP LOG shop TO DISK = '/backup/shop_tail.trn' WITH NORECOVERY;       -- save the last minutes first!
+RESTORE DATABASE shop FROM DISK = '/backup/shop_full.bak' WITH NORECOVERY, REPLACE;
+RESTORE DATABASE shop FROM DISK = '/backup/shop_diff.bak' WITH NORECOVERY;
+RESTORE LOG shop FROM DISK = '/backup/shop_1640.trn' WITH NORECOVERY;
+RESTORE LOG shop FROM DISK = '/backup/shop_1645.trn' WITH RECOVERY, STOPAT = '2026-12-29 16:41:59';
+```
+
+`NORECOVERY` means "more is coming". The first line, the *tail of the log*, is what people forget. After `WITH RECOVERY` nothing more can be added.
+
+As in [every database](/learn/databases/postgresql-backup): restore under **another name** first (`WITH MOVE …`), and copy over what's missing.
+
+**Checking for damage**: `DBCC CHECKDB (shop) WITH NO_INFOMSGS`, weekly. If it finds something, restore. `REPAIR_ALLOW_DATA_LOSS` does exactly what it says.
+
+Nearly everyone uses Ola Hallengren's free scripts for backups, checks and index care. SQL Server Agent runs them by the clock (not in Express).
+
+## High availability
+
+```mermaid One primary, its copies, and a listener that always points to the right one.
+flowchart TD
+  A[App] --> L[Listener]
+  L --> P[(Primary)]
+  P -->|synchronous| S1[(Secondary, same city)]
+  P -->|asynchronous| S2[(Secondary, far away)]
+  R[Reports] --> S1
+  class P look
+```
+
+An **availability group** sends the log of one or more databases to other servers.
+
+| | Synchronous | Asynchronous |
+|---|---|---|
+| A commit waits | Yes | No |
+| Can be lost | Nothing | Seconds |
+| Failover | Automatic is possible | By hand |
+| For | The same region | Another region |
+
+Up to nine copies, five of them in step. Who decides is a cluster below it: Windows Server Failover Clustering, or Pacemaker on Linux, with a **witness** as the odd vote. In Enterprise, secondaries may be read (`ApplicationIntent=ReadOnly` in the connection string). Standard has *basic* groups: two servers, one database, no reading.
+
+Logins, jobs and settings are **outside** of the database, and aren't copied, unless you use a *contained* availability group.
+
+Other ways: a **failover cluster instance** (two servers, one shared storage), **log shipping** (simple, with a delay), and **replication** for single tables.
+
+**Growing**: a bigger machine, readable secondaries, partitioning, columnstore for reports, and then sharding in the app. In Azure, *Hyperscale* separates computing from storage, and goes to 128 TB.
+
+## Security
+
+- **Entra ID** or Windows logins where possible. For SQL logins: long passwords. Switch off `sa`.
+- **Roles**, with rights on procedures: `GRANT EXECUTE ON SCHEMA::api TO shop_app`. The app then needs no right on any table.
+- **On the way**: `Encrypt=Strict` or `Mandatory`, with a real certificate. New drivers encrypt by default.
+- **On disk**: Transparent Data Encryption. In Standard too since 2019. **Back up the certificate** in another place, or your backups are worthless.
+- **Single columns**: Always Encrypted. Keys stay with the client, and even the DBA sees only noise.
+- **Rows**: row-level security with a predicate function. **Masking**: `ADD MASKED WITH (FUNCTION = 'email()')`, a convenience, not a protection.
+- **Auditing**: SQL Server Audit, to a file or the event log. **Ledger tables** prove that nobody changed the past.
+- Keep `xp_cmdshell` off. It runs commands on the operating system.
+
+## Monitoring
+
+| What | Where |
+|---|---|
+| Waits, top queries | [Tuning](/learn/databases/sql-server-tuning) |
+| Log full, and why | `SELECT name, log_reuse_wait_desc FROM sys.databases` |
+| Last backups | `msdb.dbo.backupset` |
+| Groups in step | `sys.dm_hadr_database_replica_states` |
+| Failed jobs | `msdb.dbo.sysjobhistory`, with mails from the Agent |
+| Space | `sys.dm_db_file_space_usage` |
+
+Brent Ozar's free `sp_Blitz` checks a server in a minute and explains each finding. It's the first thing many consultants run.
+
+**The log is full (9002)**: `log_reuse_wait_desc` tells the reason. `LOG_BACKUP`: make one. `ACTIVE_TRANSACTION`: find the oldest with `DBCC OPENTRAN`. `AVAILABILITY_REPLICA`: a secondary is behind.
+
+**Upgrades**: cumulative updates every few weeks. Major versions: restore the backup on the new server, or roll through an availability group. There's no way back to an older version.
+
+## From code
+
+```csharp
+await using var conn = new SqlConnection(connectionString);        // the pool is built in
+await conn.OpenAsync();
+await using var cmd = new SqlCommand("SELECT id, status FROM dbo.orders WHERE customer_id = @c", conn);
+cmd.Parameters.Add("@c", SqlDbType.Int).Value = 5;
+await using var r = await cmd.ExecuteReaderAsync();
+while (await r.ReadAsync()) Console.WriteLine($"{r.GetInt32(0)} {r.GetString(1)}");
+```
+
+Give the type and length of parameters. `AddWithValue` guesses, and guesses `nvarchar`, which causes the hidden conversion described in [tuning](/learn/databases/sql-server-tuning).
+
+| Language | Driver |
+|---|---|
+| .NET | `Microsoft.Data.SqlClient`, with Dapper or EF Core |
+| Java | `mssql-jdbc`. Set `sendStringParametersAsUnicode=false` for `varchar` columns |
+| Python | `mssql-python`, Microsoft's new driver, or `pyodbc` |
+| Node.js | `mssql` |
+| Go | `microsoft/go-mssqldb` |
+
+Migrations: EF Core, Flyway, or a DACPAC, which compares the wanted state with the real one.
+
+## In the cloud
+
+| | You look after | Good for |
+|---|---|---|
+| **Azure SQL Database** | Queries and schema | New apps. Can scale to zero |
+| **Azure SQL Managed Instance** | The same | Moving existing servers with jobs and several databases |
+| **SQL Server on a virtual machine** | Everything | Special needs, old versions |
+| **AWS RDS, Google Cloud SQL** | Queries and schema | If the rest is there already |
+
+The licence is included or brought along (*Azure Hybrid Benefit*). On Kubernetes, containers work, but availability groups there need a third-party product.
+
+## Moving
+
+To PostgreSQL: `pgloader` or Babelfish, which lets PostgreSQL understand part of T-SQL. The work lies in the procedures. From Oracle, MySQL and others to here: Microsoft's SSMA.
+
+## Interview questions
+
+<Check q="The log file is 900 GB, the database 20 GB. What happened, and what do you do?">
+`FULL` recovery without log backups. Take one, or switch to `SIMPLE` if nobody needs to go back to a moment. Then shrink the log file **once** to a sensible size, and set up log backups every few minutes.
+</Check>
+<Check q="Differential or log backups?">
+Both. The differential shortens the restore, since you skip all logs before it. The logs give you every minute.
+</Check>
+<Check q="Automatic failover didn't happen. Why?">
+The secondary wasn't `SYNCHRONIZED`, or the mode is asynchronous or manual, or the cluster had no majority, or it had failed over too often within a few hours and gave up.
+</Check>
+<Check q="Cluster instance or availability group?">
+The cluster instance protects the whole instance with one copy of the data on shared storage. The availability group has several copies, per database, also far away and readable. For protection from losing the storage, the second.
+</Check>
+<Check q="Design question: 2,000 orders a minute, and live dashboards on the same data.">
+Orders in normal tables with read committed snapshot. A nonclustered columnstore index on the order lines for the dashboards, or a readable secondary if they disturb. Aggregates for the last minute in an indexed view. Not `NOLOCK`.
+</Check>
+
+## A project to try
+
+**A shop that you break on purpose.** In Docker: load the [sample tables](/data/shop.sql), and write `place_order` from [T-SQL](/learn/databases/sql-server-tsql). Set `FULL`, take a full and two log backups. Then `DELETE FROM order_items`. Bring back exactly the minute before, under the name `shop_rescue`, and copy the lines over with a single `INSERT … SELECT`. Write down how long it took, and where you hesitated.

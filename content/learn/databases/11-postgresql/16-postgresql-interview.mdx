@@ -1,0 +1,199 @@
+---
+title: PostgreSQL interview questions
+summary: Thirty questions from beginner to architect, with short answers, five queries to write, and four situations to think through.
+level: Advanced
+needs: [postgresql]
+goals: ["Answer the common questions in two sentences", "Write the typical queries without help", "Think aloud through a production problem"]
+icon: brain
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["Good answers name a trade-off. \"It depends\" is only right if you say on what.", "For every outage question: what do I see, what do I check first, how do I stop the damage, how do I prevent it?"]
+related: [postgresql-queries, postgresql-transactions, postgresql-performance, postgresql-replication]
+sources: [["PostgreSQL 19 documentation", "https://www.postgresql.org/docs/19/index.html"], ["The Internals of PostgreSQL", "https://www.interdb.jp/pg/"]]
+---
+Cover the answer, say yours aloud, then compare. The last two parts are what senior interviews are really about.
+
+## Beginner
+
+<Check q="What is PostgreSQL, in two sentences?">
+A free, open-source relational database that speaks SQL and guarantees ACID transactions. It's known for being correct, for rich types such as JSON and ranges, and for extensions such as PostGIS.
+</Check>
+<Check q="DELETE, TRUNCATE, DROP?">
+`DELETE` removes chosen rows, fires triggers, and leaves dead rows to be vacuumed. `TRUNCATE` empties the whole table at once. `DROP` removes the table itself. All three can be rolled back in PostgreSQL.
+</Check>
+<Check q="What does an index cost?">
+Space, slower writes, and memory in the cache. And it prevents cheap HOT updates if the column changes often.
+</Check>
+<Check q="text or varchar(n)?">
+They're stored in the same way and are equally fast. Take `text`, and add a length only if there's a real rule.
+</Check>
+<Check q="How do you find duplicates?">
+`SELECT email, count(*) FROM t GROUP BY email HAVING count(*) > 1`. To remove them, use `row_number() OVER (PARTITION BY email ORDER BY id)` and delete all with a number above 1.
+</Check>
+<Check q="What does NULL = NULL give?">
+NULL, which counts as not true. Use `IS NULL`, or `IS NOT DISTINCT FROM` for comparing two columns.
+</Check>
+<Check q="Inner, left and full join?">
+Inner keeps only pairs. Left keeps everything from the left side. Full keeps everything from both.
+</Check>
+
+## Intermediate
+
+<Check q="What happens on an UPDATE?">
+A new version of the row is written, the old one gets marked with the transaction's number. All indexes get a new entry, unless it's a HOT update. The old version is removed by vacuum once no transaction can see it any more.
+</Check>
+<Check q="Why is count(*) slow on a big table?">
+Because each transaction may see a different number of rows. So they must be counted, at best through a small index. For a rough number, use `reltuples` in `pg_class`.
+</Check>
+<Check q="What's the default isolation level and what can go wrong with it?">
+Read committed. Each statement sees a fresh snapshot. Lost updates and write skew are possible if you read, compute and write back.
+</Check>
+<Check q="How does ON CONFLICT differ from checking first?">
+Checking first leaves a gap in which someone else can insert. `ON CONFLICT` is one atomic step, based on a unique index.
+</Check>
+<Check q="Which index for a jsonb column?">
+GIN for `@>` and `?`. With `jsonb_path_ops` it's smaller and serves only `@>`. For one field that's always asked, a B-tree on `(data->>'field')`.
+</Check>
+<Check q="What does work_mem limit?">
+The memory for one sort or hash step, not for a query and not for the server. Several steps, several workers and several connections multiply it.
+</Check>
+<Check q="Why do I need a connection pool?">
+Each connection is a process. My test: 61,800 reads a second with open connections, 820 with a new connection for each. And beyond a few connections per core, throughput goes down.
+</Check>
+
+## Advanced
+
+<Check q="Transaction ID wraparound, explained simply?">
+Transaction numbers are used in a circle of four billion. Old rows must be marked as frozen before their number would count as the future. Vacuum does it. If vacuum is blocked for months, the server refuses to write in order to protect the data.
+</Check>
+<Check q="How does SERIALIZABLE work without locks on reads?">
+It's called serializable snapshot isolation. Everyone works on a snapshot, and PostgreSQL notes who read what. If reads and writes between transactions form a dangerous pattern, one of them is cancelled with 40001.
+</Check>
+<Check q="What's a full-page write?">
+The first change of a page after a checkpoint writes the whole page into the log, because a crash could leave half a page on disk. More frequent checkpoints mean more of these copies.
+</Check>
+<Check q="Streaming or logical replication?">
+Streaming: exact copy, whole cluster, same version, for failover. Logical: row changes for chosen tables, other versions possible, writable target, for upgrades and for feeding other systems.
+</Check>
+<Check q="When does the planner choose a bitmap scan?">
+When the index finds more rows than an index scan would like, but far fewer than the whole table. It also combines several indexes that way.
+</Check>
+<Check q="How do you change int to bigint on a table with a billion rows?">
+Not directly, since that rewrites and locks. Add a new `bigint` column, keep it in step with a trigger, fill it in small batches, build the unique index concurrently, then swap the names in one short transaction.
+</Check>
+
+## Write the query
+
+Use the [sample shop](/data/shop.sql). Try first.
+
+**1. Customers who have never ordered.**
+
+```sql pg
+SELECT name FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+```
+```text out
+    name
+-------------
+ Vikram Shah
+(1 row)
+```
+
+**2. The most recent order of each customer, with its total.**
+
+```sql pg
+SELECT DISTINCT ON (c.id) c.name, o.id, o.ordered_on,
+       (SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = o.id) AS total
+FROM customers c JOIN orders o ON o.customer_id = c.id
+ORDER BY c.id, o.ordered_on DESC;
+```
+```text out
+    name     | id  | ordered_on |  total
+-------------+-----+------------+---------
+ Asha Rao    | 106 | 2026-11-02 | 2620.00
+ Ravi Kumar  | 102 | 2026-09-17 | 2400.00
+ Meera Iyer  | 104 | 2026-10-08 | 1150.00
+ John Mathew | 107 | 2026-11-19 | 1250.00
+ Sara Khan   | 108 | 2026-12-01 | 2400.00
+(5 rows)
+```
+
+**3. Each product's share of total sales, in percent.**
+
+```sql pg
+SELECT p.name, round(100 * sum(i.quantity * i.unit_price) / sum(sum(i.quantity * i.unit_price)) OVER (), 1) AS percent
+FROM order_items i JOIN products p ON p.id = i.product_id
+GROUP BY p.id ORDER BY percent DESC LIMIT 3;
+```
+```text out
+        name         | percent
+---------------------+---------
+ Pressure cooker 5 L |    34.7
+ Desk lamp           |    24.2
+ Filter coffee 500 g |    11.9
+(3 rows)
+```
+
+**4. Everyone below Arjun, at any depth.**
+
+```sql pg
+WITH RECURSIVE below AS (
+  SELECT id, name, 1 AS depth FROM employees WHERE manager_id = 2
+  UNION ALL
+  SELECT e.id, e.name, b.depth + 1 FROM employees e JOIN below b ON e.manager_id = b.id
+)
+SELECT name, depth FROM below ORDER BY depth, name;
+```
+```text out
+  name  | depth
+--------+-------
+ Farida |     1
+ Kiran  |     1
+ Tom    |     2
+(3 rows)
+```
+
+**5. Pairs of products bought together more than once.**
+
+```sql pg
+SELECT a.name, b.name AS with_this, count(*) AS times
+FROM order_items x JOIN order_items y ON x.order_id = y.order_id AND x.product_id < y.product_id
+JOIN products a ON a.id = x.product_id JOIN products b ON b.id = y.product_id
+GROUP BY a.id, b.id HAVING count(*) > 1;
+```
+```text out
+        name         |   with_this   | times
+---------------------+---------------+-------
+ Filter coffee 500 g | Steel tumbler |     2
+(1 row)
+```
+
+## Situations
+
+**"Since this morning, the checkout takes eight seconds."**
+
+<Check q="How do you go about it?">
+First: everything or only the checkout? What changed: a release, a new index, a data import? Then `pg_stat_activity`: is it waiting (`Lock`) or working? If it's a lock, find the one at the front. If it's working, take the slow query, compare its plan with what's expected: a sequential scan, a wrong estimate? Stop the damage first (roll back the release, `ANALYZE`, create the index concurrently), and find the deeper cause afterwards.
+</Check>
+
+**"We're growing. Next year ten times the traffic."**
+
+<Check q="What do you ask, and what do you suggest?">
+Ask about reads against writes, the size of the busy data, the top ten queries, and what must not fail. Suggest in this order: fix the queries, a pool, a bigger machine, a cache for what's read most, read replicas, partitions for the history. Sharding only when **writing** exceeds one machine, since it makes everything else harder.
+</Check>
+
+**"The primary's data centre is gone."**
+
+<Check q="What happens now, and what did you decide beforehand?">
+Beforehand: who may switch over, and how much may be lost. Then: make sure that the old primary can't come back by itself, promote the replica, point the app to it, check the last orders, and build a new replica at once, since you now have none. With asynchronous replication, work out what's missing from the last seconds, and tell the affected customers.
+</Check>
+
+**"Design the database for a multi-tenant invoicing app."**
+
+<Check q="What are the main decisions?">
+One set of tables with `tenant_id` first in each key and index, and row-level security as a safety net. Invoice numbers without gaps per tenant: a counter row locked in the same transaction, not a sequence. Money as `numeric` with a currency. Sent invoices never change, corrections are new rows. Partition by year or by tenant once it's large. Audit log. Backup with point-in-time recovery, and a way to export a single tenant.
+</Check>
+
+## Try it yourself
+
+1. Explain MVCC to someone who doesn't program. In one minute, without the word "tuple".
+2. Take question 2 above and write it with `LATERAL` and with `row_number()`. Which one is quickest for a million customers with three orders each, and why?

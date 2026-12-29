@@ -1,0 +1,216 @@
+---
+title: What MariaDB can do that MySQL can't
+summary: RETURNING, sequences, tables with a memory of their past, periods, and Oracle mode. All tried out.
+level: Intermediate
+needs: [mariadb, mysql-queries]
+goals: ["Ask a table what it contained last week", "Use RETURNING and sequences", "Write portable JSON queries"]
+icon: fn
+tested: ["MariaDB 10.11"]
+data: shop
+takeaways: ["`WITH SYSTEM VERSIONING` keeps every old version of a row, without a trigger.", "`INSERT … RETURNING` saves a second query.", "For JSON, `JSON_VALUE` and `JSON_TABLE` work in both databases."]
+related: [mariadb, mysql-queries, schema-patterns]
+sources: [["MariaDB: System-versioned tables", "https://mariadb.com/docs/server/reference/sql-structure/temporal-tables/system-versioned-tables"], ["MariaDB: INSERT...RETURNING", "https://mariadb.com/docs/server/reference/sql-statements/data-manipulation/inserting-loading-data/insertreturning"], ["MariaDB: CREATE SEQUENCE", "https://mariadb.com/docs/server/reference/sql-structure/sequences/create-sequence"], ["MariaDB: Vectors", "https://mariadb.com/docs/server/reference/sql-structure/vectors"]]
+---
+## A table that remembers
+
+"What was the price last Tuesday?" Normally you need a [history table and a trigger](/learn/databases/schema-patterns). Here, two words are enough:
+
+```sql mariadb
+CREATE TABLE prices (id INT PRIMARY KEY, name VARCHAR(40), price DECIMAL(10,2)) WITH SYSTEM VERSIONING;
+
+SET @@timestamp = UNIX_TIMESTAMP('2026-10-01 09:00:00');
+INSERT INTO prices VALUES (1, 'Coffee', 400), (2, 'Tea', 180);
+SET @@timestamp = UNIX_TIMESTAMP('2026-11-01 09:00:00');
+UPDATE prices SET price = 420 WHERE id = 1;
+SET @@timestamp = UNIX_TIMESTAMP('2026-12-01 09:00:00');
+DELETE FROM prices WHERE id = 2;
+SET @@timestamp = DEFAULT;
+
+SELECT * FROM prices;
+SELECT * FROM prices FOR SYSTEM_TIME AS OF '2026-10-15 00:00:00';
+SELECT name, price, row_start, row_end FROM prices FOR SYSTEM_TIME ALL ORDER BY id, row_start;
+```
+```text out
++----+--------+--------+
+| id | name   | price  |
++----+--------+--------+
+|  1 | Coffee | 420.00 |
++----+--------+--------+
++----+--------+--------+
+| id | name   | price  |
++----+--------+--------+
+|  1 | Coffee | 400.00 |
+|  2 | Tea    | 180.00 |
++----+--------+--------+
++--------+--------+----------------------------+----------------------------+
+| name   | price  | row_start                  | row_end                    |
++--------+--------+----------------------------+----------------------------+
+| Coffee | 400.00 | 2026-10-01 09:00:00.000000 | 2026-11-01 09:00:00.000000 |
+| Coffee | 420.00 | 2026-11-01 09:00:00.000000 | 2038-01-19 08:44:07.999999 |
+| Tea    | 180.00 | 2026-10-01 09:00:00.000000 | 2026-12-01 09:00:00.000000 |
++--------+--------+----------------------------+----------------------------+
+```
+
+(I moved the clock with `@@timestamp`, only to have something to show.)
+
+A normal query sees the present. `FOR SYSTEM_TIME AS OF` travels back. Even the deleted tea is still there.
+
+The history grows without end. Put it into partitions, and delete old ones: `PARTITION BY SYSTEM_TIME INTERVAL 1 MONTH`. And remember the law: a person who asks to be deleted must vanish from the history as well. That's what `DELETE HISTORY` is for.
+
+## Periods
+
+For what's **valid** when, as opposed to when it was stored:
+
+```sql mariadb
+CREATE TABLE stays (
+  room INT, guest VARCHAR(20), arrives DATE, leaves DATE,
+  PERIOD FOR stay (arrives, leaves),
+  UNIQUE (room, stay WITHOUT OVERLAPS)
+);
+INSERT INTO stays VALUES (1, 'Asha', '2027-01-03', '2027-01-10');
+DELETE FROM stays FOR PORTION OF stay FROM '2027-01-05' TO '2027-01-07';
+SELECT * FROM stays ORDER BY arrives;
+```
+```text out
++------+-------+------------+------------+
+| room | guest | arrives    | leaves     |
++------+-------+------------+------------+
+|    1 | Asha  | 2027-01-03 | 2027-01-05 |
+|    1 | Asha  | 2027-01-07 | 2027-01-10 |
++------+-------+------------+------------+
+```
+
+Two days cut out of the middle, and the database split the row by itself. And no double booking:
+
+```sql mariadb error
+INSERT INTO stays VALUES (1, 'Ravi', '2027-01-08', '2027-01-12');
+```
+```text out
+ERROR 1062 (23000): Duplicate entry '1-2027-01-12-2027-01-08' for key 'room'
+```
+
+## RETURNING
+
+```sql mariadb
+CREATE TABLE tickets (id INT AUTO_INCREMENT PRIMARY KEY, topic VARCHAR(40));
+INSERT INTO tickets (topic) VALUES ('Printer'), ('Login') RETURNING id, topic;
+DELETE FROM tickets WHERE id = 1 RETURNING topic;
+```
+```text out
++----+---------+
+| id | topic   |
++----+---------+
+|  1 | Printer |
+|  2 | Login   |
++----+---------+
++---------+
+| topic   |
++---------+
+| Printer |
++---------+
+```
+
+For `INSERT`, `REPLACE` and `DELETE`. `UPDATE … RETURNING` came with 13.0, for updates of a single table.
+
+## Sequences
+
+Numbers that don't belong to a table, for example for documents of several kinds:
+
+```sql mariadb
+CREATE SEQUENCE document_no START WITH 1000 INCREMENT BY 1 CACHE 100;
+SELECT NEXT VALUE FOR document_no AS a, NEXT VALUE FOR document_no AS b;
+SELECT seq FROM seq_1_to_10_step_3;
+```
+```text out
++------+------+
+| a    | b    |
++------+------+
+| 1000 | 1001 |
++------+------+
++-----+
+| seq |
++-----+
+|   1 |
+|   4 |
+|   7 |
+|  10 |
++-----+
+```
+
+The last line is something else: the SEQUENCE engine makes tables of numbers out of nothing. Handy for test data and calendars.
+
+## JSON
+
+`JSON` is another word for `LONGTEXT` with a check. The short forms `->` and `->>` exist only since 13.1:
+
+```sql mariadb
+CREATE TABLE events (id INT PRIMARY KEY, data JSON);
+INSERT INTO events VALUES (1, '{"type": "order", "items": [{"sku": "tea", "n": 2}, {"sku": "cup", "n": 1}]}');
+SELECT JSON_VALUE(data, '$.type') AS type FROM events;
+SELECT i.* FROM events, JSON_TABLE(data, '$.items[*]' COLUMNS (sku VARCHAR(20) PATH '$.sku', n INT PATH '$.n')) i;
+```
+```text out
++-------+
+| type  |
++-------+
+| order |
++-------+
++------+------+
+| sku  | n    |
++------+------+
+| tea  |    2 |
+| cup  |    1 |
++------+------+
+```
+
+```sql mariadb error
+INSERT INTO events VALUES (2, '{broken');
+```
+```text out
+ERROR 4025 (23000): CONSTRAINT `events.data` failed for `handbook_check`.`events`
+```
+
+Both functions also exist in MySQL, so this form runs in both.
+
+## Looking at a plan
+
+`EXPLAIN` as in MySQL. The version that really runs the query is a statement of its own:
+
+```sql mariadb
+ANALYZE SELECT * FROM products WHERE category = 'home';
+```
+```text out
++------+-------------+----------+------+---------------+------+---------+------+------+--------+----------+------------+-------------+
+| id   | select_type | table    | type | possible_keys | key  | key_len | ref  | rows | r_rows | filtered | r_filtered | Extra       |
++------+-------------+----------+------+---------------+------+---------+------+------+--------+----------+------------+-------------+
+|    1 | SIMPLE      | products | ALL  | NULL          | NULL | NULL    | NULL | 7    | 7.00   |   100.00 |      28.57 | Using where |
++------+-------------+----------+------+---------------+------+---------+------+------+--------+----------+------------+-------------+
+```
+
+`r_rows` and `r_filtered` are the real values, next to the estimated ones.
+
+## Others worth knowing
+
+- **Oracle mode**: `SET sql_mode = 'ORACLE'` understands much of [PL/SQL](/learn/databases/oracle-plsql), including packages. Useful for moving away from Oracle.
+- **Vectors** since 11.7: a type `VECTOR(1536)` with an index, and `VEC_DISTANCE_COSINE`.
+- **`INTERSECT` and `EXCEPT`**, `CREATE OR REPLACE TABLE`, `IF EXISTS` nearly everywhere.
+- **`DELETE … WHERE id IN (SELECT id FROM the_same_table)`** works. MySQL refuses.
+- **Invisible columns**, which `SELECT *` leaves out.
+
+<Note kind="trap" title="Common mistake: history switched on for everything">
+Each update of a versioned table leaves a row for ever. On a table with a counter that changes every second, that's 31 million rows a year. Use it for contracts, prices and rights, not for `last_seen`. Single columns can be left out with `WITHOUT SYSTEM VERSIONING`.
+</Note>
+
+## Interview questions
+
+<Check q="System time or application time?">
+System time is when the database knew something, and nobody can change it. Application time is when it's true in the world, and people correct it. A price entered in May for the first of April needs both to be explained later.
+</Check>
+<Check q="What's the difference between a sequence and AUTO_INCREMENT?">
+A sequence is an object of its own. Several tables can share it, and you can ask for the number before you insert. `AUTO_INCREMENT` belongs to one column.
+</Check>
+
+## Try it yourself
+
+1. Write the query "which prices changed in November?" on the versioned table.
+2. Do the same with triggers in MySQL. How many lines do you need?

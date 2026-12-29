@@ -1,0 +1,193 @@
+---
+title: Relationships
+summary: One to one, one to many, many to many. How to build each with keys, and what happens when a parent is deleted.
+level: Beginner
+needs: [tables-and-keys]
+goals: ["Turn \"has many\" and \"belongs to\" into foreign keys", "Build a many-to-many relationship", "Choose what happens on delete"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["One to many: the foreign key goes on the \"many\" side.", "Many to many: a third table with two foreign keys. It nearly always gets columns of its own.", "Index every foreign key column yourself in PostgreSQL. It doesn't do it for you."]
+related: [er-diagrams, normalization, join-algorithms]
+sources: [["PostgreSQL: Foreign keys", "https://www.postgresql.org/docs/current/ddl-constraints.html#DDL-CONSTRAINTS-FK"], ["MySQL: FOREIGN KEY constraints", "https://dev.mysql.com/doc/refman/9.7/en/create-table-foreign-keys.html"]]
+---
+You want the phone numbers of a customer. First idea: a column `phone`. Then someone has two. `phone2`? `phone3`? Now "find the customer with this number" must look in three columns, and the fourth number still has no home.
+
+The real question is always: **how many of these belong to how many of those?**
+
+## One to many
+
+A customer has many orders. An order has one customer. The key goes on the side of the **many**, because each order has room for exactly one customer:
+
+```mermaid The foreign key customer_id lives in orders.
+erDiagram
+  CUSTOMERS ||--o{ ORDERS : places
+  CUSTOMERS {
+    int id PK
+    text name
+  }
+  ORDERS {
+    int id PK
+    int customer_id FK
+    date ordered_on
+  }
+```
+
+This is by far the most common kind. Department and employees, album and songs, post and comments.
+
+A table may also point to **itself**. In the shop, each employee has a manager who is also an employee:
+
+```sql pg
+SELECT e.name, e.job, m.name AS manager
+FROM employees e
+LEFT JOIN employees m ON m.id = e.manager_id
+ORDER BY e.id;
+```
+```text out
+  name  |    job     | manager
+--------+------------+---------
+ Nisha  | Owner      |
+ Arjun  | Operations | Nisha
+ Divya  | Finance    | Nisha
+ Kiran  | Warehouse  | Arjun
+ Farida | Warehouse  | Arjun
+ Tom    | Driver     | Kiran
+(6 rows)
+```
+
+The owner has no manager, so `manager_id` is NULL there. `LEFT JOIN` keeps her in the list.
+
+## Many to many
+
+An order has several products. A product is in many orders. Neither side has room for a key. So you add a table in the middle, with **one row for each pair**:
+
+```mermaid order_items connects both, and carries what belongs to the pair.
+erDiagram
+  ORDERS ||--|{ ORDER_ITEMS : contains
+  PRODUCTS ||--o{ ORDER_ITEMS : "appears in"
+  ORDER_ITEMS {
+    int order_id PK
+    int product_id PK
+    int quantity
+    decimal unit_price
+  }
+```
+
+Notice `quantity` and `unit_price`. They belong neither to the order nor to the product, but to the pair. A table in the middle that starts with two keys nearly always grows. Give it a proper name: `memberships`, not `users_groups`.
+
+And why store `unit_price`, if the product has a price? Because prices change, and last year's invoice must not. The price **at that moment** is a different fact.
+
+## One to one
+
+A person has one passport. You could keep both in one table, and often you should. Split them when one part is rarely needed, very large, or secret:
+
+```sql pg
+CREATE TABLE employee_bank_details (
+  employee_id int PRIMARY KEY REFERENCES employees (id) ON DELETE CASCADE,
+  account     text NOT NULL
+);
+```
+
+The foreign key is the primary key at the same time. So there can be at most one row for each employee.
+
+## When the parent goes
+
+Delete a customer who has orders, and you'd have orders of nobody. The database stops you:
+
+```sql pg error
+DELETE FROM customers WHERE id = 1;
+```
+```text out
+ERROR:  update or delete on table "customers" violates foreign key constraint "orders_customer_id_fkey" on table "orders"
+DETAIL:  Key (id)=(1) is still referenced from table "orders".
+```
+
+You choose what should happen, for each foreign key:
+
+| `ON DELETE …` | What happens to the children | Good for |
+|---|---|---|
+| `RESTRICT` or nothing | The delete is refused | Orders of a customer. The safe default |
+| `CASCADE` | They're deleted too | Lines of an order, a user's sessions |
+| `SET NULL` | They stay, without a parent | Articles whose author left |
+| `SET DEFAULT` | They get the default parent | Rare |
+
+A quick test in a transaction, so that nothing really changes:
+
+```sql pg
+BEGIN;
+ALTER TABLE order_items
+  DROP CONSTRAINT order_items_order_id_fkey,
+  ADD CONSTRAINT order_items_order_id_fkey
+      FOREIGN KEY (order_id) REFERENCES orders (id) ON DELETE CASCADE;
+
+DELETE FROM orders WHERE id = 104;
+SELECT count(*) AS lines_left FROM order_items WHERE order_id = 104;
+ROLLBACK;
+```
+```text out
+BEGIN
+ALTER TABLE
+DELETE 1
+ lines_left
+------------
+          0
+(1 row)
+
+ROLLBACK
+```
+
+<Note kind="trap" title="Common mistake: CASCADE everywhere">
+It feels tidy. Then someone deletes one test customer, and the cascade takes orders, invoices and payments of six years with it. Use `CASCADE` only for things that make **no sense** without their parent. For everything with money in it, refuse.
+</Note>
+
+## Index your foreign keys
+
+When you delete a customer, the database must check whether any order points to them. Without an index on `orders.customer_id` it reads all orders, for each deleted customer.
+
+MySQL creates that index by itself. **PostgreSQL, Oracle and SQL Server don't.** This finds the ones you forgot in PostgreSQL:
+
+```sql pg
+SELECT c.conrelid::regclass AS table_name, a.attname AS column_name
+FROM pg_constraint c
+JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
+WHERE c.contype = 'f'
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_index i
+    WHERE i.indrelid = c.conrelid AND i.indkey[0] = c.conkey[1])
+ORDER BY 1, 2;
+```
+```text out
+ table_name  | column_name
+-------------+-------------
+ orders      | customer_id
+ order_items | product_id
+ employees   | manager_id
+(3 rows)
+```
+
+`order_items.order_id` isn't in the list, because the primary key `(order_id, product_id)` starts with it.
+
+## Should I use foreign keys at all?
+
+Some very large sites don't. The check costs a little on each write, and it can't reach across [shards](/learn/system-design/sharding). They accept orphans and clean them up later.
+
+You're probably not there. A foreign key finds bugs on the day they're written, not two years later in a report.
+
+<Trade gain={["No orphans, whatever the app does", "The structure explains itself", "The planner learns that a match always exists"]} cost={["A lookup on every insert", "Deleting needs an order: children first", "Changing big tables needs more care"]} />
+
+## Interview questions
+
+<Check q="Students and courses: how do you model it?">
+Many to many, so three tables: `students`, `courses` and `enrolments` with both keys, plus the grade and the term. The primary key is `(student_id, course_id, term)` if a course can be repeated.
+</Check>
+<Check q="Why does deleting one row from a small table take 20 seconds?">
+Probably another huge table points to it, without an index on its foreign key. Each delete reads that whole table to look for children.
+</Check>
+<Check q="How do you make sure that an order has at least one line?">
+A foreign key can't say that. Insert the order and its lines in one transaction, and check it in the app, or with a deferred constraint trigger that runs at commit.
+</Check>
+
+## Try it yourself
+
+1. Model "users follow users". Which rule stops someone from following themselves? Which one from following twice?
+2. Model "an address is used by several customers over time". Which columns belong to the pair?

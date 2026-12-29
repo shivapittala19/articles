@@ -1,0 +1,110 @@
+---
+title: "OLTP and OLAP: rows or columns"
+summary: Selling one coffee and analysing five years of coffee are different jobs. Five million rows measured on both kinds of storage.
+level: Intermediate
+needs: [kinds-of-databases]
+goals: ["Recognise which kind of work you have", "Explain why columns make reports fast", "Know when to move reports out of the main database"]
+icon: chart
+tested: ["PostgreSQL 19.0", "DuckDB 2.0.1"]
+checked: 2026-12-29
+takeaways: ["OLTP: many small reads and writes, a few rows each. Store by row.", "OLAP: few big questions over millions of rows and few columns. Store by column.", "Start with reports on a replica. Move to a columnar database when that hurts."]
+related: [kinds-of-databases, cloud/data-warehouses, system-design/event-sourcing-and-cqrs]
+sources: [["DuckDB: Why DuckDB", "https://duckdb.org/why_duckdb"], ["ClickHouse: What is a columnar database?", "https://clickhouse.com/docs/faq/general/columnar-database"], ["Stonebraker et al.: C-Store, a column-oriented DBMS", "https://www.vldb.org/archives/website/2005/program/paper/thu/p553-stonebraker.pdf"]]
+---
+Two people ask the shop's database something at the same moment.
+
+Kiran, in the warehouse: *"Order 4711, all details, please."* One row, every column.
+
+Divya, in finance: *"Turnover by city since January 2025."* Five million rows, three columns.
+
+Both use SQL. For the database, these are opposite jobs. Give Divya's job to a database made for Kiran's, and everyone waits.
+
+## Two kinds of work
+
+| | OLTP | OLAP |
+|---|---|---|
+| Stands for | Online transaction processing | Online analytical processing |
+| Asks | "This order" | "All orders of three years" |
+| Reads | A few rows, all columns | Millions of rows, few columns |
+| Writes | Many small ones, all day | Big loads, now and then |
+| People | Thousands at once | Some analysts, dashboards |
+| Must be | Correct and there within milliseconds | Quick enough to think with |
+| Design | [Normalized](/learn/databases/normalization) | [Star shape, denormalized](/learn/databases/denormalization) |
+| Products | PostgreSQL, MySQL, Oracle, SQL Server | ClickHouse, BigQuery, Snowflake, Redshift, DuckDB |
+
+## Rows or columns on disk
+
+A disk is one long line of bytes. Which byte comes next is a decision.
+
+```text
+By row:      1,Asha,Bengaluru,400 | 2,Ravi,Hyderabad,180 | 3,Meera,Chennai,90
+By column:   1,2,3 | Asha,Ravi,Meera | Bengaluru,Hyderabad,Chennai | 400,180,90
+```
+
+For Kiran, storing **by row** is perfect: everything about one order in one place. For Divya it's terrible: to add up the amounts, she drags every name and note through memory.
+
+**By column**, she reads only what she needs. And two more things help her:
+
+- **Values of one kind compress well.** A column of cities is `Bengaluru` thousands of times. It can be stored as "number 3, 812 times".
+- **The processor works on whole batches.** Adding 2,048 numbers that lie next to each other is much faster than picking one from each of 2,048 rows.
+
+## Measured
+
+Five million sales with ten columns, on one core, everything in memory:
+
+| | PostgreSQL (rows) | DuckDB (columns) |
+|---|---|---|
+| Size | 639 MB, without indexes | 184 MB |
+| `SELECT city, sum(quantity * price) … GROUP BY city` | 900 ms | **38 ms** |
+| `SELECT * … WHERE id = 4711000` | **0.11 ms** | 0.56 ms |
+| 1,000 inserts, each with its own commit | **about 150 ms** | 830 ms |
+
+Neither is "faster". For the report, columns win by a factor of 24. For single orders, rows win by five. DuckDB also lets only one process write at a time, so it wouldn't survive a morning in the shop.
+
+<Note title="Think of it like this">
+A row store is a stack of index cards, one per customer. Perfect for "show me Asha". A column store is a set of lists: all names here, all amounts there. Perfect for "add up all amounts", and annoying if Asha moves.
+</Note>
+
+## What to do in practice
+
+Go down this list, and stop as soon as it's good enough:
+
+1. **Run the report on the main database.** Fine while it's small. Set a time limit for such queries.
+2. **Prepare the numbers.** A summary table or a [materialized view](/learn/databases/postgresql-objects), refreshed each hour.
+3. **Use a [replica](/learn/system-design/replication).** Reports no longer disturb the shop.
+4. **Copy the data to a columnar database.** Nightly, or continuously with [change data capture](/learn/system-design/outbox-and-cdc).
+5. **A warehouse or lakehouse**, when several systems and teams come together. See [data warehouses](/learn/cloud/data-warehouses).
+
+```mermaid The usual shape. One side sells, the other side counts.
+flowchart TD
+  A[Shop and apps] --> O[(OLTP: PostgreSQL)]
+  O -->|changes, all the time| C[(OLAP: columnar)]
+  C --> R[Reports and dashboards]
+  class O look
+  class C range
+```
+
+**HTAP** (hybrid transactional and analytical processing) promises both in one system. Usually there are two copies inside, one by row and one by column, kept in step: TiDB with TiFlash, Oracle with its in-memory column store, SQL Server with a columnstore index next to a normal table. You save the pipeline between them, and pay with memory and with less freedom to size each side.
+
+<Note kind="trap" title="Common mistake: the Monday report">
+Every Monday at nine, someone opens the big dashboard, and the shop becomes slow. The report pushes the busy pages out of memory, and every normal query goes to disk. It looks like a mysterious weekly outage. Move the report away from the main database before you buy a bigger machine.
+</Note>
+
+<Fit yes={["Rows: anything where people change single things", "Columns: logs, events, sales history, anything you add up"]} no={["A columnar database as the only one of an app. Single updates are slow there", "A second database for reports over 200,000 rows. PostgreSQL does that in a blink"]} />
+
+## Interview questions
+
+<Check q="Why is a columnar database bad at updating one row?">
+The row is spread over as many places as it has columns, and each is compressed in big blocks. Changing one value means rewriting blocks. Most of them write a new version and clean up later.
+</Check>
+<Check q="Your report over 50 million rows takes 40 seconds. What do you try first?">
+Look at the plan. Perhaps an index or partition by date avoids reading most of it. Then a summary table. Then a replica, so that it disturbs nobody. A columnar database comes after that.
+</Check>
+<Check q="What's the difference between a data warehouse and a data lake?">
+A warehouse holds cleaned tables with a fixed structure. A lake holds raw files of all kinds, cheaply, and you decide on the structure when you read. A lakehouse puts table features such as transactions on top of the files.
+</Check>
+
+## Try it yourself
+
+1. For your own app, list the ten most frequent queries. Mark each with R (few rows) or C (many rows, few columns).
+2. Install DuckDB and run `SELECT … FROM 'file.csv'` on the largest CSV you have. No import needed.

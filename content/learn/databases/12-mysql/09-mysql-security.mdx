@@ -1,0 +1,111 @@
+---
+title: Securing MySQL
+summary: Accounts, roles, encryption on the way and on disk, auditing, and a checklist you can go through in half an hour.
+level: Intermediate
+needs: [mysql-setup]
+goals: ["Give each program only the rights it needs", "Require encrypted connections", "Encrypt files and logs"]
+icon: lock
+tested: ["MySQL 9.7.4"]
+data: shop
+takeaways: ["No app uses root, and no account is allowed from `%` without need.", "`require_secure_transport = ON` ends unencrypted logins.", "`FILE`, `SUPER`-like rights and `GRANT OPTION` don't belong to apps."]
+related: [mysql-setup, postgresql-security, system-design/api-security]
+sources: [["MySQL: Security", "https://dev.mysql.com/doc/refman/9.7/en/security.html"], ["MySQL: Using roles", "https://dev.mysql.com/doc/refman/9.7/en/roles.html"], ["MySQL: InnoDB data-at-rest encryption", "https://dev.mysql.com/doc/refman/9.7/en/innodb-data-encryption.html"]]
+---
+The general order is the same as [everywhere](/learn/databases/postgresql-security): keep strangers away, know who's there, allow little, and write down what happened. Here's how MySQL does it.
+
+## Accounts and roles
+
+```sql mysql
+DROP ROLE IF EXISTS hb_app, hb_read; DROP USER IF EXISTS 'hb_shop'@'10.0.%', 'hb_divya'@'%';
+CREATE ROLE hb_app, hb_read;
+GRANT SELECT, INSERT, UPDATE, DELETE ON handbook_check.* TO hb_app;
+GRANT SELECT (id, name, city) ON handbook_check.customers TO hb_read;
+GRANT SELECT ON handbook_check.orders TO hb_read;
+
+CREATE USER 'hb_shop'@'10.0.%' IDENTIFIED BY RANDOM PASSWORD REQUIRE SSL;
+```
+
+```sql mysql
+CREATE USER 'hb_divya'@'%' IDENTIFIED BY 'example-only-1'
+  PASSWORD EXPIRE INTERVAL 180 DAY FAILED_LOGIN_ATTEMPTS 5 PASSWORD_LOCK_TIME 1;
+GRANT hb_app TO 'hb_shop'@'10.0.%';
+GRANT hb_read TO 'hb_divya'@'%';
+SET DEFAULT ROLE ALL TO 'hb_shop'@'10.0.%', 'hb_divya'@'%';
+SHOW GRANTS FOR 'hb_divya'@'%' USING hb_read;
+DROP USER 'hb_shop'@'10.0.%', 'hb_divya'@'%'; DROP ROLE hb_app, hb_read;
+```
+```text out
++---------------------------------------------------------------------------------------+
+| Grants for hb_divya@%                                                                 |
++---------------------------------------------------------------------------------------+
+| GRANT USAGE ON *.* TO `hb_divya`@`%`                                                  |
+| GRANT SELECT (`city`, `id`, `name`) ON `handbook_check`.`customers` TO `hb_divya`@`%` |
+| GRANT SELECT ON `handbook_check`.`orders` TO `hb_divya`@`%`                           |
+| GRANT `hb_read`@`%` TO `hb_divya`@`%`                                                 |
++---------------------------------------------------------------------------------------+
+```
+
+(`handbook_check` is the name of my test database. Use yours.)
+
+- **`SET DEFAULT ROLE`** is easily forgotten. Without it, the role is granted but not active after login, and everything is "denied".
+- Rights exist for the server (`*.*`), a database, a table, a column, and a procedure.
+- After five wrong passwords, Divya is locked out for a day.
+- To change an app's password without an outage: `ALTER USER … IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD`. Both work until you say `DISCARD OLD PASSWORD`.
+
+**Never for apps**: `FILE` (reads files of the server), `PROCESS`, `CREATE USER`, `GRANT OPTION`, `SYSTEM_VARIABLES_ADMIN`.
+
+## Encryption
+
+**On the way.** MySQL creates certificates by itself. Demand encryption: `require_secure_transport = ON`. In the client, `--ssl-mode=VERIFY_IDENTITY` also checks that it's the right server.
+
+**On disk.** InnoDB can encrypt tables, and also the logs, which are easily forgotten:
+
+```sql
+ALTER TABLE customers ENCRYPTION = 'Y';
+SET PERSIST default_table_encryption = ON;
+SET PERSIST innodb_redo_log_encrypt = ON;
+SET PERSIST binlog_encryption = ON;
+```
+
+It needs a **keyring component** that holds the key. A key in a file next to the data protects from nobody. Connect a key service. An encrypted disk is simpler, and enough in most cases.
+
+**Hash functions**: `MD5()` and `SHA1()` are no longer built in. On 9.7.4 I got *FUNCTION md5 does not exist*. Use `SHA2(x, 256)`, and for passwords a slow hash such as Argon2, computed in the app.
+
+## Injection
+
+As [shown live](/learn/databases/postgresql-security): parameters, always. Note that some MySQL drivers paste the values together themselves unless you ask for real prepared statements, for example `PDO::ATTR_EMULATE_PREPARES => false` in PHP.
+
+There's no row-level security. For several tenants, use views that filter, or separate databases, and test for it.
+
+## Auditing
+
+The free edition has only the **general log**, which writes down everything and slows down the server. For more: the audit log of the Enterprise edition, or the free audit plugin in Percona Server and [MariaDB](/learn/databases/mariadb). For changes to single tables, a [trigger](/learn/databases/mysql-procedures).
+
+## Checklist
+
+- [ ] No public address, port 3306 open only for the app
+- [ ] `mysql_secure_installation` was run: no anonymous users, no `test` database
+- [ ] `SELECT user, host FROM mysql.user` shows no surprises, and `root` only for `localhost`
+- [ ] One account for each program, with a role
+- [ ] `require_secure_transport = ON`
+- [ ] Disk or tables encrypted, and logs and backups too
+- [ ] `local_infile = OFF`, `secure_file_priv` set
+- [ ] A supported version: [8.4 or 9.7](/learn/databases/mysql)
+
+<Note kind="trap" title="Common mistake: GRANT ALL ON *.*">
+Copied from a tutorial, "just until it works". Now the web app can read every database, create users, and stop the server. Grant on `shop.*`, and only the four rights an app needs. Migrations run with another account.
+</Note>
+
+## Interview questions
+
+<Check q="A role was granted, but the user gets 'command denied'. Why?">
+The role isn't active. `SET DEFAULT ROLE ALL TO …`, or switch on `activate_all_roles_on_login`.
+</Check>
+<Check q="How do you change the password of a running app without an outage?">
+With dual passwords: set the new one and retain the old one, change the app, then discard the old.
+</Check>
+
+## Try it yourself
+
+1. List all accounts of a server you run. Who may do more than needed?
+2. Connect with `--ssl-mode=DISABLED` after requiring encryption. What's the error?

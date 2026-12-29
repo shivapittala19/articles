@@ -1,0 +1,128 @@
+---
+title: Indexes, transactions and tuning in Oracle
+summary: Undo and redo, the kinds of index, reading a real plan, statistics, and where Oracle writes down what it's waiting for.
+level: Advanced
+needs: [oracle-sql, query-planner]
+goals: ["Explain read consistency with undo", "Choose between B-tree, bitmap and function-based indexes", "Read a plan with real row counts"]
+icon: chart
+untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
+checked: 2026-12-29
+takeaways: ["Readers never block writers. Old versions come from undo.", "Bitmap indexes are for warehouses. In a busy app they lock whole ranges.", "Compare E-Rows with A-Rows. Then look at the wait events."]
+related: [oracle, isolation-levels, query-planner, postgresql-indexes]
+sources: [["Oracle 19c: SQL tuning guide", "https://docs.oracle.com/en/database/oracle/oracle-database/19/tgsql/index.html"], ["Oracle 19c: Performance tuning guide", "https://docs.oracle.com/en/database/oracle/oracle-database/19/tgdba/index.html"], ["Oracle 19c: Data concurrency and consistency", "https://docs.oracle.com/en/database/oracle/oracle-database/19/cncpt/data-concurrency-and-consistency.html"], ["Oracle 26ai: Lock-free reservations", "https://docs.oracle.com/en/database/oracle/oracle-database/26/nfcoa/oltp_dbarch.html"]]
+---
+## Transactions
+
+A transaction starts with the first change. There's no `BEGIN`. Every query sees the data as it was **when the query started**, however long it runs. If a block has changed since, Oracle builds the old state from **undo**. If the undo has been overwritten meanwhile, the query ends with `ORA-01555: snapshot too old`. The cure is more undo space, or shorter queries.
+
+| Level | In Oracle |
+|---|---|
+| `READ COMMITTED` | The default. Each statement sees one moment |
+| `SERIALIZABLE` | The whole transaction sees one moment. Changing a row that others changed gives `ORA-08177`. [Write skew](/learn/databases/isolation-levels) is still possible |
+| `READ ONLY` | For consistent reports |
+
+There's no reading of uncommitted data, at any level.
+
+**Locks** are noted in the block itself, not in a list in memory. So Oracle can lock a million rows as cheaply as one, and never escalates to the table. `SELECT … FOR UPDATE [WAIT 5 | NOWAIT | SKIP LOCKED]` works as [elsewhere](/learn/databases/locks-and-deadlocks). The loser of a deadlock gets `ORA-00060`, only its last **statement** is undone, and it must roll back itself.
+
+A known trap: a foreign key without an index. Deleting a parent, or changing its key, then locks the whole child table.
+
+**Hot rows**, since 23ai: `stock NUMBER RESERVABLE CONSTRAINT enough CHECK (stock >= 0)`. Several transactions can take from the same stock without waiting for each other. Oracle keeps a journal of reservations and settles at commit.
+
+## Indexes
+
+| Kind | For |
+|---|---|
+| **B-tree** | Everything normal |
+| **Bitmap** | Columns with few values, in a warehouse. `AND` and `OR` over several of them are very quick |
+| **Function-based** | `CREATE INDEX … ON customers (UPPER(name))` |
+| **Reverse key** | Rising keys written by several RAC nodes at once. Loses range searches |
+| **Index-organized table** | The table inside its primary key, as in [InnoDB](/learn/databases/mysql-innodb) |
+| **Local or global** | On partitioned tables: one index per partition, or one over all |
+| **Text** | Words, with Oracle Text |
+| **Vector** | Similar meanings, since 23ai |
+
+One entry of a **bitmap index** stands for many rows. If someone changes one row, all of those are locked. In an app with many small changes, that's a disaster.
+
+No partial index as such, but a trick: rows whose indexed columns are all NULL aren't in the index. `CREATE INDEX open_orders ON orders (CASE status WHEN 'open' THEN 1 END)` contains only the open ones.
+
+`CREATE INDEX … ONLINE` lets people go on writing (Enterprise Edition). `ALTER INDEX … INVISIBLE` hides one from the optimizer for a test. Since 19c, *automatic indexing* can create and test indexes alone, on Oracle's own machines and in its cloud.
+
+## Read a plan
+
+`EXPLAIN PLAN` only shows a guess. Better run the query and ask what really happened:
+
+```sql
+SELECT /*+ GATHER_PLAN_STATISTICS */ c.name, SUM(o.total)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'open' GROUP BY c.name;
+
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(format => 'ALLSTATS LAST'));
+```
+
+| Column | Meaning |
+|---|---|
+| `E-Rows` | Expected |
+| `A-Rows` | Real |
+| `Starts` | How often the step ran. Compare `A-Rows` with `E-Rows × Starts` |
+| `Buffers` | Blocks read from memory |
+| `Reads` | Blocks from disk |
+
+The steps are the ones you know: `TABLE ACCESS FULL`, `INDEX RANGE SCAN`, `NESTED LOOPS`, `HASH JOIN`. See [join algorithms](/learn/databases/join-algorithms).
+
+## When it's wrong
+
+**Statistics.** They're collected each night. After a big load, do it by hand: `EXEC DBMS_STATS.GATHER_TABLE_STATS('SHOP', 'ORDERS')`. Columns that depend on each other need extended statistics, as [explained here](/learn/databases/query-planner).
+
+**Different values, one plan.** With bind variables, the plan is made for the first value. *Adaptive cursor sharing* notices when that goes wrong and keeps several plans.
+
+**The plan changed over night.** *SQL plan baselines* only let approved plans run. New ones are tested first. That's the clean answer. A hint such as `/*+ INDEX(o orders_customer) */` is the quick one.
+
+## What's it waiting for?
+
+Oracle's greatest strength is that it writes everything down. Each session notes what it's waiting for:
+
+```sql
+SELECT event, wait_class, COUNT(*) FROM v$session WHERE status = 'ACTIVE' AND type = 'USER'
+GROUP BY event, wait_class ORDER BY 3 DESC;
+
+SELECT sql_id, executions, ROUND(elapsed_time / 1e6) AS seconds, SUBSTR(sql_text, 1, 60) AS text
+FROM v$sqlarea ORDER BY elapsed_time DESC FETCH FIRST 10 ROWS ONLY;
+```
+
+| Event | Usually means |
+|---|---|
+| `db file sequential read` | Single blocks through an index. Normal, unless it's too many |
+| `db file scattered read` | Full scans |
+| `log file sync` | Waiting for commits. Too many small ones, or a slow disk |
+| `enq: TX - row lock contention` | Somebody holds the row |
+| `library cache: mutex X`, `cursor: pin S wait on X` | Too much parsing. Bind variables! |
+
+**AWR** takes a picture each hour, and the report compares two of them. **ASH** notes each second what every active session does. Both need the **Diagnostics Pack**, a paid option of the Enterprise Edition. Without the licence, use the older, free Statspack.
+
+## Memory and size
+
+`SGA_TARGET` and `PGA_AGGREGATE_TARGET`, and Oracle divides the rest by itself. For many short connections, use a [pool](/learn/system-design/connection-pools) in the app, or Oracle's own on the server (DRCP).
+
+**Partitioning** (an option that costs) is stronger than elsewhere: partitions can create themselves by interval, and be moved online. **In-Memory** keeps a second copy by column, for reports on live data.
+
+<Note kind="trap" title="Common mistake: tuning by hit ratio">
+"The buffer cache hit ratio is 99%, so all is well." A bad query that reads the same blocks a million times from memory has a wonderful ratio and eats all processors. Look at time and waits, not at ratios.
+</Note>
+
+## Interview questions
+
+<Check q="Redo and undo: what's the difference?">
+Redo repeats changes after a crash. Undo takes them back, for rollback and for showing old versions to readers. Changes to undo are themselves protected by redo.
+</Check>
+<Check q="Why is a bitmap index bad for OLTP?">
+Because one entry covers many rows. Changing one of them locks the entry, and everyone who wants to change another row of the same range waits.
+</Check>
+<Check q="A query is slow today. Where do you look?">
+What it's waiting for (`v$session`, ASH), whether its plan changed (`v$sql_plan`, AWR), whether expected and real rows differ, and whether statistics were collected last night.
+</Check>
+
+## Try it yourself
+
+1. Run a query with `GATHER_PLAN_STATISTICS` and find the step with the largest gap between E-Rows and A-Rows.
+2. Create a foreign key without an index and delete a parent in one session. What happens to inserts in the child table from another?

@@ -1,0 +1,165 @@
+---
+title: Choosing data types
+summary: Money, time, text, ids, lists and yes or no. The type that fits, in PostgreSQL, MySQL, SQL Server, Oracle and SQLite, and the mistakes that cost the most.
+level: Beginner
+needs: [tables-and-keys]
+goals: ["Store money and time without surprises", "Find the matching type in another database", "Know which types you can't easily change later"]
+icon: key
+tested: ["PostgreSQL 19.0", "MySQL 9.7.4"]
+takeaways: ["Money is `numeric`, or whole paise. Never a floating point number.", "Store moments in UTC. Store future appointments as local time plus the name of the time zone.", "The strictest type that fits is a free check on every row."]
+related: [tables-and-keys, schema-patterns, postgresql-objects]
+sources: [["PostgreSQL: Data types", "https://www.postgresql.org/docs/current/datatype.html"], ["MySQL: Data types", "https://dev.mysql.com/doc/refman/9.7/en/data-types.html"], ["SQL Server: Data types", "https://learn.microsoft.com/en-us/sql/t-sql/data-types/data-types-transact-sql"], ["Oracle: Data types", "https://docs.oracle.com/en/database/oracle/oracle-database/26/sqlrf/Data-Types.html"], ["SQLite: Datatypes", "https://www.sqlite.org/datatype3.html"]]
+---
+```sql pg
+SELECT 0.1::float8 + 0.2::float8 AS as_float, 0.1::numeric + 0.2::numeric AS as_numeric;
+```
+```text out
+      as_float       | as_numeric
+---------------------+------------
+ 0.30000000000000004 |        0.3
+(1 row)
+```
+
+The left one is how prices become wrong by one paisa, and how an accountant loses a weekend. The type of a column decides what can go into it, how it's compared, how much space it takes, and whether sums are exact.
+
+## Money
+
+Use `numeric(12,2)` (in MySQL and SQL Server also called `decimal`). It's exact. Or store whole paise in a `bigint`, which is smaller and quicker, and hope that nobody forgets to divide by 100.
+
+Add a currency column as soon as there are two of them. An amount without a currency is only a number.
+
+Avoid `float` and `double` for money, and PostgreSQL's `money` type too. It depends on a language setting of the server.
+
+## Time
+
+There are three different things, and mixing them up is a classic.
+
+| You mean | Example | Store |
+|---|---|---|
+| A moment that happened | "Paid at" | A timestamp in UTC |
+| A calendar date | Birthday, invoice date | `date` |
+| A plan in someone's local time | "Dentist, 14 March, 9:00 in Berlin" | Local date and time, **plus** `Europe/Berlin` |
+
+```sql pg
+CREATE TABLE payments (id int PRIMARY KEY, paid_at timestamptz NOT NULL);
+INSERT INTO payments VALUES (1, '2026-12-29 22:00+05:30');
+
+SET timezone = 'Asia/Kolkata';   SELECT paid_at FROM payments;
+SET timezone = 'America/New_York'; SELECT paid_at FROM payments;
+```
+```text out
+CREATE TABLE
+INSERT 0 1
+SET
+          paid_at
+---------------------------
+ 2026-12-29 22:00:00+05:30
+(1 row)
+
+SET
+        paid_at
+------------------------
+ 2026-12-29 11:30:00-05
+(1 row)
+```
+
+The same moment, shown for whoever looks. `timestamptz` doesn't store a time zone, in spite of its name. It converts to UTC when writing and back when reading. PostgreSQL's plain `timestamp` just keeps the digits, and nobody knows afterwards whose clock it was.
+
+Why is the third case special? Governments change the rules for summer time. If you converted the dentist to UTC a year ahead and the rule changes, you arrive an hour off.
+
+## Text
+
+| | PostgreSQL | MySQL |
+|---|---|---|
+| Usual choice | `text` | `varchar(n)` |
+| Is `varchar(n)` faster? | No. It's `text` with a check | It's stored in the row, `text` may be stored outside |
+| Emoji | Fine, with UTF-8 | Only with `utf8mb4`, the default since 8.0 |
+| `'asha' = 'ASHA'` | Different | Equal, by default |
+
+The last line surprises people who move from one to the other:
+
+```sql mysql
+SELECT 'asha' = 'ASHA' AS equal_by_default, 'asha' = BINARY 'ASHA' AS as_bytes;
+```
+```text out
++------------------+----------+
+| equal_by_default | as_bytes |
++------------------+----------+
+|                1 |        0 |
++------------------+----------+
+```
+
+Avoid `char(n)`. It fills up with spaces.
+
+## Yes or no, one of a few, a list
+
+**Yes or no**: `boolean`. MySQL turns it into `tinyint(1)`, and accepts 7.
+
+**One of a few**, such as a status:
+
+| Way | Good | Bad |
+|---|---|---|
+| `text` with `CHECK (status IN (…))` | Simple, easy to change | |
+| `enum` | Small, readable | Removing a value is hard |
+| A table with a foreign key | Can carry a label, an order, a colour | One more join |
+
+Start with the first. Never store `1`, `2`, `3` with the meaning in someone's head.
+
+**A list of tags**: PostgreSQL has arrays, `text[]`, and can index them. Elsewhere, and whenever the items are things of their own, use [a table in the middle](/learn/databases/relationships).
+
+**Something with changing fields**: `jsonb` in PostgreSQL, `JSON` in the others. Good for what you store and give back. Once you search by a field every day, make it a column.
+
+**Files**: not in the database. Put them into object storage and keep the address and a checksum.
+
+## The same thing in five databases
+
+| | PostgreSQL 19 | MySQL 9.7 | SQL Server 2025 | Oracle 26ai | SQLite |
+|---|---|---|---|---|---|
+| Whole number | `int`, `bigint` | `int`, `bigint` | `int`, `bigint` | `number(10)`, `number(19)` | `integer` |
+| Exact decimal | `numeric(12,2)` | `decimal(12,2)` | `decimal(12,2)` | `number(12,2)` | None. Use whole paise |
+| Text | `text` | `varchar(n)`, `text` | `nvarchar(n)`, `nvarchar(max)` | `varchar2(n)`, `clob` | `text` |
+| Moment | `timestamptz` | `datetime(6)` in UTC, or `timestamp` | `datetimeoffset` | `timestamp with time zone` | `text` or `integer` |
+| Yes or no | `boolean` | `boolean` (`tinyint(1)`) | `bit` | `boolean` since 23ai | `integer` |
+| JSON | `jsonb` | `json` | `json` since 2025 | `json` since 21c | `text`, or `jsonb` as blob |
+| Vector | `vector` with the extension pgvector | `vector` | `vector` | `vector` since 23ai | With an extension |
+| Numbered automatically | `GENERATED … AS IDENTITY` | `AUTO_INCREMENT` | `IDENTITY` | `GENERATED … AS IDENTITY` | `INTEGER PRIMARY KEY` |
+
+Two traps in that table. MySQL's `timestamp` ends in January 2038. Oracle treats empty text as NULL. And SQLite accepts text in a number column, unless you create the table as [`STRICT`](/learn/databases/sqlite-use).
+
+<Note kind="trap" title="Common mistake: int for ids">
+`int` ends at 2,147,483,647. That sounds like a lot, and a busy table of events gets there. Then every insert fails, at the busiest hour, and changing the type rewrites the whole table. `bigint` costs four bytes more. Use it for anything that grows.
+</Note>
+
+```sql pg error
+CREATE TABLE clicks (id int PRIMARY KEY);
+INSERT INTO clicks VALUES (2147483647);
+INSERT INTO clicks SELECT max(id) + 1 FROM clicks;
+```
+```text out
+CREATE TABLE
+INSERT 0 1
+ERROR:  integer out of range
+```
+
+## Small and big
+
+A smaller type means more rows per page, and that means fewer pages to read. In a table with a million rows nobody notices. With a billion rows, eight bytes per row are 8 GB, and again in each index.
+
+In PostgreSQL the **order** of columns matters a little too: put the 8-byte columns first, then the 4-byte ones, then text. Otherwise gaps appear between them.
+
+## Interview questions
+
+<Check q="Why not store dates as text?">
+`'2026-9-3'` sorts after `'2026-12-29'`. You can't add a month, the 31st of February is accepted, and it takes more space. A real date type checks and calculates.
+</Check>
+<Check q="varchar(255) everywhere. What do you say?">
+The number is an old habit from MySQL, not a decision. Ask what the longest valid value is. If there's a rule, such as two letters for a country, use it as a check. If there isn't, use `text` in PostgreSQL.
+</Check>
+<Check q="How do you store a phone number?">
+As text, in the international form `+919845012345`. It isn't a number: you never add two of them, and leading zeros matter.
+</Check>
+
+## Try it yourself
+
+1. Which types do you choose for: body temperature, an IBAN, opening hours, the result of a coin toss, a blood group?
+2. A concert starts on 12 July 2027 at 20:00 in Mumbai. Fans from ten countries buy tickets. What do you store, and what do you show?

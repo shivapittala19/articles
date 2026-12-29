@@ -1,0 +1,247 @@
+---
+title: Transactions, MVCC and VACUUM
+summary: Watch PostgreSQL keep old versions of a row, see who cleans them up, and learn why one forgotten transaction can fill a disk.
+level: Advanced
+needs: [postgresql-queries, isolation-levels]
+goals: ["Explain what an UPDATE really does", "Keep autovacuum ahead of your writes", "Use savepoints and retry correctly"]
+cover: { viz: pages/mvcc, step: 3 }
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["An UPDATE writes a new row and marks the old one. The old one stays until VACUUM.", "VACUUM can't remove what an open transaction might still need. Long transactions cause bloat.", "`VACUUM` frees space for reuse. `REPACK` gives it back to the disk."]
+related: [isolation-levels, locks-and-deadlocks, postgresql-operations, system-design/mvcc]
+sources: [["PostgreSQL: Concurrency control", "https://www.postgresql.org/docs/current/mvcc.html"], ["PostgreSQL: Routine vacuuming", "https://www.postgresql.org/docs/current/routine-vacuuming.html"], ["PostgreSQL: REPACK", "https://www.postgresql.org/docs/19/sql-repack.html"], ["PostgreSQL: Database page layout", "https://www.postgresql.org/docs/current/storage-page-layout.html"]]
+---
+In PostgreSQL, readers never wait for writers and writers never wait for readers. The trick is that it never overwrites anything. This page shows you the trick, and its price.
+
+<Viz name="pages/mvcc" />
+
+## See the versions
+
+Every row has hidden columns. `xmin` is the transaction that created this version, `xmax` the one that ended it, `ctid` its place: page and position.
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+CREATE TABLE accounts (id int PRIMARY KEY, balance int);
+INSERT INTO accounts VALUES (1, 500);
+SELECT ctid, balance FROM accounts;
+UPDATE accounts SET balance = 400 WHERE id = 1;
+UPDATE accounts SET balance = 350 WHERE id = 1;
+SELECT ctid, balance FROM accounts;
+```
+```text out
+CREATE EXTENSION
+CREATE TABLE
+INSERT 0 1
+ ctid  | balance
+-------+---------
+ (0,1) |     500
+(1 row)
+
+UPDATE 1
+UPDATE 1
+ ctid  | balance
+-------+---------
+ (0,3) |     350
+(1 row)
+```
+
+The row moved from place 1 to place 3. What's still in the page?
+
+```sql pg
+SELECT lp AS place, t_xmin <> 0 AS has_creator, t_xmax::text <> '0' AS was_replaced, t_ctid AS next_version
+FROM heap_page_items(get_raw_page('accounts', 0));
+```
+```text out
+ place | has_creator | was_replaced | next_version
+-------+-------------+--------------+--------------
+     1 | t           | t            | (0,2)
+     2 | t           | t            | (0,3)
+     3 | t           | f            | (0,3)
+(3 rows)
+```
+
+All three versions. A transaction that started before the updates still sees the first one. Each transaction has a **snapshot**: the list of transactions that were finished when it began. A version is visible if its creator is in the list and its remover isn't.
+
+It follows that `DELETE` removes nothing, `ROLLBACK` is instant, and a table that's updated all day grows.
+
+## Watch it grow, and shrink
+
+Half a million rows, each updated three times, with the cleaner switched off:
+
+| | Size |
+|---|---|
+| Fresh | 17 MB |
+| After three updates of every row | **69 MB**, 1.5 million dead rows |
+| After `VACUUM` (0.1 s) | 69 MB, but now with room for new rows |
+| After `REPACK (CONCURRENTLY)` (0.25 s) | 18 MB |
+
+`VACUUM` marks the space as free. It gives back to the disk only empty pages at the very end of the file. That's fine: the next updates fill the holes.
+
+To really shrink a table, version 19 has `REPACK`. With `CONCURRENTLY` it builds a new copy while everyone goes on working, and locks the table only for a moment at the end:
+
+```sql
+REPACK (CONCURRENTLY) orders;
+```
+
+Before version 19 there were `VACUUM FULL`, which locks out even readers for the whole time, and the extension pg_repack.
+
+## Autovacuum
+
+A background worker does this for you. It visits a table when about 20% of its rows are dead: `50 + 0.2 × rows`. For a table with 500 rows, good. For one with 500 million, 100 million dead rows is late. Version 18 added an upper limit of 100 million. Set your busy big tables lower:
+
+```sql pg
+ALTER TABLE accounts SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.02);
+
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 5;
+```
+```text out keep
+ALTER TABLE
+ relname  | n_live_tup | n_dead_tup | last_autovacuum
+----------+------------+------------+-----------------
+ accounts |          0 |          0 |
+(1 row)
+```
+
+**"Autovacuum uses so much disk, let's turn it off."** Never. It's like not taking out the rubbish because the bin lorry is loud. If it disturbs, let it run **more often** with smaller jobs, and give it more speed with `autovacuum_vacuum_cost_limit`.
+
+## What stops the cleaning
+
+`VACUUM` keeps every version that somebody **might** still need. So one old transaction holds back the cleaning in the whole database. The usual culprits:
+
+| Who | How to find it |
+|---|---|
+| A transaction someone forgot | `pg_stat_activity`, state `idle in transaction`, the oldest `xact_start` |
+| A report that runs for six hours | The same view, `active` |
+| A replication slot nobody reads | `pg_replication_slots`, `active = false` |
+| A prepared transaction, left over | `pg_prepared_xacts` |
+| A replica with `hot_standby_feedback = on` and a long query | `pg_stat_replication.backend_xmin` |
+
+```sql pg
+SELECT pid, state, now() - xact_start AS age, left(query, 40) AS query
+FROM pg_stat_activity
+WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid()
+ORDER BY xact_start LIMIT 5;
+```
+```text out
+ pid | state | age | query
+-----+-------+-----+-------
+(0 rows)
+```
+
+## The counter that runs out
+
+Transaction numbers have 32 bits, about 4 billion, and are used in a circle. Half of them count as "past". If a row stays with an old number for two billion transactions, it would suddenly be in the "future" and vanish.
+
+So `VACUUM` **freezes** old rows: it marks them as "visible to everybody, for ever". Autovacuum starts this by itself, even where it's switched off, when a table's age reaches 200 million. If cleaning is blocked for months, PostgreSQL first warns and finally refuses to write, in order to protect your data. Watch this number:
+
+```sql pg
+SELECT datname, age(datfrozenxid) < 200000000 AS healthy FROM pg_database WHERE datname = 'postgres';
+```
+```text out
+ datname  | healthy
+----------+---------
+ postgres | t
+(1 row)
+```
+
+Above 500 million, look for the reason. Above a billion, hurry.
+
+## Transactions in daily use
+
+A mistake inside a transaction spoils all of it:
+
+```sql pg error
+BEGIN;
+UPDATE accounts SET balance = balance - 50 WHERE id = 1;
+SELECT 1/0;
+SELECT balance FROM accounts;
+ROLLBACK;
+```
+```text out
+BEGIN
+UPDATE 1
+ERROR:  division by zero
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ROLLBACK
+```
+
+Oracle and MySQL carry on after an error. PostgreSQL insists that you roll back. If you expect a failure, set a **savepoint** before it:
+
+```sql pg error
+BEGIN;
+UPDATE accounts SET balance = balance - 50 WHERE id = 1;
+SAVEPOINT before_risky;
+INSERT INTO accounts VALUES (1, 0);
+ROLLBACK TO before_risky;
+COMMIT;
+SELECT balance FROM accounts;
+```
+```text out
+BEGIN
+UPDATE 1
+SAVEPOINT
+ERROR:  duplicate key value violates unique constraint "accounts_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ROLLBACK
+COMMIT
+ balance
+---------
+     300
+(1 row)
+```
+
+`psql` can do it for you on every line: `\set ON_ERROR_ROLLBACK interactive`.
+
+## Isolation and trying again
+
+| Level | In PostgreSQL |
+|---|---|
+| `READ COMMITTED` | The default. Each **statement** sees a fresh snapshot |
+| `REPEATABLE READ` | One snapshot for the whole transaction. Conflicting writes fail |
+| `SERIALIZABLE` | As if one after the other. Dangerous combinations fail |
+
+`READ UNCOMMITTED` is accepted and does the same as `READ COMMITTED`. The [tested table](/learn/databases/isolation-levels) shows what each one lets through. For the two strict levels, repeat the whole transaction on error `40001`:
+
+```py
+# needs psycopg 3 and a server
+import random, time, psycopg
+from psycopg import errors
+
+def transfer(conn, a, b, amount, tries=5):
+    for attempt in range(tries):
+        try:
+            with conn.transaction():
+                conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                conn.execute("UPDATE accounts SET balance = balance - %s WHERE id = %s", (amount, a))
+                conn.execute("UPDATE accounts SET balance = balance + %s WHERE id = %s", (amount, b))
+            return
+        except (errors.SerializationFailure, errors.DeadlockDetected):
+            time.sleep(random.uniform(0, 0.05 * 2 ** attempt))      # wait a little, differently each time
+    raise RuntimeError("gave up")
+```
+
+## Across two databases
+
+`PREPARE TRANSACTION 'x'` saves a transaction to disk, ready to commit, and `COMMIT PREPARED 'x'` finishes it, even after a crash. This is the first half of a [two-phase commit](/learn/system-design/distributed-transactions). It's off by default (`max_prepared_transactions = 0`), and with good reason: if the coordinator dies, the transaction stays open for ever, with its locks, and blocks the vacuum.
+
+<Note kind="trap" title="Common mistake: an update every second">
+`UPDATE users SET last_seen = now()` on every click. A table with 200 wide columns gets a complete new copy of the row each time. Put `last_seen` into a small table of its own, or write it once a minute. And don't index it, so that cheap [HOT updates](/learn/databases/postgresql-indexes) stay possible.
+</Note>
+
+## Interview questions
+
+<Check q="Why does a table grow although the number of rows stays the same?">
+Each update leaves a dead version. If autovacuum is too slow, or blocked by an old transaction, dead rows pile up. Look at `n_dead_tup` and at the oldest `xact_start`.
+</Check>
+<Check q="What's the difference between VACUUM, VACUUM FULL and REPACK?">
+`VACUUM` frees space inside the file and blocks nobody. `VACUUM FULL` writes the table anew and locks everyone out. `REPACK (CONCURRENTLY)`, new in 19, also writes it anew and lets people work.
+</Check>
+<Check q="How does InnoDB differ?">
+It changes the row in place and keeps the old values in an undo area. Reading old versions is slower there, but the table doesn't grow, and a background thread cleans the undo area.
+</Check>
+
+## Try it yourself
+
+1. Open a transaction in one window with `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;`. In another, update a table many times and run `VACUUM (VERBOSE)`. What does it say about rows "not yet removable"?
+2. Look at `n_tup_hot_upd` in `pg_stat_user_tables` for your busiest table. How many updates are cheap?

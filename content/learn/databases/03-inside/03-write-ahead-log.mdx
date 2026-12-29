@@ -1,0 +1,173 @@
+---
+title: The write-ahead log
+summary: What's really in the log, how recovery works step by step, and why the same log also gives you replicas, backups and change streams.
+level: Advanced
+needs: [how-a-query-runs]
+goals: ["Read real log records", "Explain redo, undo and checkpoints", "Tune checkpoints and commits knowingly"]
+cover: { viz: pages/wal, step: 3 }
+tested: ["PostgreSQL 19.0"]
+takeaways: ["No changed page reaches the table before its log record is on disk. Everything follows from that rule.", "Every record has a number, the LSN. Every page remembers the last one that changed it.", "Recovery: start at the last checkpoint, repeat what's missing, undo what never committed."]
+related: [locks-and-deadlocks, postgresql-backup, postgresql-replication, system-design/inside-a-database, system-design/outbox-and-cdc]
+sources: [["Mohan et al.: ARIES (1992)", "https://dl.acm.org/doi/10.1145/128765.128770"], ["PostgreSQL: Write-ahead logging", "https://www.postgresql.org/docs/current/wal-intro.html"], ["PostgreSQL: WAL configuration", "https://www.postgresql.org/docs/current/wal-configuration.html"], ["PostgreSQL: pg_walinspect", "https://www.postgresql.org/docs/current/pgwalinspect.html"], ["MySQL: Redo log", "https://dev.mysql.com/doc/refman/9.7/en/innodb-redo-log.html"]]
+---
+[Inside a database](/learn/system-design/inside-a-database) explains the idea: write a note to a log first, change the table later. Here we open the log and look.
+
+<Viz name="pages/wal" />
+
+## Real records
+
+PostgreSQL can show its own log. One small transaction:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS pg_walinspect;
+CREATE TABLE accounts (id int PRIMARY KEY, balance int);
+INSERT INTO accounts SELECT i, 500 FROM generate_series(1, 200) i;
+CHECKPOINT;
+
+SELECT pg_current_wal_lsn() AS start \gset
+BEGIN;
+UPDATE accounts SET balance = balance - 100 WHERE id = 1;
+UPDATE accounts SET balance = balance + 100 WHERE id = 2;
+COMMIT;
+
+SELECT start_lsn, resource_manager AS part, record_type, record_length AS bytes, fpi_length AS page_copy
+FROM pg_get_wal_records_info(:'start', pg_current_wal_lsn())
+ORDER BY start_lsn;
+```
+```text out keep
+CREATE EXTENSION
+CREATE TABLE
+INSERT 0 200
+CHECKPOINT
+BEGIN
+UPDATE 1
+UPDATE 1
+COMMIT
+ start_lsn  |    part     | record_type  | bytes | page_copy
+------------+-------------+--------------+-------+-----------
+ 1/B297A248 | XLOG        | FPI_FOR_HINT |  7273 |      7224
+ 1/B297BEB8 | Heap        | HOT_UPDATE   |    71 |         0
+ 1/B297BF00 | Heap        | HOT_UPDATE   |    72 |         0
+ 1/B297BF48 | Transaction | COMMIT       |    34 |         0
+(4 rows)
+```
+
+Three things to see:
+
+- **LSN**, the log sequence number: the position in the log, always rising. It's the clock of the database.
+- **Two small changes and one `COMMIT`.** Each change takes 71 bytes. When the last record is on disk, the transaction has happened. Before that, it hasn't.
+- **A big record first.** It holds a copy of the whole page, because this was the first time the page was touched after the checkpoint. Why that's needed comes below.
+
+Every page in the table also stores the LSN of the last record that changed it. So during recovery one comparison tells whether a change is already in the page.
+
+## After a crash
+
+The classic method is called **ARIES** (IBM, 1992). Three passes:
+
+```mermaid Recovery replays history, then takes back what never finished.
+flowchart TD
+  C[Find the last checkpoint] --> A[Analysis: which pages were changed, which transactions were open?]
+  A --> R[Redo: repeat every change that's missing in its page]
+  R --> U[Undo: take back open transactions]
+  U --> O[Open for business]
+  class R look
+  class U clash
+```
+
+It sounds odd to repeat changes of transactions that never committed, only to undo them. But repeating **everything** is simple and leaves the database in exactly the state of the crash. From there, undoing is an ordinary operation.
+
+| | How they undo |
+|---|---|
+| **InnoDB, Oracle, SQL Server** | They keep the old values: in undo segments, or in the log. Open transactions are rolled back after the crash |
+| **PostgreSQL** | No undo at all. An update writes a [new version of the row](/learn/system-design/mvcc) and leaves the old one. Without a commit record, the new version is simply never visible. `VACUUM` removes it later |
+
+That's why a `ROLLBACK` is instant in PostgreSQL, even after changing ten million rows, and can take as long as the change itself in MySQL.
+
+## Half a page
+
+A page has 8 KB, and most disks only promise to write 4 KB at once. If the power fails in between, the page is half old and half new, and no log record can repair that.
+
+- **PostgreSQL** copies the **whole page** into the log the first time it changes after a checkpoint (`full_page_writes`). That's the big record above. Empty space in the page is left out.
+- **InnoDB** first writes pages to a separate area, the doublewrite buffer, then to their place.
+
+This is why the log grows quickly right after each checkpoint, and why checkpoints that come too often make everything slower.
+
+## Checkpoints
+
+A checkpoint writes all changed pages to the tables and notes: "everything before this LSN is in the files." The older log is no longer needed for recovery.
+
+| | Often | Rarely |
+|---|---|---|
+| Recovery after a crash | Seconds | Minutes |
+| Log written | More, because of page copies | Less |
+| Disk load | Constant bursts | Spread out |
+
+For PostgreSQL, the usual change on a busy server is a bigger `max_wal_size` (from 1 GB to, say, 16 GB) and `checkpoint_timeout = 15min`. The size should be big enough that checkpoints are started by the clock, not by a full log:
+
+```sql pg
+SELECT num_timed > 0 OR num_requested > 0 AS had_checkpoints, name, setting, unit
+FROM pg_stat_checkpointer, pg_settings
+WHERE name IN ('max_wal_size', 'checkpoint_timeout', 'full_page_writes');
+```
+```text out keep
+ had_checkpoints |        name        | setting | unit
+-----------------+--------------------+---------+------
+ t               | checkpoint_timeout | 300     | s
+ t               | full_page_writes   | on      |
+ t               | max_wal_size       | 1024    | MB
+(3 rows)
+```
+
+If `num_requested` is much larger than `num_timed`, the log is too small.
+
+## Waiting for the disk
+
+`COMMIT` returns when the log is flushed, and flushing takes time. Several transactions that commit at the same moment share one flush. That's **group commit**, and it's why 100 connections commit far more than 100 times as much as one.
+
+You may loosen the promise, per server or per transaction:
+
+| Setting | Risk in a crash |
+|---|---|
+| PostgreSQL `synchronous_commit = off` | The last fraction of a second is missing. Never damaged |
+| MySQL `innodb_flush_log_at_trx_commit = 2` | Nothing if only MySQL crashes. About a second if the machine does |
+| MySQL `innodb_flush_log_at_trx_commit = 0` | About a second in either case |
+| PostgreSQL `fsync = off` | **Everything.** Only for tests you can throw away |
+
+## One log, many uses
+
+Once you have an exact list of all changes in order, you can do more with it:
+
+- **Replicas**: send the log to another server, which repeats it. See [PostgreSQL replication](/learn/databases/postgresql-replication).
+- **Point-in-time recovery**: an old backup plus the log since then brings you to any second. See [backup](/learn/databases/postgresql-backup).
+- **Change data capture**: decode the log into "row 7 was changed" and feed a search index or a warehouse. See [outbox and CDC](/learn/system-design/outbox-and-cdc).
+
+| Database | Recovery log | Log for replicas and change streams |
+|---|---|---|
+| PostgreSQL | WAL | The same WAL |
+| MySQL, MariaDB | InnoDB redo log | A second one, the binary log |
+| Oracle | Redo log | The same, archived |
+| SQL Server | Transaction log | The same |
+| SQLite | Rollback journal, or WAL | |
+
+MySQL has two, because the binary log existed before InnoDB. Each commit must bring both into agreement, which costs an extra step.
+
+<Note kind="trap" title="Common mistake: a slot nobody reads">
+A change stream or replica in PostgreSQL uses a *replication slot*, a promise to keep the log until it has been read. You switch off the consumer and forget the slot. The log grows until the disk is full, and then the database stops. Set `max_slot_wal_keep_size`, and put an alarm on old slots.
+</Note>
+
+## Interview questions
+
+<Check q="Why is it safe to say 'committed' while the table on disk is still old?">
+Because the log on disk contains everything needed to repeat the change. After a crash it's replayed. The table is only a snapshot that catches up.
+</Check>
+<Check q="What's an LSN good for?">
+It orders all changes. A page's LSN tells whether a record is already included. The difference between two servers' LSNs is the replication lag in bytes. A backup notes the LSN from which log is needed.
+</Check>
+<Check q="Your database restarts after a crash and takes 20 minutes. Why, and what do you change?">
+There was a lot of log since the last checkpoint, and replaying takes time. Shorten the distance between checkpoints, accept more writing, or have a standby server that takes over in seconds instead of waiting.
+</Check>
+
+## Try it yourself
+
+1. Run the example again without `CHECKPOINT` in front. What happens to `page_copy`, and why?
+2. Look at `pg_stat_wal` before and after inserting 100,000 rows, once with one commit and once with 100,000.

@@ -1,0 +1,165 @@
+---
+title: Transactions and locks in MySQL
+summary: Repeatable read that surprises, gap locks, deadlocks you can read, and the undo log that grows while you're at lunch.
+level: Advanced
+needs: [isolation-levels, mysql-innodb]
+goals: ["Predict what a locking read sees", "Read who blocks whom", "Decide whether to switch to READ COMMITTED"]
+icon: lock
+tested: ["MySQL 9.7.4"]
+data: shop
+takeaways: ["Plain SELECT reads an old snapshot. `FOR UPDATE` and `UPDATE` read the newest version.", "At repeatable read, InnoDB locks gaps too. Many deadlocks come from there.", "An UPDATE without a fitting index locks every row it reads."]
+related: [isolation-levels, locks-and-deadlocks, mysql-innodb]
+sources: [["MySQL: InnoDB locking and transaction model", "https://dev.mysql.com/doc/refman/9.7/en/innodb-locking-transaction-model.html"], ["MySQL: InnoDB multi-versioning", "https://dev.mysql.com/doc/refman/9.7/en/innodb-multi-versioning.html"], ["MySQL: Deadlocks in InnoDB", "https://dev.mysql.com/doc/refman/9.7/en/innodb-deadlocks.html"]]
+---
+```sql mysql
+START TRANSACTION;
+UPDATE products SET stock = stock - 1 WHERE id = 5;
+SAVEPOINT a;
+UPDATE products SET stock = 0;
+ROLLBACK TO a;
+COMMIT;
+SELECT id, stock FROM products WHERE id IN (4, 5);
+```
+```text out
++----+-------+
+| id | stock |
++----+-------+
+|  4 |     9 |
+|  5 |    13 |
++----+-------+
+```
+
+Without `START TRANSACTION`, each statement is a transaction of its own (`autocommit = 1`). After an error, MySQL undoes **only that statement** and goes on. The rest of the transaction is still open, and it's up to you to roll back. Two errors are special: a deadlock rolls back everything, and a lock timeout only the statement.
+
+## Old versions live in the undo log
+
+InnoDB changes a row where it is, and writes the old values into the **undo log**. A reader with an older snapshot follows this chain back until a version fits.
+
+So the table doesn't swell as in [PostgreSQL](/learn/databases/postgresql-transactions). But the undo log does, if a transaction stays open for hours. The background *purge* can't remove anything newer. The number to watch is the **history list length**:
+
+```sql mysql
+SELECT name, count >= 0 AS known FROM information_schema.innodb_metrics WHERE name = 'trx_rseg_history_len';
+SELECT trx_id, trx_started, trx_rows_locked FROM information_schema.innodb_trx ORDER BY trx_started LIMIT 5;
+```
+```text out keep
++----------------------+-------+
+| name                 | known |
++----------------------+-------+
+| trx_rseg_history_len |     1 |
++----------------------+-------+
+```
+
+Above a million, reads get slow. Look for the oldest transaction in the second list.
+
+## Repeatable read, with two kinds of sight
+
+It's MySQL's default. The snapshot is taken at the **first read**, not at `START TRANSACTION`. And:
+
+| Statement | Sees |
+|---|---|
+| `SELECT …` | The snapshot |
+| `SELECT … FOR UPDATE`, `FOR SHARE` | The newest committed version, and locks it |
+| `UPDATE`, `DELETE` | The newest too |
+
+In one transaction you can count 2 rows and then update 3. I [tried it](/learn/databases/isolation-levels). It also means that the lost update isn't prevented:
+
+```sql
+-- wrong: reads the snapshot, computes in the app, writes a stale result
+SELECT balance FROM accounts WHERE id = 1;          -- 500
+UPDATE accounts SET balance = 400 WHERE id = 1;
+
+-- right: one of these
+UPDATE accounts SET balance = balance - 100 WHERE id = 1 AND balance >= 100;
+SELECT balance FROM accounts WHERE id = 1 FOR UPDATE;
+```
+
+## Gap locks
+
+To prevent phantoms, InnoDB locks not only the rows it finds but also the **gaps** between them. Look at the locks yourself:
+
+```sql mysql
+CREATE TABLE seats (id INT PRIMARY KEY, guest VARCHAR(20));
+INSERT INTO seats VALUES (10, 'Asha'), (20, 'Ravi'), (30, 'Meera');
+START TRANSACTION;
+SELECT * FROM seats WHERE id BETWEEN 12 AND 22 FOR UPDATE;
+SELECT index_name, lock_mode, lock_data FROM performance_schema.data_locks WHERE object_name = 'seats' AND lock_type = 'RECORD' ORDER BY lock_data;
+ROLLBACK;
+```
+```text out
++----+-------+
+| id | guest |
++----+-------+
+| 20 | Ravi  |
++----+-------+
++------------+-----------+-----------+
+| index_name | lock_mode | lock_data |
++------------+-----------+-----------+
+| PRIMARY    | X         | 20        |
+| PRIMARY    | X,GAP     | 30        |
++------------+-----------+-----------+
+```
+
+`X` on 20 means the row **and** the gap before it, from 10. `X,GAP` on 30 means only the gap before 30. Until this transaction ends, nobody can insert seat 15 or 25, although neither exists.
+
+That's where a typical deadlock comes from: two transactions check "is seat 15 free?" with `FOR UPDATE`. Both get the gap lock, since gap locks don't exclude each other. Then both insert, and each waits for the other.
+
+**A way out**: insert right away and let the unique key decide. Or use `READ COMMITTED`, where gap locks nearly disappear. Many large sites run MySQL that way. With `binlog_format = ROW`, the default, it's safe for replication.
+
+## The missing index
+
+```sql mysql
+START TRANSACTION;
+UPDATE products SET stock = stock + 1 WHERE name = 'Desk lamp';
+SELECT COUNT(*) AS locked FROM performance_schema.data_locks WHERE object_name = 'products' AND lock_type = 'RECORD';
+ROLLBACK;
+```
+```text out
++--------+
+| locked |
++--------+
+|      8 |
++--------+
+```
+
+One row was changed, and all seven are locked, plus the end of the table. There's no index on `name`, so InnoDB read everything, and at repeatable read it keeps every lock. On a table with a million rows, that's how a site stops.
+
+## Who waits for whom?
+
+```sql
+SELECT waiting_pid, waiting_query, blocking_pid, blocking_query, wait_age FROM sys.innodb_lock_waits;
+KILL 4711;                                   -- the blocking connection
+SHOW ENGINE INNODB STATUS;                   -- "LATEST DETECTED DEADLOCK"
+```
+
+`innodb_print_all_deadlocks = ON` writes all of them into the error log. A waiting transaction gives up after `innodb_lock_wait_timeout`, 50 seconds by default. For a website, 5 is better.
+
+If waiting transactions hang although nothing shows up here, it's probably a **metadata lock**: `SELECT * FROM sys.schema_table_lock_waits`.
+
+## Queue and seats
+
+`FOR UPDATE SKIP LOCKED` and `NOWAIT` exist since 8.0. See [locks and deadlocks](/learn/databases/locks-and-deadlocks) for the work queue.
+
+## Across several databases
+
+`XA START`, `XA PREPARE`, `XA COMMIT` implement [two-phase commit](/learn/system-design/distributed-transactions). Transactions that were prepared and forgotten hold their locks for ever. `XA RECOVER` lists them.
+
+<Note kind="trap" title="Common mistake: DDL and hidden commits">
+`ALTER TABLE`, `CREATE INDEX`, `TRUNCATE`, and even a second `START TRANSACTION` commit what was open before. A migration that fails in the middle leaves half of its steps behind. Make each step small, and safe to repeat.
+</Note>
+
+## Interview questions
+
+<Check q="What does 'next-key lock' mean?">
+A lock on an index entry together with the gap before it. It's InnoDB's normal lock at repeatable read, and prevents others from inserting rows into the range you've read.
+</Check>
+<Check q="When does InnoDB take the snapshot?">
+At the first consistent read in the transaction. `START TRANSACTION WITH CONSISTENT SNAPSHOT` takes it at once.
+</Check>
+<Check q="Rolling back a big UPDATE takes an hour. Why?">
+Each row must be changed back with the values from the undo log, one after the other. Killing the server doesn't help: it goes on after the restart. In PostgreSQL a rollback is instant, because the old versions are still in place.
+</Check>
+
+## Try it yourself
+
+1. Repeat the count of locks after `CREATE INDEX ON products (name)`. How many are left?
+2. Produce the deadlock with the empty seat in two windows. Then do it again with `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED`.

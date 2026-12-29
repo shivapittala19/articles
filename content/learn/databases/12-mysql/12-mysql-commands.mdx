@@ -1,0 +1,149 @@
+---
+title: MySQL command reference
+summary: The commands you look up again and again, with form, example, what they return, what goes wrong, and what they lock.
+level: Beginner
+needs: [mysql-setup]
+goals: ["Find a command and its form quickly", "Know the common error numbers"]
+icon: key
+tested: ["MySQL 9.7.4"]
+data: shop
+takeaways: ["`SHOW CREATE TABLE` tells the truth about a table.", "Structure changes commit at once. Write `ALGORITHM=INSTANT` to be sure that a change is cheap.", "Check error numbers in code, not texts."]
+related: [mysql-queries, mysql-setup, postgresql-commands]
+sources: [["MySQL: SQL statements", "https://dev.mysql.com/doc/refman/9.7/en/sql-statements.html"], ["MySQL: Server error reference", "https://dev.mysql.com/doc/mysql-errors/9.7/en/server-error-reference.html"], ["MySQL: Functions and operators", "https://dev.mysql.com/doc/refman/9.7/en/functions.html"]]
+---
+## Databases and tables
+
+| Command | Form | Notes |
+|---|---|---|
+| Create a database | `CREATE DATABASE shop;` | Same as `CREATE SCHEMA` |
+| Remove it | `DROP DATABASE shop;` | No question, no way back |
+| Create a table | `CREATE TABLE t (id BIGINT AUTO_INCREMENT PRIMARY KEY, …);` | |
+| Like another | `CREATE TABLE t2 LIKE t;` | With indexes, without foreign keys |
+| From a query | `CREATE TABLE t2 AS SELECT …;` | **Without** indexes |
+| Rename | `RENAME TABLE a TO old, b TO a;` | Several at once, in one step. Good for swapping |
+| Empty | `TRUNCATE TABLE t;` | Commits. Restarts the numbering. Refused if a foreign key points to it |
+
+```sql mysql
+CREATE TABLE coupons (code VARCHAR(20) PRIMARY KEY, percent INT NOT NULL CHECK (percent BETWEEN 1 AND 90), valid_to DATE);
+ALTER TABLE coupons ADD COLUMN note TEXT, ALGORITHM=INSTANT;
+ALTER TABLE coupons MODIFY percent INT NOT NULL DEFAULT 10, RENAME COLUMN valid_to TO valid_until;
+ALTER TABLE coupons ADD INDEX by_date (valid_until), ALGORITHM=INPLACE, LOCK=NONE;
+SHOW COLUMNS FROM coupons;
+```
+```text out
++-------------+-------------+------+-----+---------+-------+
+| Field       | Type        | Null | Key | Default | Extra |
++-------------+-------------+------+-----+---------+-------+
+| code        | varchar(20) | NO   | PRI | NULL    |       |
+| percent     | int         | NO   |     | 10      |       |
+| valid_until | date        | YES  | MUL | NULL    |       |
+| note        | text        | YES  |     | NULL    |       |
++-------------+-------------+------+-----+---------+-------+
+```
+
+`MODIFY` needs the **whole** definition again. Whatever you forget, such as `NOT NULL`, is gone.
+
+```sql mysql error
+ALTER TABLE coupons MODIFY percent BIGINT NOT NULL, ALGORITHM=INSTANT;
+```
+```text out
+ERROR 1845 (0A000): ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY.
+```
+
+That error is useful. It warns you that this change would copy the table.
+
+## Rows
+
+| Command | Form | Returns |
+|---|---|---|
+| `INSERT` | `INSERT INTO t (a, b) VALUES (1, 2), (3, 4);` | `2 rows affected` |
+| Upsert | `… AS new ON DUPLICATE KEY UPDATE b = new.b;` | 1 for new, 2 for changed |
+| `UPDATE` | `UPDATE t [JOIN u ON …] SET a = 1 WHERE … [LIMIT n];` | `Rows matched: 3 Changed: 2` |
+| `DELETE` | `DELETE FROM t WHERE … LIMIT 1000;` | |
+| Over several tables | `DELETE t FROM t JOIN u ON … WHERE …;` | |
+| `LOAD DATA` | `LOAD DATA LOCAL INFILE 'f.csv' INTO TABLE t FIELDS TERMINATED BY ',';` | |
+
+Explained in [queries](/learn/databases/mysql-queries).
+
+## Functions
+
+```sql mysql
+SELECT CONCAT_WS(', ', 'Asha', NULL, 'Pune') AS a, SUBSTRING_INDEX('a@b.in', '@', -1) AS b, REGEXP_REPLACE('98-45', '[^0-9]', '') AS c, FORMAT(1234567.5, 2) AS d;
+SELECT DATE '2027-01-31' + INTERVAL 1 MONTH AS next_month, DATEDIFF('2026-12-29', '2025-01-14') AS days, DATE_FORMAT('2026-12-29', '%d.%m.%Y') AS shown, WEEKDAY('2026-12-29') AS monday_is_0;
+SELECT IFNULL(NULL, 'x') AS a, IF(3 > 2, 'yes', 'no') AS b, NULLIF(5, 5) AS c, GREATEST(1, 7, 3) AS d, 7 / 2 AS e, 7 DIV 2 AS f;
+```
+```text out
++------------+------+------+--------------+
+| a          | b    | c    | d            |
++------------+------+------+--------------+
+| Asha, Pune | b.in | 9845 | 1,234,567.50 |
++------------+------+------+--------------+
++------------+------+------------+-------------+
+| next_month | days | shown      | monday_is_0 |
++------------+------+------------+-------------+
+| 2027-02-28 |  714 | 29.12.2026 |           1 |
++------------+------+------------+-------------+
++---+-----+------+---+--------+------+
+| a | b   | c    | d | e      | f    |
++---+-----+------+---+--------+------+
+| x | yes | NULL | 7 | 3.5000 |    3 |
++---+-----+------+---+--------+------+
+```
+
+`7 / 2` is 3.5 here, and 3 in PostgreSQL. `GREATEST` returns NULL if one value is NULL. PostgreSQL ignores it.
+
+## Transactions and locks
+
+`START TRANSACTION [READ ONLY]`, `COMMIT`, `ROLLBACK`, `SAVEPOINT a`, `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED`, `SELECT … FOR UPDATE [NOWAIT | SKIP LOCKED]`, `SELECT GET_LOCK('import', 5)`.
+
+## Users
+
+`CREATE USER 'a'@'10.0.%' IDENTIFIED BY '…'`, `GRANT SELECT ON shop.* TO …`, `REVOKE …`, `SHOW GRANTS FOR …`, `ALTER USER … ACCOUNT LOCK`, `DROP USER …`. You **don't** need `FLUSH PRIVILEGES` after these. Only after editing the tables in `mysql` by hand, and you shouldn't do that.
+
+## Looking around
+
+| Command | Shows |
+|---|---|
+| `SHOW CREATE TABLE t` | The complete definition |
+| `SHOW INDEX FROM t` | Indexes |
+| `SHOW FULL PROCESSLIST` | Who's doing what |
+| `SHOW ENGINE INNODB STATUS` | Locks, last deadlock, memory |
+| `SHOW VARIABLES LIKE '%buffer%'` | Settings |
+| `SHOW GLOBAL STATUS LIKE 'Threads%'` | Counters |
+| `SHOW BINARY LOG STATUS`, `SHOW REPLICA STATUS` | Replication |
+| `EXPLAIN ANALYZE SELECT …` | The plan, really run |
+| `KILL 4711`, `KILL QUERY 4711` | Ends the connection, or only its query |
+
+## Maintenance
+
+`ANALYZE TABLE t` (statistics, quick), `OPTIMIZE TABLE t` (rebuild, gives back space), `CHECK TABLE t` (damage), `SET PERSIST name = value`, `PURGE BINARY LOGS BEFORE '2026-12-20'`.
+
+## Error numbers
+
+| Number | Means |
+|---|---|
+| 1045 | Login refused |
+| 1054 | Unknown column |
+| 1055 | [Not in GROUP BY](/learn/databases/mysql-queries) |
+| 1062 | Duplicate. Unique rule |
+| 1064 | Syntax. Look directly **before** the text it quotes |
+| 1146 | No such table. On Linux, upper and lower case matter in table names |
+| 1205 | Waited too long for a lock |
+| 1213 | Deadlock. Repeat the transaction |
+| 1364 | No value, and the column has no default |
+| 1406 | Too long |
+| 1451 | Can't delete: children exist |
+| 1452 | Can't insert: parent missing |
+| 3819 | A `CHECK` said no |
+
+## On the command line
+
+| Program | Example |
+|---|---|
+| `mysql` | `mysql -h db1 -u shop -p shop -e "SELECT 1"` |
+| `mysqlsh` | `mysqlsh shop@db1 --js` |
+| `mysqldump` | [Backup](/learn/databases/mysql-backup) |
+| `mysqladmin` | `mysqladmin ping`, `processlist`, `shutdown` |
+| `mysqlbinlog` | [Reads the binary log](/learn/databases/mysql-backup) |
+
+Never write the password after `-p` on the command line. Others on the machine can see it. Use `mysql_config_editor`, or an option file that only you can read.

@@ -1,0 +1,209 @@
+---
+title: B-trees and B+ trees
+summary: The structure under nearly every index. How it stays flat, what happens when a page is full, and why random keys cost you.
+level: Advanced
+needs: [how-a-query-runs]
+goals: ["Work out how many levels a tree needs", "Insert into a B+ tree by hand, with splits", "Explain fill factor, bloat and right-most inserts"]
+cover: { viz: pages/btree, step: 2 }
+tested: ["PostgreSQL 19.0"]
+takeaways: ["One page is one node, with hundreds of keys. So a tree over a billion rows has four or five levels.", "A full page splits in two and pushes one key up. The tree grows at the root, so all leaves are equally deep.", "Rising keys fill pages to 90%. Random keys leave them about 70% full and touch many more pages."]
+related: [hashing, postgresql-indexes, mysql-innodb, system-design/indexes, dsa/binary-search-trees]
+sources: [["Bayer and McCreight: Organization and maintenance of large ordered indices (1972)", "https://link.springer.com/article/10.1007/BF00288683"], ["PostgreSQL: B-tree implementation", "https://www.postgresql.org/docs/current/btree.html"], ["PostgreSQL: pageinspect", "https://www.postgresql.org/docs/current/pageinspect.html"], ["MySQL: The physical structure of an InnoDB index", "https://dev.mysql.com/doc/refman/9.7/en/innodb-physical-structure.html"]]
+---
+The [lesson on indexes](/learn/system-design/indexes) shows what an index does for you. This one opens it up. You need it when you ask "why is this index 40 GB?" or "why did inserts become slow?"
+
+## Why so flat?
+
+A database reads whole pages of 8 or 16 KB. One read costs the same whether you use 10 bytes of the page or all of it. So make each node of the tree **as big as a page**, and fill it with as many keys as fit.
+
+I built a table with two million numbered rows and looked inside:
+
+| | Value |
+|---|---|
+| Entries in one leaf page | 367 |
+| Leaf pages | 5,465 |
+| Pages above the leaves | 20 |
+| Steps from the root to a leaf | 2 |
+
+Each step divides the search by several hundred. That's why the height hardly grows:
+
+```python
+import math
+
+def levels(rows, per_page=367):
+    """How many levels a B+ tree needs, counting the leaves."""
+    pages, height = math.ceil(rows / per_page), 1
+    while pages > 1:
+        pages, height = math.ceil(pages / per_page), height + 1
+    return height
+
+for n in (300, 100_000, 2_000_000, 1_000_000_000):
+    print(f"{n:>13,} rows: {levels(n)} levels")
+```
+
+```text
+          300 rows: 1 levels
+      100,000 rows: 2 levels
+    2,000,000 rows: 3 levels
+1,000,000,000 rows: 4 levels
+```
+
+And the upper levels are always in memory. In practice, finding one row in a billion takes one or two reads from disk.
+
+## B-tree or B+ tree?
+
+| | B-tree (1972) | B+ tree |
+|---|---|---|
+| Rows, or pointers to them | In every node | Only in the leaves |
+| Upper nodes | Bigger, so the tree is taller | Only signposts, so the tree is flatter |
+| Leaves | Not connected | Linked to their neighbours |
+| `BETWEEN`, `ORDER BY` | Up and down through the tree | Find the first, then walk along |
+
+Relational databases use B+ trees and call them B-trees. So does everyone else.
+
+<Viz name="pages/btree" />
+
+## When a page is full
+
+This is the clever part. A page that has no room is **split**: half of the keys move to a new page, and the first key of the new page is copied into the parent as a signpost. If the parent is full too, it splits as well. In the rare case that this reaches the root, a new root appears on top.
+
+So the tree grows **upwards**, and all leaves are always at the same depth. No rotations, no rebalancing.
+
+Here's the whole thing, with only four keys per page so that you can see it happen:
+
+```python
+from bisect import bisect_right, insort
+
+class Page:
+    def __init__(self, keys=(), children=None):
+        self.keys, self.children, self.next = list(keys), children, None
+
+class BPlusTree:
+    def __init__(self, room=4):
+        self.root, self.room, self.splits = Page(), room, 0
+
+    def insert(self, key):
+        pushed = self._insert(self.root, key)
+        if pushed:                                       # the root was split: a new level
+            middle, right = pushed
+            self.root = Page([middle], [self.root, right])
+
+    def _insert(self, page, key):
+        if page.children is None:
+            insort(page.keys, key)
+        else:
+            i = bisect_right(page.keys, key)
+            pushed = self._insert(page.children[i], key)
+            if pushed:
+                page.keys.insert(i, pushed[0])
+                page.children.insert(i + 1, pushed[1])
+        if len(page.keys) <= self.room:
+            return None
+        self.splits += 1
+        half = len(page.keys) // 2
+        if page.children is None:                        # a leaf keeps all keys, and copies one up
+            right = Page(page.keys[half:])
+            right.next, page.next = page.next, right
+            middle = right.keys[0]
+        else:                                            # an upper page moves its middle key up
+            middle = page.keys[half]
+            right = Page(page.keys[half + 1:], page.children[half + 1:])
+            page.children = page.children[: half + 1]
+        page.keys = page.keys[:half]
+        return middle, right
+
+    def between(self, low, high):
+        """Go down once, then walk along the leaves."""
+        page = self.root
+        while page.children:
+            page = page.children[bisect_right(page.keys, low)]
+        out = []
+        while page:
+            for k in page.keys:
+                if k > high:
+                    return out
+                if k >= low:
+                    out.append(k)
+            page = page.next
+        return out
+```
+
+## Rising keys and random keys
+
+Real databases have a trick. If the page that splits is the **last** one, they don't cut it in half. They leave it nearly full and start a new one. With rising numbers every insert goes to the last page, so all pages end up well filled.
+
+Random keys land everywhere. Pages split in the middle and stay partly empty. I inserted two million rows with three kinds of keys into PostgreSQL 19:
+
+| Key | Time | Index | Pages filled | Log written |
+|---|---|---|---|---|
+| `bigint`, rising | 1.9 s | 43 MB | 90% | 295 MB |
+| `uuidv7()`, rises with time | 2.9 s | 60 MB | 90% | 328 MB |
+| `uuidv4()`, random | **6.5 s** | 76 MB | **71%** | 477 MB |
+
+And here everything fit into memory. Once the index is bigger than memory, random keys mean one read from disk for almost every insert, and the difference grows from three times to a hundred.
+
+In MySQL it's worse still. There, the table itself is a B+ tree in the order of the primary key, so random keys shuffle the [whole rows](/learn/databases/mysql-innodb).
+
+## Deleting
+
+Deleting a key leaves a hole. Most databases don't merge half-empty pages with their neighbours right away, because the hole is probably filled again soon. PostgreSQL only gives back pages that are **completely** empty.
+
+If you delete a lot in the middle, the index stays big and thin. That's **bloat**. Measure and repair:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+CREATE TABLE t (id int PRIMARY KEY);
+INSERT INTO t SELECT i FROM generate_series(1, 200000) i;
+DELETE FROM t WHERE id % 4 <> 0;
+VACUUM t;
+
+SELECT pg_size_pretty(pg_relation_size('t_pkey')) AS size, avg_leaf_density FROM pgstatindex('t_pkey');
+REINDEX INDEX CONCURRENTLY t_pkey;
+SELECT pg_size_pretty(pg_relation_size('t_pkey')) AS size, avg_leaf_density FROM pgstatindex('t_pkey');
+```
+```text out
+CREATE EXTENSION
+CREATE TABLE
+INSERT 0 200000
+DELETE 150000
+VACUUM
+  size   | avg_leaf_density
+---------+------------------
+ 4408 kB |            22.67
+(1 row)
+
+REINDEX
+  size   | avg_leaf_density
+---------+------------------
+ 1112 kB |            89.78
+(1 row)
+```
+
+## Fill factor
+
+`WITH (fillfactor = 70)` leaves 30% of each page free when the index is built, so that later inserts in the middle don't split at once. Worth it for random keys on a table that's written a lot. For rising keys it wastes space.
+
+## Two people in one tree
+
+While one splits a page, another may be walking down. Locking the whole path would make everyone queue at the root. PostgreSQL follows Lehman and Yao (1981): every page also knows its right neighbour and the highest key it may contain. Whoever arrives at a page that was split a moment ago notices that the key is too big, and simply steps to the right.
+
+<Note kind="trap" title="Common mistake: a wide key">
+An index on a `varchar(500)` holds 15 keys per page, not 367. More levels, more pages, less in memory. In MySQL it's worst for the primary key, because every other index contains a copy of it. Index a hash of the text, or only its first characters.
+</Note>
+
+## Interview questions
+
+<Check q="Why not a balanced binary tree, like a red-black tree?">
+It has two children for each node. For a billion rows that's 30 steps, and each could be a read from disk. A B+ tree has several hundred children, and needs four steps. In memory the difference is smaller, but B-trees still win, because neighbours are close together.
+</Check>
+<Check q="When does a B+ tree get higher?">
+Only when the root splits. That's why every leaf is at the same depth, and every lookup costs the same.
+</Check>
+<Check q="Your primary key is a random UUID and inserts got slower and slower over the year. Why?">
+The index no longer fits in memory. Every insert goes to a random page, which must first be read from disk. Switch to version 7 for new rows. They go to the end, and the old part of the index is left in peace.
+</Check>
+
+## Try it yourself
+
+1. Insert 1 to 20 in order, then the same numbers shuffled, and compare `splits`. Now add the trick with the last page.
+2. How many levels does a tree over ten billion rows have, if a page holds 100 keys?

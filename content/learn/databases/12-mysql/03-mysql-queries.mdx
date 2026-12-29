@@ -1,0 +1,270 @@
+---
+title: Writing queries in MySQL
+summary: What's different from other databases. Upserts, JSON, windows, generated columns, and seven surprises, each one tried out.
+level: Intermediate
+needs: [mysql-setup, first-database]
+goals: ["Write upserts, CTEs and window functions in MySQL's dialect", "Work with JSON and index a field inside it", "Know the seven surprises before they find you"]
+icon: fn
+tested: ["MySQL 9.7.4"]
+data: shop
+takeaways: ["There's no `RETURNING`. Use `LAST_INSERT_ID()`.", "Text comparison ignores case and accents by default.", "Keep `ONLY_FULL_GROUP_BY` and strict mode on. They stop wrong results and cut-off data."]
+related: [mysql-commands, postgresql-queries, mysql-procedures, data-types]
+sources: [["MySQL: SQL statements", "https://dev.mysql.com/doc/refman/9.7/en/sql-statements.html"], ["MySQL: INSERT ... ON DUPLICATE KEY UPDATE", "https://dev.mysql.com/doc/refman/9.7/en/insert-on-duplicate.html"], ["MySQL: The JSON data type", "https://dev.mysql.com/doc/refman/9.7/en/json.html"], ["MySQL: Server SQL modes", "https://dev.mysql.com/doc/refman/9.7/en/sql-mode.html"]]
+---
+If you know SQL, you know most of MySQL. This page is about the rest. The general part, with joins, groups and windows, is in [first database](/learn/databases/first-database) and [PostgreSQL's queries](/learn/databases/postgresql-queries), and nearly all of it runs here too.
+
+## Create, read, update, delete
+
+```sql mysql
+CREATE TABLE tickets (
+  id    BIGINT AUTO_INCREMENT PRIMARY KEY,
+  topic VARCHAR(100) NOT NULL
+);
+INSERT INTO tickets (topic) VALUES ('Printer'), ('Login');
+SELECT LAST_INSERT_ID() AS first_new_id;
+
+UPDATE products SET price = ROUND(price * 1.05, 2) WHERE category = 'office' ORDER BY id LIMIT 1;
+
+UPDATE products p JOIN order_items i ON i.product_id = p.id JOIN orders o ON o.id = i.order_id
+SET p.stock = p.stock + i.quantity
+WHERE o.status = 'cancelled';
+
+DELETE FROM tickets WHERE id = 1;
+SELECT id, name, price, stock FROM products WHERE id IN (5, 7);
+```
+```text out
++--------------+
+| first_new_id |
++--------------+
+|            1 |
++--------------+
++----+-----------------+---------+-------+
+| id | name            | price   | stock |
++----+-----------------+---------+-------+
+|  5 | Desk lamp       | 1150.00 |    15 |
+|  7 | Notebook, ruled |   94.50 |   300 |
++----+-----------------+---------+-------+
+```
+
+`LAST_INSERT_ID()` belongs to your connection, so others don't disturb it. For several rows it gives the **first** one. There's no `RETURNING`. [MariaDB](/learn/databases/mariadb-features) has it.
+
+`LIMIT` in `UPDATE` and `DELETE` is a MySQL speciality, and handy for deleting in small steps.
+
+## Insert, or update
+
+```sql mysql
+INSERT INTO products (id, name, category, price, stock)
+VALUES (10, 'Umbrella', 'home', 480, 15), (7, 'Notebook, ruled', 'office', 99, 300) AS new
+ON DUPLICATE KEY UPDATE price = new.price;
+SELECT id, name, price FROM products WHERE id IN (7, 10);
+```
+```text out
++----+-----------------+--------+
+| id | name            | price  |
++----+-----------------+--------+
+|  7 | Notebook, ruled |  99.00 |
+| 10 | Umbrella        | 480.00 |
++----+-----------------+--------+
+```
+
+`AS new` names the row you tried to insert. In older code you'll find `VALUES(price)` for it. `INSERT IGNORE` skips duplicates, and unfortunately also turns **other** errors into warnings. `REPLACE` deletes the old row and inserts a new one. With foreign keys that can delete the children as well. Avoid it.
+
+## Windows, CTEs, recursion
+
+All there since 8.0:
+
+```sql mysql
+WITH RECURSIVE team AS (
+  SELECT id, name, 1 AS level FROM employees WHERE manager_id IS NULL
+  UNION ALL
+  SELECT e.id, e.name, t.level + 1 FROM employees e JOIN team t ON e.manager_id = t.id
+)
+SELECT level, GROUP_CONCAT(name ORDER BY name SEPARATOR ', ') AS people, COUNT(*) AS n
+FROM team GROUP BY level;
+
+SELECT category, name, price, RANK() OVER (PARTITION BY category ORDER BY price DESC) AS place
+FROM products WHERE category IN ('home', 'kitchen') ORDER BY category, place;
+```
+```text out
++-------+---------------+---+
+| level | people        | n |
++-------+---------------+---+
+|     1 | Nisha         | 1 |
+|     2 | Arjun, Divya  | 2 |
+|     3 | Farida, Kiran | 2 |
+|     4 | Tom           | 1 |
++-------+---------------+---+
++----------+---------------------+---------+-------+
+| category | name                | price   | place |
++----------+---------------------+---------+-------+
+| home     | Desk lamp           | 1150.00 |     1 |
+| home     | Cotton blanket      |  890.00 |     2 |
+| home     | Umbrella            |  480.00 |     3 |
+| kitchen  | Pressure cooker 5 L | 2400.00 |     1 |
+| kitchen  | Steel tumbler       |  150.00 |     2 |
++----------+---------------------+---------+-------+
+```
+
+`GROUP_CONCAT` cuts off **silently** after 1,024 bytes. Raise `group_concat_max_len` if your lists are long.
+
+Not available: `FULL JOIN`, `DISTINCT ON`, `FILTER`, `MERGE`, materialized views. For `FILTER`, write `SUM(CASE WHEN … THEN x END)`, or shorter `SUM(status = 'open')`, since true is 1.
+
+## JSON
+
+```sql mysql
+CREATE TABLE events (
+  id   INT PRIMARY KEY,
+  data JSON NOT NULL,
+  city VARCHAR(40) GENERATED ALWAYS AS (data->>'$.user.city') STORED,
+  INDEX (city)
+);
+INSERT INTO events (id, data) VALUES
+  (1, '{"type": "login", "user": {"id": 7, "city": "Pune"}}'),
+  (2, '{"type": "order", "user": {"id": 7}, "items": [{"sku": "tea", "n": 2}, {"sku": "cup", "n": 1}]}');
+
+SELECT id, data->>'$.type' AS type, city FROM events;
+SELECT e.id, i.sku, i.n FROM events e
+JOIN JSON_TABLE(e.data, '$.items[*]' COLUMNS (sku VARCHAR(20) PATH '$.sku', n INT PATH '$.n')) i;
+UPDATE events SET data = JSON_SET(data, '$.user.city', 'Goa') WHERE id = 1;
+SELECT city FROM events WHERE id = 1;
+```
+```text out
++----+-------+------+
+| id | type  | city |
++----+-------+------+
+|  1 | login | Pune |
+|  2 | order | NULL |
++----+-------+------+
++----+------+------+
+| id | sku  | n    |
++----+------+------+
+|  2 | tea  |    2 |
+|  2 | cup  |    1 |
++----+------+------+
++------+
+| city |
++------+
+| Goa  |
++------+
+```
+
+`->` gives JSON, `->>` gives text. You can't index a JSON column directly. Take the field out into a **generated column**, as `city` above, and index that. For arrays there are multi-valued indexes: `INDEX ((CAST(data->'$.tags' AS CHAR(20) ARRAY)))`.
+
+Since 9.7 the free edition also has **JSON duality views**: a document in front, normal tables behind.
+
+## Seven surprises
+
+**1. Case and accents don't matter** in comparisons:
+
+```sql mysql
+SELECT COUNT(*) AS found FROM customers WHERE name = 'ASHA RAO';
+SELECT COUNT(*) AS found FROM customers WHERE name COLLATE utf8mb4_bin = 'ASHA RAO';
+```
+```text out
++-------+
+| found |
++-------+
+|     1 |
++-------+
++-------+
+| found |
++-------+
+|     0 |
++-------+
+```
+
+Often nice, for emails for example. But a unique column then refuses `Asha` next to `asha`.
+
+**2. Text becomes a number.** Compare a text column with a number, and each text is converted. `'abc'` is 0:
+
+```sql mysql
+SELECT 'abc' = 0 AS equal, '12 apples' + 1 AS sum;
+```
+```text out
++-------+-----+
+| equal | sum |
++-------+-----+
+|     1 |  13 |
++-------+-----+
+```
+
+Besides being wrong, it makes the index on the text column useless. Always send the right type.
+
+**3. `GROUP BY` and columns you forgot.** Older versions chose any value. Today you get an error, and that's a service:
+
+```sql mysql error
+SELECT customer_id, status, COUNT(*) FROM orders GROUP BY customer_id;
+```
+```text out
+ERROR 1055 (42000): Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'handbook_check.orders.status' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+```
+
+Don't switch off `ONLY_FULL_GROUP_BY` to get rid of it. If you really don't care which one, say so: `ANY_VALUE(status)`.
+
+**4. Too long? Strict mode refuses.**
+
+```sql mysql error
+INSERT INTO products VALUES (50, REPEAT('x', 61), 'home', 1, 1);
+```
+```text out
+ERROR 1406 (22001): Data too long for column 'name' at row 1
+```
+
+Without `STRICT_TRANS_TABLES`, the text was simply cut. Old apps sometimes switch it off. Check with `SELECT @@sql_mode`.
+
+**5. `||` means OR**, not joining text. Use `CONCAT(a, b)`. And `CONCAT` with a NULL gives NULL.
+
+**6. Structure changes commit.** `CREATE`, `ALTER` and `DROP` end your transaction, with everything before them:
+
+```sql mysql
+START TRANSACTION;
+DELETE FROM tickets;
+CREATE TABLE surprise (id INT);
+ROLLBACK;
+SELECT COUNT(*) AS tickets_left FROM tickets;
+```
+```text out
++--------------+
+| tickets_left |
++--------------+
+|            0 |
++--------------+
+```
+
+The rollback came too late. The `CREATE TABLE` had already committed the `DELETE`.
+
+**7. `TIMESTAMP` ends on 19 January 2038**, and changes with the time zone of the connection. `DATETIME(6)` in UTC lasts longer.
+
+## Pages
+
+As everywhere: not `LIMIT 100000, 20`, but `WHERE id > 100000 ORDER BY id LIMIT 20`.
+
+## Many rows
+
+```bash
+mysql --local-infile=1 shop -e "LOAD DATA LOCAL INFILE 'products.csv' INTO TABLE products
+  FIELDS TERMINATED BY ',' ENCLOSED BY '\"' LINES TERMINATED BY '\n' IGNORE 1 LINES"
+```
+
+Or in parallel with MySQL Shell: `util.importTable()`. For whole databases, see [backup](/learn/databases/mysql-backup).
+
+<Note kind="trap" title="Common mistake: OR over two columns">
+`WHERE email = ? OR phone = ?` with an index on each often reads the whole table, or merges the two indexes with some effort. Two queries with `UNION` are clear and quick.
+</Note>
+
+## Interview questions
+
+<Check q="CHAR, VARCHAR, TEXT?">
+`CHAR(n)` has a fixed length and is filled with spaces. `VARCHAR(n)` is as long as the content, up to n. `TEXT` is for long content, can't have a normal default, and can only be indexed by its first characters.
+</Check>
+<Check q="How do you write a FULL JOIN?">
+A `LEFT JOIN`, then `UNION ALL` with a `RIGHT JOIN` that keeps only rows without a partner on the left.
+</Check>
+<Check q="What's wrong with SELECT COUNT(*) on InnoDB?">
+It must count, because each transaction may see different rows. It uses the smallest index. For a rough number, ask `information_schema.tables`.
+</Check>
+
+## Try it yourself
+
+1. Try surprise 6 in PostgreSQL. What's different?
+2. Write "the newest order of each customer" with `ROW_NUMBER()`.

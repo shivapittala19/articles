@@ -1,0 +1,123 @@
+---
+title: Isolation levels, tested
+summary: Five classic conflicts, played out on PostgreSQL, MySQL and MariaDB at every level. The names are the same. The results aren't.
+level: Advanced
+needs: [acid-and-base]
+goals: ["Name the five anomalies and give an example of each", "Say what your database does at its default level", "Choose between a stronger level and a lock"]
+cover: { viz: pages/isolation, step: 2 }
+tested: ["PostgreSQL 19.0", "MySQL 9.7.4", "MariaDB 10.11"]
+checked: 2026-12-29
+takeaways: ["`REPEATABLE READ` stops a lost update in PostgreSQL, and doesn't in MySQL.", "Only `SERIALIZABLE` stops write skew. In exchange, your code must be ready to try again.", "The default is `READ COMMITTED` in PostgreSQL, Oracle and SQL Server, and `REPEATABLE READ` in MySQL and MariaDB."]
+related: [locks-and-deadlocks, postgresql-transactions, mysql-transactions, system-design/transactions, system-design/mvcc]
+sources: [["Berenson et al.: A critique of ANSI SQL isolation levels (1995)", "https://www.microsoft.com/en-us/research/publication/a-critique-of-ansi-sql-isolation-levels/"], ["PostgreSQL: Transaction isolation", "https://www.postgresql.org/docs/current/transaction-iso.html"], ["MySQL: InnoDB transaction isolation levels", "https://dev.mysql.com/doc/refman/9.7/en/innodb-transaction-isolation-levels.html"], ["MariaDB: innodb_snapshot_isolation", "https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-system-variables"], ["SQL Server: Transaction locking and row versioning", "https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide"]]
+---
+[The lesson on transactions](/learn/system-design/transactions) explains why two people at once are a problem. Here's the part most books skip: the **same** level behaves **differently** in different databases. So I wrote a small program that opens two connections and plays each conflict on real servers.
+
+## The five conflicts
+
+| Name | What happens | Example |
+|---|---|---|
+| **Dirty read** | You see a change that was never committed | A transfer that's rolled back a second later |
+| **Non-repeatable read** | You read a row twice and get two values | The price changes between page and checkout |
+| **Phantom** | You count twice, and new rows have appeared | A report where the sum doesn't match the lines |
+| **Lost update** | Both read 500, one writes 400, the other 450 | One of two withdrawals disappears |
+| **Write skew** | Both check a rule over several rows, then change different rows | Both doctors sign off, nobody is on call |
+
+<Viz name="pages/isolation" />
+
+## The result
+
+"Safe" means that the conflict couldn't happen. "Error" means that one of the two got an error and must try again, which is safe too.
+
+**PostgreSQL 19**
+
+| | Read uncommitted | Read committed (default) | Repeatable read | Serializable |
+|---|---|---|---|---|
+| Dirty read | Safe | Safe | Safe | Safe |
+| Non-repeatable read | **Happens** | **Happens** | Safe | Safe |
+| Phantom | **Happens** | **Happens** | Safe | Safe |
+| Lost update | **Happens** | **Happens** | Error | Error |
+| Write skew | **Happens** | **Happens** | **Happens** | Error |
+
+**MySQL 9.7**
+
+| | Read uncommitted | Read committed | Repeatable read (default) | Serializable |
+|---|---|---|---|---|
+| Dirty read | **Happens** | Safe | Safe | Waits |
+| Non-repeatable read | **Happens** | **Happens** | Safe | Waits |
+| Phantom | **Happens** | **Happens** | Safe for plain reads | Waits |
+| Lost update | **Happens** | **Happens** | **Happens** | Deadlock error |
+| Write skew | **Happens** | **Happens** | **Happens** | Deadlock error |
+
+MariaDB 10.11 gave exactly the same table as MySQL. From 11.6.2 on it's stricter, because `innodb_snapshot_isolation` is on by default. I switched it on in 10.11, and the lost update at repeatable read was refused with *"Record has changed since last read in table 't'"*.
+
+Read the row "lost update" once more. An app that's correct on PostgreSQL at `REPEATABLE READ` loses money on MySQL at the level with the same name.
+
+## Why they differ
+
+**PostgreSQL** gives your transaction a [snapshot](/learn/system-design/mvcc). At repeatable read, if you try to change a row that someone else changed after your snapshot, you get an error. At serializable, it also keeps track of what everyone has **read**, and cancels one transaction if the reads and writes form a dangerous circle. Nobody waits for readers.
+
+**InnoDB** (MySQL and MariaDB) gives you a snapshot too, but only for plain `SELECT`. An `UPDATE` always works on the **newest** version. So you may see one thing and change another:
+
+```text
+Transaction A (repeatable read)               Transaction B
+SELECT count(*) FROM t;          -- 2
+                                              INSERT INTO t VALUES (3, 1);
+SELECT count(*) FROM t;          -- still 2
+UPDATE t SET v = 2 WHERE v = 1;  -- 3 rows changed!
+SELECT count(*) FROM t;          -- 3
+```
+
+I ran this one too. You count two rows, change three, and then count three.
+
+At serializable, InnoDB turns every read into a locking read. That's the old way: correct, but readers and writers wait for each other, and conflicts show up as deadlocks.
+
+**Oracle** has only two levels, and its "serializable" is really a snapshot: write skew can happen there. **SQL Server** locks by default, so readers can block writers, unless you switch on `READ_COMMITTED_SNAPSHOT`, which you nearly always should. In Azure SQL it's already on.
+
+| | Default level | Reads block writes? |
+|---|---|---|
+| PostgreSQL | Read committed | No |
+| MySQL, MariaDB | Repeatable read | No, except at serializable |
+| Oracle | Read committed | No |
+| SQL Server | Read committed | Yes, unless snapshots are on |
+| SQLite | Serializable, with one writer at a time | Not in WAL mode |
+
+## What to do
+
+**Know your default, and don't rely on it for sums.** Most code never needs more than read committed, if it follows three rules:
+
+1. Change relative to the row: `SET balance = balance - 100`, not "read, compute, write 400".
+2. If you must read first and decide, read with `FOR UPDATE`.
+3. If the rule covers several rows, use `SERIALIZABLE` or a [lock on something they share](/learn/databases/locks-and-deadlocks).
+
+**Be ready to try again.** At repeatable read and serializable, an error isn't a bug. It's how the database protects you. Repeat the **whole** transaction, including the reads:
+
+| Database | Error code to repeat |
+|---|---|
+| PostgreSQL | `40001` serialization failure, `40P01` deadlock |
+| MySQL, MariaDB | `1213` deadlock, `1205` lock wait timeout |
+| SQL Server | `1205` deadlock, `3960` snapshot conflict |
+| Oracle | `ORA-08177` can't serialize, `ORA-00060` deadlock |
+
+Funny detail: `1205` means a deadlock in SQL Server and a waiting timeout in MySQL.
+
+<Note kind="trap" title="Common mistake: a transaction makes it safe">
+"It's inside a transaction, so nothing can go wrong." At the default level, all four databases let a lost update through, if your code reads a value and writes back a computed one. The transaction only promises all or nothing. Isolation is a separate setting.
+</Note>
+
+## Interview questions
+
+<Check q="Why isn't serializable the default everywhere?">
+Because it costs: waiting, or cancelled transactions that must be repeated. Most programs of the last decades have no code for repeating. A few newer databases, such as CockroachDB, did choose it as their default.
+</Check>
+<Check q="Explain write skew with an example that isn't about doctors.">
+A team has a budget of 1,000. Two people each see that 900 is spent, and each adds an expense of 100 as a new row. Both checks were right, and together they're over the budget.
+</Check>
+<Check q="What's the difference between a phantom and a non-repeatable read?">
+A non-repeatable read is about a row you've already seen: its value changed. A phantom is about new rows that match your condition the second time.
+</Check>
+
+## Try it yourself
+
+1. Open two `mysql` windows and replay the "3 rows changed" example. Then repeat it in two `psql` windows at repeatable read. What happens at the `UPDATE`?
+2. Find a place in your own code that reads a number, computes, and writes it back. Can you turn it into one statement?

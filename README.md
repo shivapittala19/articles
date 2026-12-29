@@ -31,6 +31,7 @@ You can also write on your phone: open the folder on GitHub, choose **Add file**
 | `content/learn/dsa` | Data structures and algorithms | `/learn/dsa/...` |
 | `content/learn/cloud` | AWS, Azure and Google Cloud, side by side | `/learn/cloud/...` |
 | `content/learn/system-design` | System design in nine levels, then 20 complete designs | `/learn/system-design/...` |
+| `content/learn/databases` | How databases work, then each one in depth. The plan is in its `README.md` | `/learn/databases/...` |
 | `content/learn/hld` | High-level design, ready for its first lesson | `/learn/hld/...` |
 | `content/learn/lld` | Low-level design, ready for its first lesson | `/learn/lld/...` |
 
@@ -115,6 +116,22 @@ At the top of a lesson you can also set `goals`, `takeaways`, `needs` and `relat
 ### Code that runs
 
 A `python` block is run by `npm run check`, together with the file of the same name in `tests/`. A `py` block looks the same but isn't run, for code that needs a server.
+
+### Database examples that fill themselves in
+
+Write the engine after `sql`, and leave an empty `out` block under it:
+
+````md
+```sql pg
+SELECT 1 + 1 AS two;
+```
+```text out
+```
+````
+
+`npm run check:sql -- --write my-page` runs the page on a real server and fills in what came back. Without `--write` it compares, and tells you when an example no longer does what the page says. Engines: `pg`, `mysql`, `mariadb`, `sqlite`. Add `error` after the engine if it's supposed to fail, and `keep` after `out` for results that change each time, such as timings. `scripts/check_sql.py` explains how to tell it where your servers are.
+
+For big courses, `track.yaml` can put parts into `groups`, and `see` links a part to lessons of other courses. A lesson can say its `level`, the versions it was `tested` on, or that it's `untested`. After adding lessons to Databases, run `npm run readmes`.
 
 ## Check your work
 

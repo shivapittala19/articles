@@ -1,0 +1,143 @@
+---
+title: Running MariaDB
+summary: Setup, Galera cluster, backup with mariadb-backup, upgrades and security, and everything where the MySQL pages would lead you astray.
+level: Intermediate
+needs: [mariadb, mysql-operations]
+goals: ["Install and secure a server", "Explain what Galera guarantees and what it costs", "Back up and restore with the right tool"]
+icon: server
+tested: ["MariaDB 10.11"]
+checked: 2026-12-29
+takeaways: ["Galera: every node can write, a commit is checked by all. It's as fast as the slowest node.", "Use `mariadb-backup`, never XtraBackup.", "Skipping versions is fine when upgrading. Going back isn't."]
+related: [mysql-replication, mysql-backup, mysql-security, mariadb]
+sources: [["MariaDB: Installation", "https://mariadb.com/docs/server/server-management/install-and-upgrade-mariadb"], ["MariaDB: Galera Cluster", "https://mariadb.com/docs/galera-cluster"], ["MariaDB: mariadb-backup", "https://mariadb.com/docs/server/server-usage/backup-and-restore/mariadb-backup"], ["MariaDB: Corrective releases for Galera, 2026", "https://mariadb.org/mariadb-community-server-corrective-releases/"]]
+---
+## Install
+
+```bash
+sudo apt install mariadb-server                # the version of your system
+curl -LsS https://r.mariadb.com/downloads/mariadb_repo_setup | sudo bash -s -- --mariadb-server-version=12.3
+sudo apt update && sudo apt install mariadb-server
+sudo mariadb-secure-installation
+docker run -d --name ma -e MARIADB_ROOT_PASSWORD=choose-one -v madata:/var/lib/mysql -p 127.0.0.1:3306:3306 mariadb:12.3
+```
+
+The second line runs a script from the internet with full rights. Read it first, or set up the repository by hand as the documentation shows.
+
+The programs are called `mariadb`, `mariadb-dump`, `mariadb-admin`, `mariadb-backup`. The old `mysql…` names are only links, and newer packages leave them out. Root logs in through the system user: `sudo mariadb`.
+
+Settings are in `/etc/mysql/mariadb.conf.d/`, and the important ones are [the same as in MySQL](/learn/databases/mysql-setup). Add `thread_handling = pool-of-threads` if you expect thousands of connections. There's no `SET PERSIST`. Write it into the file.
+
+```sql mariadb
+SELECT variable_name, global_value FROM information_schema.system_variables
+WHERE variable_name IN ('TRANSACTION_ISOLATION', 'TX_ISOLATION', 'THREAD_HANDLING', 'INNODB_FLUSH_LOG_AT_TRX_COMMIT', 'SYNC_BINLOG', 'INNODB_SNAPSHOT_ISOLATION')
+ORDER BY variable_name;
+```
+```text out
++--------------------------------+---------------------------+
+| variable_name                  | global_value              |
++--------------------------------+---------------------------+
+| INNODB_FLUSH_LOG_AT_TRX_COMMIT | 1                         |
+| INNODB_SNAPSHOT_ISOLATION      | OFF                       |
+| SYNC_BINLOG                    | 0                         |
+| THREAD_HANDLING                | one-thread-per-connection |
+| TX_ISOLATION                   | REPEATABLE-READ           |
++--------------------------------+---------------------------+
+```
+
+Look at the third line and the second to last. **`sync_binlog` is 0** by default, while MySQL has 1. After a crash of the machine, the newest commits may be missing in the binary log, and replicas then differ. Set it to 1, unless you run 12.3 with its new binary log inside InnoDB. And `innodb_snapshot_isolation` is on by default from 11.6.2, which [prevents lost updates](/learn/databases/isolation-levels).
+
+## Galera: everyone may write
+
+```mermaid Each commit is sent to all nodes and checked there.
+flowchart TD
+  A[App] --> M[MaxScale or HAProxy]
+  M --> N1[(Node 1)]
+  M --> N2[(Node 2)]
+  M --> N3[(Node 3)]
+  N1 <--> N2
+  N2 <--> N3
+  N1 <--> N3
+```
+
+Galera is part of MariaDB. At commit, a transaction's changes go to all nodes. Each checks whether it collides with another one. If not, it's committed everywhere.
+
+| You get | You pay |
+|---|---|
+| No loss of a confirmed commit when a node dies | Each commit takes a trip to the farthest node |
+| Every node is up to date, nearly | As fast as the slowest one |
+| Writing continues without a failover | Two nodes that change the same row: one gets a deadlock error **at commit** |
+
+Rules: three nodes or more, an odd number. Only InnoDB. A primary key everywhere. Small transactions, since a big one stops everybody. And most setups still write to **one** node, because it avoids the collisions.
+
+A read on another node may be a moment behind. `SET SESSION wsrep_sync_wait = 1` makes it wait.
+
+If all three went down, start the one with the newest data first. `grastate.dat` says `safe_to_bootstrap: 1`, and the command is `galera_new_cluster`. Starting the wrong one loses data.
+
+In 2026 there was a series of urgent security fixes just for Galera. Never let its ports (4567, 4568, 4444) be reachable from outside, and install updates soon.
+
+**Ordinary replication** exists as well, with GTIDs of the form `0-1-42`:
+
+```sql
+CHANGE MASTER TO MASTER_HOST = '10.0.1.11', MASTER_USER = 'repl', MASTER_PASSWORD = '…', MASTER_USE_GTID = slave_pos;
+START REPLICA;
+```
+
+**MaxScale** is a proxy that knows MariaDB: it divides reads and writes and performs the failover. Check its licence. Older versions become free after some years, new ones aren't.
+
+## Backup
+
+```bash
+mariadb-dump --single-transaction --routines --events --all-databases | zstd > all.sql.zst
+
+mariadb-backup --backup --target-dir=/backup/full --user=backup --password=…
+mariadb-backup --prepare --target-dir=/backup/full
+mariadb-backup --copy-back --target-dir=/backup/full      # server stopped, data folder empty
+```
+
+`mariadb-backup` grew out of XtraBackup and is used in the same way, also incrementally with `--incremental-basedir`. XtraBackup itself doesn't understand MariaDB's files.
+
+**Back to a moment**: a backup plus the binary log. `mariadb-binlog --stop-datetime="2026-12-29 16:41:59" binlog.000007 | mariadb`. MariaDB can also turn a mistake round: `mariadb-binlog --flashback` writes the opposite of each change, an `INSERT` for each `DELETE`. It needs the row format.
+
+## Upgrade
+
+From one LTS straight to the next, or over several: 10.11 to 11.8 or 12.3 is fine.
+
+1. Backup, and test it on a copy
+2. Stop the server, change the repository, install
+3. Start, then `mariadb-upgrade`
+4. In a cluster: one node after the other
+
+## Security
+
+As for [MySQL](/learn/databases/mysql-security), with these differences. Roles are activated with `SET DEFAULT ROLE`, one for each user. Better login methods than the default: `ed25519`, or `parsec` in newer versions. The **audit plugin** is free: `INSTALL SONAME 'server_audit'`. Encryption on disk needs a key plugin.
+
+## Troubles
+
+| You see | It means |
+|---|---|
+| `WSREP has not yet prepared node for application use` | This node lost the majority. Look at the network and at the others |
+| `Deadlock found` at `COMMIT` | Collision in Galera. Repeat |
+| `Unknown collation: 'utf8mb4_0900_ai_ci'` | A dump from MySQL 8 or later. Older MariaDB versions don't know this collation. Replace it with `utf8mb4_unicode_ci`, or use a newer version |
+| `Plugin 'caching_sha2_password' could not be loaded` | A client for MySQL, or the other way round |
+
+## In the cloud
+
+Amazon RDS offers it, and MariaDB Cloud. Azure has retired its service. On Kubernetes there's the mariadb-operator.
+
+<Note kind="trap" title="Common mistake: two Galera nodes">
+One fails, and the other has one of two votes. That isn't a majority, so it refuses to work. With two nodes you have **less** availability than with one. Add a third, or at least `garbd`, a small program that only votes.
+</Note>
+
+## Interview questions
+
+<Check q="Is Galera synchronous?">
+Nearly. The changes reach all nodes and are checked before the commit is confirmed. **Applying** them happens a moment later. That's why it's called virtually synchronous, and why a read elsewhere can be briefly behind.
+</Check>
+<Check q="Galera or one primary with replicas?">
+Galera if no confirmed commit may be lost, the nodes are close together, and transactions are small. Replicas for long distances, big transactions, and more speed when writing.
+</Check>
+
+## Try it yourself
+
+1. Start three nodes with Docker Compose. Update the same row on two of them at once, and see who loses, and when.
+2. Try `--flashback` on a `DELETE` in a test database.

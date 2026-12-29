@@ -1,0 +1,296 @@
+---
+title: Indexes in PostgreSQL
+summary: "Every kind of index PostgreSQL has, the important ones on real data, plus the four tricks that matter most: several columns, partial, covering, and on an expression."
+level: Intermediate
+needs: [b-trees, postgresql-queries]
+goals: ["Match the kind of index to the question", "Build an index without stopping writes", "Find indexes that are useless or missing"]
+icon: key
+tested: ["PostgreSQL 19.0"]
+takeaways: ["B-tree for nearly everything. GIN for things inside a value. GiST for places and overlaps. BRIN for huge tables in time order.", "Always `CREATE INDEX CONCURRENTLY` on a live table.", "Drop indexes with zero scans, after checking the replicas too."]
+related: [b-trees, hashing, postgresql-performance, system-design/indexes, system-design/search-indexes]
+sources: [["PostgreSQL: Index types", "https://www.postgresql.org/docs/current/indexes-types.html"], ["PostgreSQL: GIN indexes", "https://www.postgresql.org/docs/current/gin.html"], ["PostgreSQL: BRIN indexes", "https://www.postgresql.org/docs/current/brin.html"], ["PostgreSQL: CREATE INDEX", "https://www.postgresql.org/docs/current/sql-createindex.html"], ["PostgreSQL: pg_trgm", "https://www.postgresql.org/docs/current/pgtrgm.html"]]
+---
+[The general lesson](/learn/system-design/indexes) explains why indexes work, and [B-trees](/learn/databases/b-trees) how. This page is about what PostgreSQL offers, on one table with half a million rows:
+
+```sql pg
+CREATE TABLE tickets (
+  id         int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  created_at timestamptz NOT NULL,
+  customer   int  NOT NULL,
+  status     text NOT NULL,
+  email      text NOT NULL,
+  title      text NOT NULL,
+  extra      jsonb NOT NULL
+);
+INSERT INTO tickets (created_at, customer, status, email, title, extra)
+SELECT timestamptz '2026-01-01' + i * interval '1 minute',
+       (i::bigint * 7919) % 20000,
+       CASE WHEN i % 100 = 0 THEN 'open' ELSE 'closed' END,
+       'User' || i % 20000 || '@Example.com',
+       (ARRAY['Printer on fire', 'Cannot log in', 'Invoice is wrong', 'App crashes on start'])[1 + i % 4] || ' #' || i,
+       jsonb_build_object('browser', (ARRAY['firefox', 'chrome', 'safari'])[1 + i % 3], 'build', i % 1000)
+FROM generate_series(1, 500000) i;
+VACUUM ANALYZE tickets;
+SET max_parallel_workers_per_gather = 0;
+```
+
+## The kinds
+
+| Kind | Answers | Example |
+|---|---|---|
+| **B-tree** | `=`, `<`, `BETWEEN`, `ORDER BY`, `LIKE 'x%'` | Nearly everything |
+| **Hash** | `=` only | [Long texts](/learn/databases/hashing) |
+| **GIN** | "Which rows contain this item?" | JSON, arrays, words |
+| **GiST** | Overlaps, "near", "inside" | Bookings, maps |
+| **SP-GiST** | Uneven, nested spaces | Phone prefixes, IP addresses |
+| **BRIN** | Ranges in huge tables stored in order | Events by time |
+| **Bloom** | Any combination of many columns, `=` only | An extension, rarely used |
+
+There are no bitmap indexes on disk as in Oracle. But PostgreSQL builds **bitmaps in memory** while running a query, and so can combine two indexes. You'll see that below.
+
+### GIN: inside a value
+
+```sql pg
+CREATE INDEX tickets_extra ON tickets USING gin (extra jsonb_path_ops);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT count(*) FROM tickets WHERE extra @> '{"browser": "firefox", "build": 7}';
+```
+```text out keep
+CREATE INDEX
+                                    QUERY PLAN
+----------------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Bitmap Heap Scan on tickets (actual rows=166.00 loops=1)
+         Recheck Cond: (extra @> '{"build": 7, "browser": "firefox"}'::jsonb)
+         Heap Blocks: exact=166
+         ->  Bitmap Index Scan on tickets_extra (actual rows=166.00 loops=1)
+               Index Cond: (extra @> '{"build": 7, "browser": "firefox"}'::jsonb)
+               Index Searches: 1
+ Planning Time: 0.151 ms
+ Execution Time: 0.653 ms
+(9 rows)
+```
+
+Also for searching **in the middle** of a text, with the extension `pg_trgm`. It cuts texts into pieces of three letters:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX tickets_title ON tickets USING gin (title gin_trgm_ops);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT * FROM tickets WHERE title ILIKE '%fire #4711%';
+```
+```text out keep
+CREATE EXTENSION
+CREATE INDEX
+                              QUERY PLAN
+----------------------------------------------------------------------
+ Bitmap Heap Scan on tickets (actual rows=27.00 loops=1)
+   Recheck Cond: (title ~~* '%fire #4711%'::text)
+   Heap Blocks: exact=4
+   ->  Bitmap Index Scan on tickets_title (actual rows=27.00 loops=1)
+         Index Cond: (title ~~* '%fire #4711%'::text)
+         Index Searches: 1
+ Planning Time: 0.225 ms
+ Execution Time: 1.538 ms
+(8 rows)
+```
+
+A B-tree can't do that at all. For real text search with word forms and ranking, use `to_tsvector` with GIN.
+
+### BRIN: tiny
+
+A **block range index** notes only the lowest and highest value for each 128 pages. That's perfect if the table is stored in the order of the column, like events by time:
+
+```sql pg
+CREATE INDEX tickets_time_brin  ON tickets USING brin (created_at);
+CREATE INDEX tickets_time_btree ON tickets (created_at);
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relname LIKE 'tickets_time%' ORDER BY 1;
+```
+```text out
+CREATE INDEX
+CREATE INDEX
+      relname       | size
+--------------------+-------
+ tickets_time_brin  | 24 kB
+ tickets_time_btree | 11 MB
+(2 rows)
+```
+
+The BRIN finds the right neighbourhood and reads it all. Slower than the B-tree for one row, good enough for "last week", and hundreds of times smaller.
+
+## Four tricks
+
+**1. Several columns.** First those you compare with `=`, then the range or the order.
+
+```sql pg
+CREATE INDEX tickets_customer_time ON tickets (customer, created_at DESC);
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT * FROM tickets WHERE customer = 42 ORDER BY created_at DESC LIMIT 3;
+```
+```text out keep
+CREATE INDEX
+                                     QUERY PLAN
+------------------------------------------------------------------------------------
+ Limit (actual rows=3.00 loops=1)
+   ->  Index Scan using tickets_customer_time on tickets (actual rows=3.00 loops=1)
+         Index Cond: (customer = 42)
+         Index Searches: 1
+ Planning Time: 0.213 ms
+ Execution Time: 0.036 ms
+(6 rows)
+```
+
+No sort step. The rows come out in the right order. Since version 18, PostgreSQL can also use such an index when the **first** column isn't in the condition, if that column has few different values. It's called a skip scan. A help, not a plan.
+
+**2. Partial.** Only the rows you search for.
+
+```sql pg
+CREATE INDEX tickets_open ON tickets (created_at) WHERE status = 'open';
+CREATE INDEX tickets_status ON tickets (status, created_at);
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size FROM pg_class WHERE relname IN ('tickets_open', 'tickets_status') ORDER BY 1;
+```
+```text out
+CREATE INDEX
+CREATE INDEX
+    relname     |  size
+----------------+--------
+ tickets_open   | 128 kB
+ tickets_status | 15 MB
+(2 rows)
+```
+
+**3. Covering.** With everything in the index, the table isn't visited at all:
+
+```sql pg
+CREATE INDEX tickets_cover ON tickets (customer) INCLUDE (status);
+VACUUM tickets;
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT status, count(*) FROM tickets WHERE customer = 42 GROUP BY status;
+```
+```text out keep
+CREATE INDEX
+VACUUM
+                                    QUERY PLAN
+----------------------------------------------------------------------------------
+ HashAggregate (actual rows=1.00 loops=1)
+   Group Key: status
+   Batches: 1  Memory Usage: 32kB
+   ->  Index Only Scan using tickets_cover on tickets (actual rows=25.00 loops=1)
+         Index Cond: (customer = 42)
+         Heap Fetches: 0
+         Index Searches: 1
+ Planning Time: 0.175 ms
+ Execution Time: 0.059 ms
+(9 rows)
+```
+
+`Heap Fetches: 0` is what you want. If it's high, the table needs a `VACUUM`.
+
+**4. On an expression.** `lower(email)` isn't `email`, so a normal index doesn't help:
+
+```sql pg
+CREATE INDEX tickets_email ON tickets (lower(email));
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT count(*) FROM tickets WHERE lower(email) = 'user77@example.com';
+```
+```text out keep
+CREATE INDEX
+                                 QUERY PLAN
+----------------------------------------------------------------------------
+ Aggregate (actual rows=1.00 loops=1)
+   ->  Bitmap Heap Scan on tickets (actual rows=25.00 loops=1)
+         Recheck Cond: (lower(email) = 'user77@example.com'::text)
+         Heap Blocks: exact=25
+         ->  Bitmap Index Scan on tickets_email (actual rows=25.00 loops=1)
+               Index Cond: (lower(email) = 'user77@example.com'::text)
+               Index Searches: 1
+ Planning Time: 0.205 ms
+ Execution Time: 0.085 ms
+(9 rows)
+```
+
+There you see a bitmap scan: first collect the addresses from the index, sort them by page, and then visit each page once.
+
+## On a live table
+
+```sql pg
+CREATE INDEX CONCURRENTLY tickets_customer_status ON tickets (customer, status);
+DROP INDEX CONCURRENTLY tickets_customer_status;
+```
+
+Without `CONCURRENTLY`, nobody can write until the index is ready. With it, it takes two or three times as long, and can't run inside a transaction. If it fails, an **invalid** index stays behind. It costs writes and serves nobody:
+
+```sql pg
+SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+```
+```text out
+ indexrelid
+------------
+(0 rows)
+```
+
+An index that has grown fat is rebuilt with `REINDEX INDEX CONCURRENTLY`.
+
+## Which ones do I need?
+
+**Never used** since the statistics were last reset:
+
+```sql pg
+SELECT indexrelname AS index, idx_scan AS used, pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+WHERE idx_scan = 0 AND indexrelid NOT IN (SELECT conindid FROM pg_constraint)
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+```text out keep
+         index         | used |  size
+-----------------------+------+---------
+ tickets_title         |    0 | 19 MB
+ tickets_status        |    0 | 15 MB
+ tickets_customer_time |    0 | 15 MB
+ tickets_cover         |    0 | 15 MB
+ tickets_time_btree    |    0 | 11 MB
+ tickets_email         |    0 | 4152 kB
+ tickets_open          |    0 | 128 kB
+ tickets_time_brin     |    0 | 24 kB
+(8 rows)
+```
+
+(I created this table a few seconds ago, and the counters arrive with a delay. That's why everything looks unused here. On a real server, wait some weeks.) Before you drop one: replicas have their own counters, and a report may run only once a quarter.
+
+**Missing**: tables that are often read from start to end.
+
+```sql pg
+SELECT relname, seq_scan, seq_tup_read / greatest(seq_scan, 1) AS rows_per_scan, idx_scan
+FROM pg_stat_user_tables ORDER BY seq_tup_read DESC LIMIT 5;
+```
+```text out keep
+ relname | seq_scan | rows_per_scan | idx_scan
+---------+----------+---------------+----------
+ tickets |       13 |        213752 |        1
+(1 row)
+```
+
+Many scans with many rows each deserve a look. Then find the query with [pg_stat_statements](/learn/databases/postgresql-performance).
+
+**Would it help?** The extension HypoPG pretends that an index exists, and `EXPLAIN` tells whether the planner would take it.
+
+<Note kind="trap" title="Common mistake: one index for each column">
+A table with ten single-column indexes. The query `WHERE customer = 42 AND status = 'open' ORDER BY created_at` uses one of them, perhaps two with a bitmap, and still sorts. One index on `(customer, status, created_at)` does it all. And each of the ten slows down every insert.
+</Note>
+
+## Interview questions
+
+<Check q="LIKE 'abc%' doesn't use my index. Why?">
+In most languages, texts are sorted by rules that don't fit a comparison by prefix. Create the index with `text_pattern_ops`, or use the collation `C`. For `LIKE '%abc'` you need trigrams.
+</Check>
+<Check q="What's a HOT update, and what have indexes to do with it?">
+If none of the changed columns is indexed and the page has room, PostgreSQL puts the new version into the same page and doesn't touch any index. Heap-only tuple. One index on a column that changes all the time, such as `last_seen`, spoils it for the whole table.
+</Check>
+<Check q="Index on a boolean column, good idea?">
+Alone, usually not: half of the table matches. If one value is rare, a partial index on another column with `WHERE flag` is very good.
+</Check>
+
+## Try it yourself
+
+1. Which one index serves both `WHERE customer = ? AND status = ?` and `WHERE customer = ?`? Which drops out of the list above?
+2. Shuffle the table with `CREATE TABLE t2 AS SELECT * FROM tickets ORDER BY random()`. What happens to a BRIN index on it?

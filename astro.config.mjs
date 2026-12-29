@@ -9,11 +9,17 @@ const mermaid = {
   transform: (code, id) => (id.split("?")[0].endsWith(".mdx") && code.includes("```mermaid") ? { code: code.replace(/^```mermaid[ \t]*(.*)\n([\s\S]*?)^```/gm, (_, caption, text) => `<Diagram text={${JSON.stringify(text)}} caption={${JSON.stringify(caption.trim() || undefined)}} />`), map: null } : undefined),
 };
 
+/** An "out" block holds what the database answered. It's drawn as part of the query above it. */
+const results = {
+  name: "results",
+  pre(node) { if (/^out\b/.test(this.options.meta?.__raw ?? "")) this.addClassToHast(node, "result"); },
+};
+
 export default defineConfig({
   site: "https://handbook.shivapittala.com",
   trailingSlash: "never",
   build: { format: "file" },
   integrations: [mdx(), sitemap()],
   vite: { plugins: [mermaid] },
-  markdown: { shikiConfig: { theme: "css-variables" } },
+  markdown: { shikiConfig: { theme: "css-variables", transformers: [results] } },
 });

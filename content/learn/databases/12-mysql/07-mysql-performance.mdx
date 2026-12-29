@@ -1,0 +1,156 @@
+---
+title: Making MySQL fast
+summary: The slow log, the sys schema, reading a plan, and the short list of settings and habits that change something.
+level: Advanced
+needs: [mysql-innodb]
+goals: ["Find the most expensive kinds of query", "Read EXPLAIN ANALYZE", "Tune memory and connections with a reason"]
+icon: chart
+tested: ["MySQL 9.7.4"]
+takeaways: ["`sys.statement_analysis` ranks queries by total time.", "`EXPLAIN ANALYZE` shows estimated and real rows for each step.", "A big enough buffer pool, a small enough connection pool, and the right index: that's most of it."]
+related: [mysql-innodb, query-planner, mysql-operations, system-design/connection-pools]
+sources: [["MySQL: Optimization", "https://dev.mysql.com/doc/refman/9.7/en/optimization.html"], ["MySQL: sys schema", "https://dev.mysql.com/doc/refman/9.7/en/sys-schema.html"], ["MySQL: Obtaining information with EXPLAIN ANALYZE", "https://dev.mysql.com/doc/refman/9.7/en/explain.html#explain-analyze"], ["Percona Toolkit: pt-query-digest", "https://docs.percona.com/percona-toolkit/pt-query-digest.html"]]
+---
+## 1. Which query?
+
+MySQL counts everything in `performance_schema`, and `sys` makes it readable. Some data and some work first:
+
+```sql mysql
+CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, customer_id INT NOT NULL, status VARCHAR(10) NOT NULL, created_at DATETIME NOT NULL, total DECIMAL(10,2) NOT NULL);
+SET SESSION cte_max_recursion_depth = 300000;
+INSERT INTO orders (customer_id, status, created_at, total)
+WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 300000)
+SELECT (i * 7919) % 20000, IF(i % 7 = 0, 'open', 'done'), '2026-01-01' + INTERVAL i MINUTE, i % 900 FROM n;
+ANALYZE TABLE orders;
+TRUNCATE performance_schema.events_statements_summary_by_digest;      -- start counting from zero
+SELECT SUM(total) FROM orders WHERE customer_id = 77;
+SELECT SUM(total) FROM orders WHERE customer_id = 78;
+SELECT SUM(total) FROM orders WHERE customer_id = 79;
+SELECT total FROM orders WHERE id = 5;
+```
+
+```sql mysql
+SELECT exec_count AS calls, total_latency, avg_latency, rows_examined_avg AS rows_read, full_scan, LEFT(query, 60) AS query
+FROM sys.statement_analysis
+WHERE db = DATABASE() AND query LIKE 'SELECT%orders%';
+```
+```text out keep
++-------+---------------+-------------+-----------+-----------+--------------------------------------------------------------+
+| calls | total_latency | avg_latency | rows_read | full_scan | query                                                        |
++-------+---------------+-------------+-----------+-----------+--------------------------------------------------------------+
+|     3 | 82.00 ms      | 27.33 ms    |    300000 | *         | SELECT SUM ( `total` ) FROM `orders` WHERE `customer_id` = ? |
+|     1 | 208.94 us     | 208.94 us   |         1 |           | SELECT `total` FROM `orders` WHERE `id` = ?                  |
++-------+---------------+-------------+-----------+-----------+--------------------------------------------------------------+
+```
+
+The view is already sorted by total time. Queries that differ only in their values are counted as one kind. `rows_read` against what comes back is the best hint: 300,000 rows read for one sum.
+
+Without `sys`: switch on the slow log, and let `pt-query-digest` summarise it.
+
+## 2. Why?
+
+```sql mysql
+EXPLAIN ANALYZE SELECT id, total FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY created_at DESC LIMIT 5;
+```
+```text out keep
+-> Limit: 5 row(s)  (cost=30183 rows=5) (actual time=54..54 rows=2 loops=1)
+    -> Sort: orders.created_at DESC, limit input to 5 row(s) per chunk  (cost=30183 rows=299665) (actual time=54..54 rows=2 loops=1)
+        -> Filter: ((orders.customer_id = 77) and (orders.`status` = 'open'))  (cost=30183 rows=299665) (actual time=18.4..53.9 rows=2 loops=1)
+            -> Table scan on orders  (cost=30183 rows=299665) (actual time=0.25..41.3 rows=300000 loops=1)
+```
+
+`(cost=… rows=…)` is the estimate, `(actual time=first..last rows=… loops=…)` the truth. The old table form of `EXPLAIN` is still common. There, look at these columns:
+
+| Column | Bad sign |
+|---|---|
+| `type` | `ALL` (whole table) or `index` (whole index). Good: `const`, `eq_ref`, `ref`, `range` |
+| `key` | NULL |
+| `rows` × `filtered` | Large, compared with what you get |
+| `Extra` | `Using filesort`, `Using temporary`. Good: `Using index` |
+
+With the right index:
+
+```sql mysql
+CREATE INDEX customer_status_time ON orders (customer_id, status, created_at);
+EXPLAIN ANALYZE SELECT id, total FROM orders WHERE customer_id = 77 AND status = 'open' ORDER BY created_at DESC LIMIT 5;
+```
+```text out keep
+-> Limit: 5 row(s)  (cost=0.7 rows=2) (actual time=0.0202..0.0309 rows=2 loops=1)
+    -> Index lookup on orders using customer_status_time (customer_id = 77, status = 'open') (reverse)  (cost=0.7 rows=2) (actual time=0.0187..0.0293 rows=2 loops=1)
+```
+
+## 3. When the optimizer is wrong
+
+- **Old statistics**: `ANALYZE TABLE orders`. InnoDB looks at only 20 pages by default. For uneven data: `ALTER TABLE orders STATS_SAMPLE_PAGES = 200`.
+- **Uneven values in a column without an index**: a histogram. `ANALYZE TABLE orders UPDATE HISTOGRAM ON status WITH 16 BUCKETS`.
+- **Many joins**: try the hypergraph optimizer, part of the free edition since 9.7: `SET optimizer_switch = 'hypergraph_optimizer=on'`. Test it, since it isn't the default.
+- **As a last resort**, a hint: `SELECT /*+ INDEX(o customer_status_time) */ …`. Hints stay in the code when the data has long changed.
+
+`EXPLAIN` in a subquery often shows `DEPENDENT SUBQUERY`: it runs once for each outer row. Turn it into a join.
+
+## 4. Settings
+
+| Setting | Advice |
+|---|---|
+| `innodb_buffer_pool_size` | 60 to 75% of memory on a dedicated machine. The one that counts |
+| `innodb_redo_log_capacity` | Large enough for about an hour of writing. 2 to 16 GB on busy servers |
+| `innodb_io_capacity` | 10,000 by default since 8.4. Lower it for slow disks |
+| `max_connections` | A few hundred. Each busy one needs memory |
+| `tmp_table_size`, `sort_buffer_size` | For each query. Raise them for a session, not for all |
+
+Is the pool big enough?
+
+```sql mysql
+SELECT ROUND(100 * (1 - (SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_reads')
+  / (SELECT variable_value FROM performance_schema.global_status WHERE variable_name = 'Innodb_buffer_pool_read_requests')), 1) > 95 AS mostly_from_memory;
+```
+```text out
++--------------------+
+| mostly_from_memory |
++--------------------+
+|                  1 |
++--------------------+
+```
+
+After a restart, InnoDB loads the pages it had before (`innodb_buffer_pool_dump_at_shutdown` is on), so it's warm again quickly.
+
+## 5. Habits that cost
+
+| Habit | Better |
+|---|---|
+| `SELECT *` | Only the needed columns. [They may all be in the index](/learn/databases/mysql-innodb) |
+| One insert, one commit | Hundreds of rows for each commit |
+| `ORDER BY RAND() LIMIT 1` | Choose a random id and take the next one |
+| `WHERE DATE(created_at) = '2026-12-29'` | `>= '2026-12-29' AND < '2026-12-30'` |
+| `WHERE phone = 98450` on a text column | `= '98450'`. Otherwise [the index is lost](/learn/databases/mysql-queries) |
+| Connecting for each request | A [pool](/learn/system-design/connection-pools), or ProxySQL |
+
+## 6. Measure
+
+`mysqlslap` comes along. `sysbench` is the usual tool for realistic loads. On my small machine, eight clients read 40,000 single rows by key in 0.9 seconds, some 44,000 a second. That's with a connection that stays open.
+
+Always change **one** thing, measure for long enough, and write it down.
+
+## 7. When one server isn't enough
+
+Read replicas with a proxy that separates reads and writes, then splitting by topic, then sharding with Vitess or in the app. See [replication](/learn/databases/mysql-replication).
+
+<Note kind="trap" title="Common mistake: a my.cnf from the internet">
+40 settings from 2012, for a machine that isn't yours and a version that's long gone. Several of them don't exist any more, and then the server doesn't even start. Begin with an empty file and the five settings above.
+</Note>
+
+## Interview questions
+
+<Check q="'Using filesort': is a file being sorted?">
+Not necessarily. It means that a separate sorting step is needed, in memory if it fits. An index in the right order avoids it.
+</Check>
+<Check q="A query uses the wrong index. What do you do?">
+Renew the statistics, look at estimated against real rows, and think about a better combined index that wins clearly. Only then a hint.
+</Check>
+<Check q="How big should the buffer pool be?">
+As big as the busy data, if you can afford it. On a dedicated server up to three quarters of memory, leaving room for connections, temporary tables and the system.
+</Check>
+
+## Try it yourself
+
+1. Find the three most expensive kinds of query of your app with `sys.statement_analysis`.
+2. Fill a table with 500,000 rows and compare page 1 and page 20,000 with `LIMIT … OFFSET`.

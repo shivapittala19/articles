@@ -1,0 +1,166 @@
+---
+title: Partitioning
+summary: Cut one huge table into pieces that still look like one table. When it helps, when it hurts, and how to throw away a month of data in 20 milliseconds.
+level: Advanced
+needs: [b-trees, query-planner]
+goals: ["Choose between range, list and hash", "See whether a query skips partitions", "Tell partitioning from sharding"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+takeaways: ["Partition mainly to **delete** and to maintain. Speed is a bonus for queries that name the key.", "A query without the partition key looks into every partition.", "Partitioning is one server, many pieces. Sharding is many servers."]
+related: [postgresql-operations, oltp-and-olap, system-design/sharding, system-design/time-series]
+sources: [["PostgreSQL: Table partitioning", "https://www.postgresql.org/docs/current/ddl-partitioning.html"], ["MySQL: Partitioning", "https://dev.mysql.com/doc/refman/9.7/en/partitioning.html"], ["Oracle: VLDB and partitioning guide", "https://docs.oracle.com/en/database/oracle/oracle-database/19/vldbg/index.html"], ["SQL Server: Partitioned tables and indexes", "https://learn.microsoft.com/en-us/sql/relational-databases/partitions/partitioned-tables-and-indexes"]]
+---
+You keep events for a year. Every night, a job deletes what's older. The table has 500 million rows, the job runs for three hours, the disk doesn't get any emptier, and everything else is slow meanwhile.
+
+**Partitioning** cuts the table into pieces, one for each month. For your queries it's still one table. But a month is now a thing that you can drop.
+
+## Measured
+
+Six million events, about half a million for each month:
+
+| Remove January | Time | Afterwards |
+|---|---|---|
+| `DELETE … WHERE happened < '2026-02-01'` | 207 ms, then 174 ms for `VACUUM` | The table is **as big as before**: 612 MB. The space is only free for reuse |
+| Detach the partition, then `DROP TABLE` | 6 ms + 18 ms | The space is back |
+
+And here everything was in memory. With 500 million rows, `DELETE` takes hours and dropping still takes milliseconds, since it only removes files.
+
+## Set it up
+
+```sql pg
+CREATE TABLE events (
+  id       bigint GENERATED ALWAYS AS IDENTITY,
+  happened timestamptz NOT NULL,
+  kind     text NOT NULL,
+  PRIMARY KEY (id, happened)
+) PARTITION BY RANGE (happened);
+
+CREATE TABLE events_2026_11 PARTITION OF events FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+CREATE TABLE events_2026_12 PARTITION OF events FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+CREATE INDEX ON events (kind, happened);
+
+INSERT INTO events (happened, kind)
+SELECT timestamptz '2026-11-01' + i * interval '1 minute', CASE i % 3 WHEN 0 THEN 'buy' ELSE 'view' END
+FROM generate_series(0, 80000) i;
+ANALYZE events;
+
+SELECT tableoid::regclass AS partition, count(*) FROM events GROUP BY 1 ORDER BY 1;
+```
+```text out
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE INDEX
+INSERT 0 80001
+ANALYZE
+   partition    | count
+----------------+-------
+ events_2026_11 | 43200
+ events_2026_12 | 36801
+(2 rows)
+```
+
+You insert into `events`, and each row finds its own piece. The index is created on every partition, also on future ones.
+
+## Skipping
+
+```sql pg
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM events WHERE happened >= '2026-12-10' AND happened < '2026-12-11';
+```
+```text out
+                                                                               QUERY PLAN
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on events_2026_12 events
+         Recheck Cond: ((happened >= '2026-12-10 00:00:00+05:30'::timestamp with time zone) AND (happened < '2026-12-11 00:00:00+05:30'::timestamp with time zone))
+         ->  Bitmap Index Scan on events_2026_12_kind_happened_idx
+               Index Cond: ((happened >= '2026-12-10 00:00:00+05:30'::timestamp with time zone) AND (happened < '2026-12-11 00:00:00+05:30'::timestamp with time zone))
+(5 rows)
+```
+
+Only December is touched. This is called **pruning**, and it only works if the condition names the partition key **as it is**. Now a query that doesn't:
+
+```sql pg
+EXPLAIN (COSTS OFF) SELECT * FROM events WHERE id = 4711;
+```
+```text out
+                              QUERY PLAN
+-----------------------------------------------------------------------
+ Append
+   ->  Index Scan using events_2026_11_pkey on events_2026_11 events_1
+         Index Cond: (id = 4711)
+   ->  Index Scan using events_2026_12_pkey on events_2026_12 events_2
+         Index Cond: (id = 4711)
+(5 rows)
+```
+
+Both partitions are searched. With 500 partitions, that's 500 small index lookups, and slower than one big table. So choose the key that's in **nearly every** query.
+
+## Three ways to cut
+
+| | Good for | Example |
+|---|---|---|
+| **Range** | Time, and anything you delete by age | One per month |
+| **List** | A few fixed groups | One per country |
+| **Hash** | Spreading evenly, when there's no natural cut | 16 pieces by `customer_id` |
+
+For partitions of partitions, combine them: by month, then by hash of the customer. Think twice before you do.
+
+How many? Dozens to a few hundred. Aim for pieces whose busy indexes fit into memory. Thousands make planning slow.
+
+## The day without a partition
+
+```sql pg error
+INSERT INTO events (happened, kind) VALUES ('2027-01-01 00:00:01', 'view');
+```
+```text out
+ERROR:  no partition of relation "events" found for row
+DETAIL:  Partition key of the failing row contains (happened) = (2027-01-01 00:00:01+05:30).
+```
+
+A classic for the first of January. You need a job that creates partitions ahead of time. In PostgreSQL the extension [pg_partman](https://github.com/pgpartman/pg_partman) does it. Oracle can do it alone, with interval partitioning.
+
+A `DEFAULT` partition catches strays. It's a safety net, not a plan: if it's full of January, you can't simply add January any more.
+
+## The restrictions
+
+- **Unique means unique with the key.** A primary key must contain the partition key. That's why it's `(id, happened)` above. The database can't promise that `id` alone is unique across all pieces.
+- **MySQL** doesn't allow foreign keys on partitioned InnoDB tables, neither from them nor to them. PostgreSQL does.
+- **Changing an existing table** means building a new one and moving the data. Do it before you have a billion rows.
+
+Oracle and SQL Server can have *global* indexes across all partitions, so `id` alone can be unique. The price is that dropping a partition then has to repair that index.
+
+## Partitioning or sharding?
+
+| | Partitioning | Sharding |
+|---|---|---|
+| Where are the pieces? | On one server | On many |
+| Solves | Deleting, maintenance, some queries | Too much data or writing for one machine |
+| Transactions across pieces | Normal | Difficult |
+| Effort | An afternoon | A project |
+
+Often one leads to the other, because the key you choose is the same. See [sharding](/learn/system-design/sharding).
+
+<Note kind="trap" title="Common mistake: partitioning to make it faster">
+"The table has 20 million rows, it's slow, so let's partition." An index finds one row in 20 million in four steps. In a partition it takes three. You win nothing, and lose on every query that doesn't name the key. Fix the query first. Partition when **removing** old data hurts, or when the table passes a few hundred GB.
+</Note>
+
+<Fit yes={["Data with a date that you delete by age: logs, events, measurements", "Very large tables where most queries touch recent rows"]} no={["Tables below roughly 100 GB, without regular deleting", "Queries that look for a row by something else than the key"]} />
+
+## Interview questions
+
+<Check q="Why does the primary key have to include the partition key?">
+Each partition has its own index. To check that an id is unique everywhere, the database would have to look into all of them at every insert. With the partition key in it, one partition is enough.
+</Check>
+<Check q="A query has WHERE date(happened) = '2026-12-10'. Is it pruned?">
+No. The planner sees a function, not the column. Write `happened >= '2026-12-10' AND happened < '2026-12-11'`.
+</Check>
+<Check q="How do you partition a live table of 800 GB?">
+Create the new partitioned table next to it. Send new rows to both, for example with a trigger. Copy the old rows in small steps. Compare the counts, then swap the names in one short transaction. Or attach the old table as one big partition for "everything until today".
+</Check>
+
+## Try it yourself
+
+1. Add partitions for January 2027 and a `DEFAULT`. Insert a row for March. Now try to create the partition for March.
+2. Which key and which way of cutting do you choose for: chat messages, invoices that must be kept for ten years, users of a game?

@@ -1,0 +1,137 @@
+---
+title: "SQL Server: what it is and how it's built"
+summary: Microsoft's database on Windows, Linux and in Azure. Its engine, its system databases, editions, setup, and when to choose it.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Describe the engine's main parts", "Pick an edition", "Get it running in Docker and create a login"]
+icon: db
+untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
+checked: 2026-12-29
+takeaways: ["One instance holds many databases, each with its own data file and transaction log.", "Express is free up to 50 GB per database. Developer editions are free for everything except production.", "Logins open the door of the server. Users are who you are inside a database."]
+related: [sql-server-tsql, sql-server-tuning, sql-server-operations, oracle]
+sources: [["What's new in SQL Server 2025", "https://learn.microsoft.com/en-us/sql/sql-server/what-s-new-in-sql-server-2025"], ["Editions and supported features of SQL Server 2025", "https://learn.microsoft.com/en-us/sql/sql-server/editions-and-components-of-sql-server-2025"], ["SQL Server on Linux", "https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-overview"], ["Run SQL Server container images with Docker", "https://learn.microsoft.com/en-us/sql/linux/quickstart-install-connect-docker"], ["Pages and extents architecture", "https://learn.microsoft.com/en-us/sql/relational-databases/pages-and-extents-architecture-guide"]]
+---
+If a company works with .NET, Excel, Power BI and Windows, its data is probably in SQL Server. It has a reputation for good tools, and for a bill from Microsoft.
+
+## Its story
+
+Microsoft started in 1989 with a licence of Sybase's database, and rewrote it completely in the late nineties. Since 2017 it also runs on Linux. Azure SQL is the same engine as a service.
+
+| | |
+|---|---|
+| Newest version | **SQL Server 2025** (17.x), since 18 November 2025 |
+| Rhythm | A version every two to three years, updates every few weeks |
+| Support | Ten years for each version. 2016 reached its end in July 2026 |
+
+**Editions of 2025:**
+
+| Edition | Limits | Price |
+|---|---|---|
+| **Express** | 50 GB per database, 1.4 GB of cache, 4 cores | Free, also in production |
+| **Standard** | 32 cores, 256 GB of cache | Per core, or per server and user |
+| **Enterprise** | None | Per core, and expensive |
+| **Developer**, as Standard or Enterprise | Like the paid one | Free, but not for production |
+
+The Web edition no longer exists. The 50 GB of Express are new, before it was 10. Use the Standard Developer edition if you'll run Standard. Otherwise you'll build on features that you then don't have.
+
+## Architecture
+
+```mermaid SQL in, rows out. The buffer pool sits in the middle.
+flowchart TD
+  C[Client, TDS protocol, port 1433] --> R[Relational engine: parser, optimizer, executor]
+  R --> S[Storage engine: locks, transactions]
+  S --> B[Buffer pool: 8 KB pages]
+  B -->|checkpoint, lazy writer| D[(Data files .mdf .ndf)]
+  S -->|log flush at commit| L[(Transaction log .ldf)]
+  class B look
+```
+
+- It's **one process** with its own small scheduler (SQLOS) that divides threads over the cores.
+- A table is either a **clustered index**, sorted by its key like in [InnoDB](/learn/databases/mysql-innodb), or a *heap* without any order.
+- The **transaction log** is a separate file for each database. It serves recovery, backups and replicas.
+- The **plan cache** keeps the plans of queries.
+- **Memory**: it takes what it gets. Set `max server memory`, or the operating system starves.
+
+**System databases** in every instance:
+
+| Database | For |
+|---|---|
+| `master` | Logins, settings, the list of databases |
+| `msdb` | Jobs, history of backups |
+| `model` | The template for new databases |
+| `tempdb` | Temporary tables, sorting, row versions. Emptied at each start |
+
+`tempdb` is shared by everyone, and often the bottleneck. Put it on a fast disk with several files of equal size. The installer suggests that.
+
+Between database and table there's a **schema**. The usual one is `dbo`: `shop.dbo.orders`. You can query across databases on the same server with these three-part names.
+
+## Install
+
+```bash
+docker run -d --name mssql -e ACCEPT_EULA=Y -e MSSQL_PID=StandardDeveloper \
+  -e MSSQL_SA_PASSWORD='Choose-one-1' -v mssql:/var/opt/mssql \
+  -p 127.0.0.1:1433:1433 mcr.microsoft.com/mssql/server:2025-latest
+docker exec -it mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Choose-one-1'
+```
+
+It needs at least 2 GB of memory. The password must be long and mixed, or the container stops at once, and only `docker logs` says why. Other values for `MSSQL_PID` are `EnterpriseDeveloper` and `Express`. On Macs with Apple chips it runs in emulation.
+
+**Windows**: the installer. **Ubuntu and Red Hat**: Microsoft's repository, then `sudo /opt/mssql/bin/mssql-conf setup`.
+
+## Login and user
+
+Two levels, and the source of much confusion:
+
+```sql
+CREATE DATABASE shop;
+GO
+CREATE LOGIN shop_app WITH PASSWORD = 'a-long-Random-1';        -- for the server
+GO
+USE shop;
+CREATE USER shop_app FOR LOGIN shop_app;                        -- in this database
+ALTER ROLE db_datareader ADD MEMBER shop_app;
+ALTER ROLE db_datawriter ADD MEMBER shop_app;
+GO
+```
+
+`GO` isn't SQL. It tells the tool to send everything up to here as one batch.
+
+After restoring a database on another server, users are there but their logins aren't. They're *orphaned*: `ALTER USER shop_app WITH LOGIN = shop_app` ties them together again.
+
+| Message | Means |
+|---|---|
+| `Login failed for user` (18456) | Wrong password, no login, or only Windows logins are allowed. The server's log contains the *state* with the reason |
+| `Cannot open database requested by the login` (4060) | No user in that database |
+| `A network-related … error` | Not reachable: TCP switched off, firewall, name of the instance |
+| `The certificate chain was issued by an authority that is not trusted` | Newer drivers encrypt by default. Install a real certificate. `TrustServerCertificate=True` only for tests |
+
+## Tools
+
+SQL Server Management Studio (SSMS, Windows, free) is among the best database tools there are. Azure Data Studio has been retired. Its successor is the MSSQL extension for VS Code. On the command line: `sqlcmd`.
+
+## Good at, bad at
+
+<Fit yes={["Companies that live in the Microsoft world", "A mixture of daily business and reports, with columnstore indexes", "Teams that value excellent tools"]} no={["Tight budgets with more than 50 GB of data", "Systems that should stay free of one vendor", "Very many small servers. The licences add up"]} />
+
+<Trade gain={["Strong optimizer, excellent diagnostics", "Columnstore and in-memory tables in the same database", "Close to Power BI, Entra ID and Azure"]} cost={["Licence for each core", "Readers block writers, until you change a setting", "On Linux some parts are missing"]} />
+
+<Note kind="trap" title="Common mistake: AUTO_CLOSE, AUTO_SHRINK, and a log without backups">
+Three old settings that still do harm. `AUTO_SHRINK` shrinks files, which then grow again and are left in pieces. And in the `FULL` recovery model the log grows until **you back it up**. Many a server has stopped with a 900 GB log next to a 20 GB database. See [operations](/learn/databases/sql-server-operations).
+</Note>
+
+## Interview questions
+
+<Check q="Login or user?">
+A login belongs to the server and proves who you are. A user belongs to a database and says what you may do there. Contained databases can have users with passwords of their own, without a login.
+</Check>
+<Check q="Clustered index or heap?">
+A clustered index stores the rows in the order of its key. A heap has no order, and rows that grow leave a forwarding address behind. Most tables should have a clustered index. Heaps are fine for loading data.
+</Check>
+<Check q="What is tempdb used for?">
+Temporary tables, table variables, sorts and hashes that don't fit into memory, and row versions for snapshots. All databases share it.
+</Check>
+
+## Try it yourself
+
+1. Start the container, create `shop` with login and user, and log in as `shop_app`. What can't you do?
+2. `SELECT name, recovery_model_desc, is_read_committed_snapshot_on FROM sys.databases`. Remember the answer for the next pages.

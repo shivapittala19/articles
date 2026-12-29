@@ -1,0 +1,205 @@
+---
+title: Patterns for real schemas
+summary: "History, soft deletes, trees, tags, flexible fields, and one of several: the problems every app meets, each with a tested solution."
+level: Intermediate
+needs: [relationships, normalization]
+goals: ["Keep the history of a value and ask for any day", "Store a tree and walk through it", "Avoid the EAV trap"]
+icon: split
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["A value that changes over time is a table with from and until.", "Trees: a parent column plus a recursive query covers most cases.", "Fields that differ from row to row: a JSON column, not a table of names and values."]
+related: [data-types, denormalization, postgresql-queries, system-design/multi-tenancy, system-design/zero-downtime]
+sources: [["PostgreSQL: Range types", "https://www.postgresql.org/docs/current/rangetypes.html"], ["PostgreSQL: WITH queries", "https://www.postgresql.org/docs/current/queries-with.html"], ["PostgreSQL: Temporal tables", "https://www.postgresql.org/docs/current/ddl-temporal-tables.html"], ["Karwin: SQL Antipatterns", "https://pragprog.com/titles/bksap1/sql-antipatterns-volume-1/"]]
+---
+Tables for customers and orders are easy. Then someone asks: "What did the coffee cost in March?" Or "Can we undo the delete?" Or "Categories can have subcategories, right?" Here are the answers that hold up.
+
+## What was true on that day?
+
+`products.price` knows only today. Give prices their own table with a period:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+CREATE TABLE prices (
+  product_id int NOT NULL REFERENCES products,
+  valid      daterange NOT NULL,
+  price      numeric(10,2) NOT NULL,
+  PRIMARY KEY (product_id, valid WITHOUT OVERLAPS)
+);
+INSERT INTO prices VALUES
+  (1, '[2025-01-01,2026-04-01)', 380),
+  (1, '[2026-04-01,2026-10-01)', 400),
+  (1, '[2026-10-01,)',           420);
+
+SELECT price FROM prices WHERE product_id = 1 AND valid @> date '2026-03-15';
+```
+```text out
+CREATE EXTENSION
+CREATE TABLE
+INSERT 0 3
+ price
+--------
+ 380.00
+(1 row)
+```
+
+`@>` means "contains". The period includes its first day and excludes the last, so there's no gap and no overlap. And `WITHOUT OVERLAPS` (PostgreSQL 18 and later) guarantees it.
+
+Without range types, use two columns `valid_from` and `valid_to`, and the condition `valid_from <= day AND (valid_to > day OR valid_to IS NULL)`.
+
+SQL Server, MariaDB and Oracle can keep old versions of rows by themselves. In SQL Server and MariaDB that's called *system versioning*: "what did the **database** say on that day?" That's a different question from "what was **valid**?" If you notice in May that the March price was entered wrongly, both answers matter. Keeping both is called bitemporal.
+
+## Deleted, but not really
+
+`deleted_at timestamptz`, empty for living rows. It's called a soft delete. You can undo it, and old orders still find their customer.
+
+The costs come later. **Every** query must remember `WHERE deleted_at IS NULL`, and one day one forgets. Two helpers:
+
+```sql pg
+ALTER TABLE customers ADD COLUMN deleted_at timestamptz;
+
+CREATE VIEW active_customers AS SELECT * FROM customers WHERE deleted_at IS NULL;
+
+-- the email must be unique among the living only
+ALTER TABLE customers DROP CONSTRAINT customers_email_key;
+CREATE UNIQUE INDEX customers_email ON customers (email) WHERE deleted_at IS NULL;
+
+UPDATE customers SET deleted_at = now() WHERE id = 6;
+INSERT INTO customers (id, name, email, joined) VALUES (7, 'Vikram Shah', 'vik@example.com', '2026-12-29');
+SELECT id, name FROM active_customers WHERE email = 'vik@example.com';
+```
+```text out
+ALTER TABLE
+CREATE VIEW
+ALTER TABLE
+CREATE INDEX
+UPDATE 1
+INSERT 0 1
+ id |    name
+----+-------------
+  7 | Vikram Shah
+(1 row)
+```
+
+If the law says "delete", a soft delete isn't one. For personal data, really remove it or make it anonymous. Another way that keeps the main table clean: move deleted rows to an archive table.
+
+## Trees
+
+Categories in categories, employees and managers, comments and answers. The simple way is a column that points to the parent. A **recursive query** walks it:
+
+```sql pg
+WITH RECURSIVE team AS (
+  SELECT id, name, 1 AS level, name::text AS path
+  FROM employees WHERE manager_id IS NULL
+  UNION ALL
+  SELECT e.id, e.name, t.level + 1, t.path || ' > ' || e.name
+  FROM employees e JOIN team t ON e.manager_id = t.id
+)
+SELECT level, path FROM team ORDER BY path;
+```
+```text out
+ level |            path
+-------+-----------------------------
+     1 | Nisha
+     2 | Nisha > Arjun
+     3 | Nisha > Arjun > Farida
+     3 | Nisha > Arjun > Kiran
+     4 | Nisha > Arjun > Kiran > Tom
+     2 | Nisha > Divya
+(6 rows)
+```
+
+First the top, then everyone below those already found, again and again until nothing new comes. Four ways to store a tree:
+
+| Way | Stores | Children | Whole branch | Move a branch |
+|---|---|---|---|---|
+| **Adjacency list** | `parent_id` | Easy | Recursive query | One row |
+| **Path** | `'1/2/4'` | Easy | `LIKE '1/2/%'` | All rows below |
+| **Closure table** | Every pair of ancestor and descendant | Easy | One join | Many pairs |
+| **Nested sets** | Two numbers, left and right | Harder | `BETWEEN` | Half the table |
+
+Take the first. If reading whole branches becomes too slow, add the path. PostgreSQL has a type for it, `ltree`, as an extension.
+
+## Fields that differ
+
+Laptops have ports, shirts have sizes. The trap has a name, **EAV**: entity, attribute, value. A table with rows such as `(17, 'color', 'red')`, `(17, 'size', 'M')`. It holds anything. And then: "red shirts in M under 500" needs three joins to itself, numbers are text, and no rule can say that a shirt needs a size.
+
+Use a JSON column for the odd fields, and normal columns for everything they share:
+
+```sql pg
+ALTER TABLE products ADD COLUMN details jsonb NOT NULL DEFAULT '{}';
+UPDATE products SET details = '{"watt": 9, "color": "white", "socket": "E27"}' WHERE id = 5;
+UPDATE products SET details = '{"color": "blue", "size_cm": [150, 200]}'       WHERE id = 6;
+
+CREATE INDEX products_details ON products USING gin (details);
+
+SELECT name, details->>'color' AS color FROM products WHERE details @> '{"color": "blue"}';
+```
+```text out
+ALTER TABLE
+UPDATE 1
+UPDATE 1
+CREATE INDEX
+      name      | color
+----------------+-------
+ Cotton blanket | blue
+(1 row)
+```
+
+## A comment belongs to a post, or to a photo
+
+Also called a polymorphic association. The tempting way is `target_type` and `target_id`. No foreign key can check that, so orphans pile up. Better is one column for each, and a rule that exactly one is filled:
+
+```sql pg
+CREATE TABLE posts  (id int PRIMARY KEY);
+CREATE TABLE photos (id int PRIMARY KEY);
+CREATE TABLE comments (
+  id       int PRIMARY KEY,
+  post_id  int REFERENCES posts  ON DELETE CASCADE,
+  photo_id int REFERENCES photos ON DELETE CASCADE,
+  body     text NOT NULL,
+  CHECK (num_nonnulls(post_id, photo_id) = 1)
+);
+INSERT INTO posts VALUES (1);
+INSERT INTO photos VALUES (1);
+```
+
+```sql pg error
+INSERT INTO comments VALUES (1, 1, 1, 'Nice!');
+```
+```text out
+ERROR:  new row for relation "comments" violates check constraint "comments_check"
+DETAIL:  Failing row contains (1, 1, 1, Nice!).
+```
+
+## Who changed that?
+
+`created_at` and `updated_at` in every table answer half of the questions in support. For the other half, write old and new values to an audit table with a trigger. There's one ready to copy in [PL/pgSQL](/learn/databases/postgresql-plpgsql).
+
+## Several customers in one database
+
+For a product sold to many companies: a column `tenant_id` in every table, a schema for each, or a database for each. The [multi-tenancy lesson](/learn/system-design/multi-tenancy) compares them. The column is the usual start. Put it **first** in each index, and let [row-level security](/learn/databases/postgresql-security) stop the query that forgot it.
+
+<Note kind="trap" title="Common mistake: a list in a text column">
+`tags = 'red,blue,green'`. Searching for "red" also finds "bored". Counting is impossible, renaming is a nightmare. Use a table in the middle, or an array in PostgreSQL.
+</Note>
+
+## Names
+
+Any convention is fine if it's the same everywhere. A good one: plural tables (`orders`), singular columns, `snake_case`, `customer_id` for a foreign key, `…_at` for moments, `…_on` for dates, `is_…` for yes or no. Avoid words that SQL uses itself, such as `order` or `user`. You'd have to quote them for ever.
+
+## Interview questions
+
+<Check q="How do you store the price history of a product?">
+A table with product, price and period, where periods of a product don't overlap. The current price is the row whose period contains today. Order lines keep a copy of the price they were sold at.
+</Check>
+<Check q="Soft delete: what breaks?">
+Unique rules (a deleted email blocks a new one), forgotten filters, foreign keys that point to "deleted" rows, tables and indexes that keep growing, and the legal duty to really delete.
+</Check>
+<Check q="Comments nested ten levels deep. How do you load them in one go?">
+Store `post_id` in every comment as well as `parent_id`. Load all comments of the post with one query and build the tree in the app. A recursive query works too, but isn't needed when you want all of them anyway.
+</Check>
+
+## Try it yourself
+
+1. Write the recursive query the other way round: start with Tom, and go up to the owner.
+2. A gym has memberships that can be paused. Which table and which periods do you need to know who was a member on 1 May?

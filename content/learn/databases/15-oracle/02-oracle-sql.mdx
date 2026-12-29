@@ -1,0 +1,182 @@
+---
+title: Oracle's SQL
+summary: What's different from standard SQL. Dates, NULL, ROWNUM, MERGE, hierarchies, and what finally arrived in 23ai and 26ai.
+level: Intermediate
+needs: [oracle, first-database]
+goals: ["Write queries that also run on 19c", "Use MERGE, CONNECT BY and analytic functions", "Know which modern forms need 23ai or later"]
+icon: fn
+untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
+checked: 2026-12-29
+takeaways: ["`DATE` contains a time. Always.", "On 19c: `FROM dual`, no `BOOLEAN`, no `IF EXISTS`, one row for each `INSERT`. All four are solved since 23ai.", "Use bind variables, in every single query."]
+related: [oracle, oracle-plsql, oracle-tuning, postgresql-queries]
+sources: [["Oracle 26ai: SQL language reference", "https://docs.oracle.com/en/database/oracle/oracle-database/26/sqlrf/Changes-in-This-Release-for-Oracle-Database-SQL-Language-Reference.html"], ["Oracle 26ai: New features in SQL", "https://docs.oracle.com/en/database/oracle/oracle-database/26/nfcoa/appdev_sql.html"], ["Oracle 19c: SQL language reference", "https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/index.html"]]
+---
+## A table and some rows
+
+```sql
+CREATE TABLE products (
+  id        NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name      VARCHAR2(60 CHAR)  NOT NULL,
+  category  VARCHAR2(20)       NOT NULL,
+  price     NUMBER(10,2)       NOT NULL CHECK (price >= 0),
+  added_at  TIMESTAMP          DEFAULT SYSTIMESTAMP NOT NULL
+);
+
+INSERT INTO products (name, category, price) VALUES ('Desk lamp', 'home', 1150);
+INSERT INTO products (name, category, price) VALUES ('Umbrella', 'home', 480);
+COMMIT;
+```
+
+**You must commit.** Unlike in the tools of other databases, nothing is saved automatically. But a `CREATE` or `DROP` commits everything before it, as in [MySQL](/learn/databases/mysql-queries).
+
+Types: `NUMBER` for all numbers, `VARCHAR2` for text (write `CHAR`, or the length counts bytes), `DATE`, `TIMESTAMP WITH TIME ZONE`, `CLOB`, `BLOB`, `JSON` since 21c, `BOOLEAN` and `VECTOR` since 23ai.
+
+## 19c and today
+
+| You want | On 19c | Since 23ai |
+|---|---|---|
+| A calculation without a table | `SELECT 1 + 1 FROM dual` | `SELECT 1 + 1` |
+| Several rows | `INSERT ALL INTO t … INTO t … SELECT * FROM dual` | `INSERT INTO t VALUES (…), (…)` |
+| Drop if it's there | An exception handler in PL/SQL | `DROP TABLE IF EXISTS t` |
+| Yes or no | `NUMBER(1)` or `CHAR(1)` | `BOOLEAN` |
+| Group by a computed column | Repeat the expression | `GROUP BY month`, using the alias |
+| Update from another table | `MERGE`, or a subquery | `UPDATE t SET … FROM u WHERE …` |
+
+26ai goes on: `GROUP BY ALL`, `QUALIFY` to filter by a window function, `FILTER` on aggregates, and `ASSERTION`s, which are rules across several tables.
+
+## Dates
+
+`DATE` holds date **and** time, down to the second:
+
+```sql
+SELECT * FROM orders WHERE ordered_on = DATE '2026-12-29';           -- only midnight!
+
+SELECT * FROM orders
+WHERE ordered_on >= DATE '2026-12-29' AND ordered_on < DATE '2026-12-30';
+
+SELECT TO_CHAR(SYSDATE, 'YYYY-MM-DD HH24:MI:SS'), ADD_MONTHS(DATE '2027-01-31', 1), TRUNC(SYSDATE, 'MM') FROM dual;
+```
+
+Add `1` to a `DATE` and it's one day later. Always write formats out with `TO_DATE` and `TO_CHAR`. The default depends on a setting of the session.
+
+## NULL and empty text
+
+`''` is NULL. `'a' || NULL` is `'a'`. `NVL(x, 0)` is Oracle's older `COALESCE`. `DECODE(status, 'o', 'open', 'p', 'paid', '?')` is an older `CASE`.
+
+## The first rows
+
+```sql
+SELECT name, price FROM products ORDER BY price DESC FETCH FIRST 3 ROWS ONLY;      -- since 12c
+
+SELECT * FROM (SELECT name, price FROM products ORDER BY price DESC) WHERE ROWNUM <= 3;   -- before
+```
+
+`ROWNUM` is given **before** sorting. `WHERE ROWNUM <= 3 ORDER BY price` sorts three random rows. A classic question in interviews.
+
+For pages, remember the last key, as [everywhere](/learn/databases/postgresql-queries).
+
+## MERGE
+
+Oracle's upsert, and also good for comparing a whole list:
+
+```sql
+MERGE INTO products p
+USING deliveries d ON (p.id = d.product_id)
+WHEN MATCHED THEN UPDATE SET p.stock = p.stock + d.amount
+WHEN NOT MATCHED THEN INSERT (id, name, stock) VALUES (d.product_id, d.name, d.amount);
+```
+
+Two sessions that merge the same new key at once: one gets `ORA-00001`. Catch it and repeat.
+
+## Trees, with CONNECT BY
+
+Oracle had this decades before `WITH RECURSIVE`:
+
+```sql
+SELECT LEVEL, LPAD(' ', 2 * (LEVEL - 1)) || name AS name, SYS_CONNECT_BY_PATH(name, ' > ') AS path
+FROM employees
+START WITH manager_id IS NULL
+CONNECT BY PRIOR id = manager_id
+ORDER SIBLINGS BY name;
+```
+
+`PRIOR id = manager_id` reads: the id of the row before is my manager. The standard form works too, written `WITH team (id, name) AS (…)` without the word `RECURSIVE`. `CONNECT BY LEVEL <= 10` on `dual` is the usual trick to make ten rows.
+
+## Analytic functions
+
+The window functions came from here. Two that few others have:
+
+```sql
+SELECT category, name, price,
+       RATIO_TO_REPORT(price) OVER (PARTITION BY category)                      AS share,
+       MAX(name) KEEP (DENSE_RANK LAST ORDER BY price) OVER (PARTITION BY category) AS dearest
+FROM products;
+
+SELECT * FROM (SELECT category, status FROM sales)
+PIVOT (COUNT(*) FOR status IN ('open' AS open, 'paid' AS paid));
+```
+
+`LISTAGG(name, ', ') WITHIN GROUP (ORDER BY name)` joins texts.
+
+## JSON
+
+```sql
+CREATE TABLE events (id NUMBER PRIMARY KEY, data JSON);                       -- 19c: CLOB CHECK (data IS JSON)
+SELECT e.data.type.string(), JSON_VALUE(e.data, '$.user.city') FROM events e;
+SELECT i.* FROM events e, JSON_TABLE(e.data, '$.items[*]' COLUMNS (sku VARCHAR2(20) PATH '$.sku', n NUMBER PATH '$.n')) i;
+```
+
+**JSON relational duality views**, since 23ai, show the same tables as documents. The app reads and writes JSON, and below there are normal rows.
+
+## Look back in time
+
+```sql
+SELECT * FROM orders AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '10' MINUTE WHERE id = 101;
+FLASHBACK TABLE orders TO BEFORE DROP;                                     -- out of the recycle bin
+```
+
+The first asks the undo data what the table looked like ten minutes ago. For everyday accidents, that's quicker than any backup.
+
+## CRUD, in short
+
+| | Form |
+|---|---|
+| Create | `INSERT INTO t (a) VALUES (:a) RETURNING id INTO :id` |
+| Read | `SELECT … FETCH FIRST n ROWS ONLY` |
+| Update | `UPDATE t SET a = :a WHERE id = :id` |
+| Delete | `DELETE FROM t WHERE id = :id`, and `TRUNCATE TABLE t`, which commits |
+
+## Errors you'll meet
+
+| Error | Means |
+|---|---|
+| `ORA-00001` | Duplicate |
+| `ORA-00904` | No such column. Often double quotes: `"name"` is another name than `NAME` |
+| `ORA-00942` | No such table, or you may not see it |
+| `ORA-01400` | NULL not allowed. Perhaps an empty text |
+| `ORA-01555` | Snapshot too old: a long query needed undo that's gone |
+| `ORA-01722` | Not a number. Often a hidden conversion |
+| `ORA-02291`, `ORA-02292` | Parent missing, children exist |
+| `ORA-12899` | Too long for the column |
+| `ORA-12514` | The listener doesn't know that service name |
+
+<Note kind="trap" title="Common mistake: values in the text of the query">
+`WHERE id = 4711`, then `WHERE id = 4712`. For Oracle, these are two statements, each parsed and stored. The shared pool fills with rubbish, and sessions wait for each other. It's the best-known way to ruin an Oracle server, besides being open to [injection](/learn/databases/postgresql-security). Use `WHERE id = :id`.
+</Note>
+
+## Interview questions
+
+<Check q="DELETE, TRUNCATE, DROP in Oracle?">
+`DELETE` can be rolled back and writes undo for each row. `TRUNCATE` commits and gives the space back at once. `DROP` puts the table into the recycle bin, from which `FLASHBACK … TO BEFORE DROP` brings it back.
+</Check>
+<Check q="The nth highest salary?">
+`DENSE_RANK() OVER (ORDER BY salary DESC)` in a subquery, then keep n. On 26ai with `QUALIFY`, without a subquery.
+</Check>
+<Check q="Why does WHERE ROWNUM = 2 return nothing?">
+The number is given when a row passes. The first row gets 1, fails the test, and is thrown away. The next one gets 1 again. No row ever reaches 2.
+</Check>
+
+## Try it yourself
+
+1. Translate the shop's "spending for each customer" into Oracle, once for 19c and once with everything 26ai offers.
+2. On FreeSQL: `SELECT CASE WHEN '' IS NULL THEN 'yes' ELSE 'no' END FROM dual`.

@@ -1,0 +1,195 @@
+---
+title: Install and set up PostgreSQL
+summary: Linux, macOS, Windows, Docker and the cloud. The first user, the first database, the ten settings that matter, and what to do when it won't let you in.
+level: Beginner
+needs: [postgresql]
+goals: ["Get a running server on your system", "Create a user and a database for your app", "Fix the usual connection errors"]
+icon: server
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["Your app gets its own role, which owns its own database. Never the superuser.", "Change `shared_buffers`, `work_mem`, `max_wal_size` and `random_page_cost`. Leave the rest until you know why.", "`pg_hba.conf` decides who may knock, from where, and how they prove who they are."]
+related: [postgresql-security, postgresql-commands, postgresql-performance]
+sources: [["PostgreSQL: Downloads", "https://www.postgresql.org/download/"], ["PostgreSQL: Server configuration", "https://www.postgresql.org/docs/current/runtime-config.html"], ["PostgreSQL: pg_hba.conf", "https://www.postgresql.org/docs/current/auth-pg-hba-conf.html"], ["Docker official image: postgres", "https://hub.docker.com/_/postgres"], ["psql", "https://www.postgresql.org/docs/current/app-psql.html"]]
+---
+## Install it
+
+**What it needs**: almost nothing. It runs on a Raspberry Pi. For a real server, plan 2 processor cores, 4 GB of memory and an SSD as the smallest sensible size.
+
+**Ubuntu and Debian.** The system's own package is often a few versions old. Use the project's repository:
+
+```bash
+sudo apt install -y postgresql-common
+sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
+sudo apt install -y postgresql-19
+```
+
+**Red Hat, Rocky, Alma**: get the repository package from [the download page](https://www.postgresql.org/download/linux/redhat/), then
+
+```bash
+sudo dnf install -y postgresql19-server
+sudo /usr/pgsql-19/bin/postgresql-19-setup initdb
+sudo systemctl enable --now postgresql-19
+```
+
+**macOS**: `brew install postgresql@19`, then `brew services start postgresql@19`. Or [Postgres.app](https://postgresapp.com), which you drag into Applications.
+
+**Windows**: the installer from the download page. It asks for a password for the user `postgres`, and also installs pgAdmin.
+
+**Docker**, the quickest for trying things out:
+
+```bash
+docker run -d --name pg \
+  -e POSTGRES_PASSWORD=choose-one \
+  -v pgdata:/var/lib/postgresql \
+  -p 127.0.0.1:5432:5432 \
+  postgres:19
+docker exec -it pg psql -U postgres
+```
+
+Two details matter. Without the volume `pgdata`, your data dies with the container. (Since version 18 it's mounted at `/var/lib/postgresql`. Before, it was `/var/lib/postgresql/data`.) And `127.0.0.1:` keeps the port closed for the rest of the world. Docker opens ports past many firewalls.
+
+**In the cloud**: Amazon RDS and Aurora, Azure Database for PostgreSQL, Google Cloud SQL and AlloyDB, Neon, Supabase and others. New major versions usually arrive there some months later. See [apps and cloud](/learn/databases/postgresql-apps).
+
+## Start, stop, check
+
+```bash
+sudo systemctl status postgresql       # is it running?
+sudo systemctl restart postgresql      # drops all connections
+sudo systemctl reload postgresql       # rereads most settings, drops nobody
+pg_isready -h localhost                # "accepting connections"
+```
+
+## A home for your app
+
+On Linux, the installation creates a system user `postgres`, who may enter without a password:
+
+```bash
+sudo -u postgres psql
+```
+
+Now a role and a database for your app:
+
+```sql
+CREATE ROLE shop LOGIN PASSWORD 'a-long-random-one';
+CREATE DATABASE shop OWNER shop;
+```
+
+And in from your app, or by hand:
+
+```bash
+psql "postgresql://shop@localhost:5432/shop"
+```
+
+The address has the form `postgresql://user:password@host:port/database?sslmode=require`. Every driver understands it.
+
+## psql in one minute
+
+| Type | Shows |
+|---|---|
+| `\l` | Databases |
+| `\c shop` | Switch to another one |
+| `\dt` | Tables. `\dt+` with sizes |
+| `\d orders` | Columns, indexes and rules of one table |
+| `\du` | Roles |
+| `\df`, `\dv`, `\di` | Functions, views, indexes |
+| `\x auto` | Wide rows one column per line |
+| `\timing on` | How long each query takes |
+| `\e` | Edit the last query in your editor |
+| `\copy t FROM 'f.csv' CSV HEADER` | Load a file from **your** computer |
+| `\?` and `\h UPDATE` | Help for psql, help for SQL |
+| `\q` | Leave |
+
+If the prompt changes from `=>` to `->`, it's waiting for a `;`.
+
+## Ten settings
+
+```sql pg
+SELECT name, setting, unit, context
+FROM pg_settings
+WHERE name IN ('shared_buffers', 'work_mem', 'maintenance_work_mem', 'effective_cache_size', 'max_connections',
+               'max_wal_size', 'random_page_cost', 'wal_level', 'log_min_duration_statement', 'idle_in_transaction_session_timeout')
+ORDER BY name;
+```
+```text out keep
+                name                 | setting | unit |  context
+-------------------------------------+---------+------+------------
+ effective_cache_size                | 524288  | 8kB  | user
+ idle_in_transaction_session_timeout | 0       | ms   | user
+ log_min_duration_statement          | -1      | ms   | superuser
+ maintenance_work_mem                | 65536   | kB   | user
+ max_connections                     | 100     |      | postmaster
+ max_wal_size                        | 1024    | MB   | sighup
+ random_page_cost                    | 4       |      | user
+ shared_buffers                      | 16384   | 8kB  | postmaster
+ wal_level                           | replica |      | postmaster
+ work_mem                            | 4096    | kB   | user
+(10 rows)
+```
+
+`context` tells you what a change needs: `postmaster` a restart, `sighup` a reload, `user` nothing at all.
+
+The defaults are made for a tiny machine. For a server with 16 GB that does nothing else:
+
+| Setting | Start with | Why |
+|---|---|---|
+| `shared_buffers` | 4 GB, a quarter of memory | The page cache |
+| `effective_cache_size` | 12 GB | Takes no memory. Tells the planner how much the system caches |
+| `work_mem` | 16 to 64 MB | For **each** sort in **each** query. Too high times too many means out of memory |
+| `maintenance_work_mem` | 1 GB | Faster index building and vacuuming |
+| `max_wal_size` | 8 GB or more | Fewer [checkpoints](/learn/databases/write-ahead-log) |
+| `random_page_cost` | 1.1 | For SSDs |
+| `max_connections` | 100, with a pool in front | |
+| `log_min_duration_statement` | `500ms` | Notes slow queries |
+| `idle_in_transaction_session_timeout` | `1min` | Ends forgotten transactions |
+
+```sql
+ALTER SYSTEM SET work_mem = '32MB';     -- written to postgresql.auto.conf
+SELECT pg_reload_conf();
+```
+
+A different value for one role only: `ALTER ROLE reports SET work_mem = '256MB'`.
+
+## Who may come in: pg_hba.conf
+
+Lines are read from the top, and the **first** one that fits decides:
+
+```text
+# type   database  user    address         method
+local    all       all                     peer           # same machine: your system user is your login
+hostssl  shop      shop    10.0.0.0/16     scram-sha-256  # from our network: encrypted, with a password
+host     all       all     0.0.0.0/0       reject
+```
+
+To listen on more than the machine itself, also set `listen_addresses`, and restart.
+
+## When it doesn't work
+
+| Message | Means | Do |
+|---|---|---|
+| `Connection refused` | Nothing listens there | Is it running? Right port? `listen_addresses`? |
+| `timeout expired` | A firewall swallows it | Security group, firewall |
+| `Peer authentication failed for user "shop"` | You're another system user | Add `-h localhost` to use a password, or change `pg_hba.conf` |
+| `password authentication failed` | Wrong password, **or** the role doesn't exist | The server's log says which |
+| `no pg_hba.conf entry for host …` | No line fits your address | Add one, reload |
+| `database "arjun" does not exist` | You gave no name, so it took your user name | `psql -d shop` |
+| `FATAL: sorry, too many clients already` | All connections are taken | A pool. See [operations](/learn/databases/postgresql-operations) |
+
+The log tells more than the client: `sudo journalctl -u postgresql@19-main`, or the files in `/var/log/postgresql`.
+
+<Note kind="trap" title="Common mistake: the app is the superuser">
+It works at once, and that's why so many do it. Then one hole in the app is enough to read every database, and even files of the server. The app gets a role that owns its tables, or better one that can only read and write them. See [security](/learn/databases/postgresql-security).
+</Note>
+
+## Interview questions
+
+<Check q="What's the difference between reload and restart?">
+A reload makes PostgreSQL read its files again and touches no connection. Most settings need only that. A restart ends all connections, and is needed for things like `shared_buffers` or `max_connections`.
+</Check>
+<Check q="Why shouldn't work_mem simply be 1 GB?">
+It counts for each sort or hash step, and a query may have several, with parallel workers more still. 50 connections with two sorts each could ask for 100 GB. Raise it for the one report that needs it.
+</Check>
+
+## Try it yourself
+
+1. Start the Docker container, create the role and the database, and load the [sample shop](/data/shop.sql) with `psql … -f shop.sql`.
+2. Set `log_min_duration_statement` to `0`, run some queries, and read the log.

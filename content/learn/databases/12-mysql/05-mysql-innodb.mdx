@@ -1,0 +1,184 @@
+---
+title: "InnoDB: storage and indexes"
+summary: In MySQL the table is an index. What that means for your primary key, and which indexes there are, measured on a million rows.
+level: Advanced
+needs: [b-trees, mysql-queries]
+goals: ["Explain a clustered index and what other indexes contain", "Choose a primary key for InnoDB", "Use covering, prefix, functional and invisible indexes"]
+cover: { viz: pages/btree, step: 1 }
+tested: ["MySQL 9.7.4"]
+takeaways: ["Rows are stored inside the primary key's tree, in its order.", "Every other index contains the primary key. A long key makes them all bigger.", "Random keys: my table became 73% bigger and 54% slower to fill."]
+related: [b-trees, mysql-transactions, mysql-performance, postgresql-indexes]
+sources: [["MySQL: Clustered and secondary indexes", "https://dev.mysql.com/doc/refman/9.7/en/innodb-index-types.html"], ["MySQL: Optimization and indexes", "https://dev.mysql.com/doc/refman/9.7/en/optimization-indexes.html"], ["MySQL: Invisible indexes", "https://dev.mysql.com/doc/refman/9.7/en/invisible-indexes.html"], ["MySQL: InnoDB on-disk structures", "https://dev.mysql.com/doc/refman/9.7/en/innodb-on-disk-structures.html"]]
+---
+In PostgreSQL a table is a heap of rows, and indexes point into it. In InnoDB there's **no heap**. The rows lie in the leaves of the primary key's [B+ tree](/learn/databases/b-trees). This is called a **clustered index**, and most advice for MySQL follows from it.
+
+```mermaid Searching by email needs two trees. Searching by id needs one.
+flowchart TD
+  E[WHERE email = ...] --> S[Tree of the email index]
+  S -->|finds id 4711| P[Tree of the primary key]
+  P --> R[The whole row]
+  I[WHERE id = 4711] --> P
+  class P look
+```
+
+- **By primary key**: one walk down, and the whole row is there. Very quick. Neighbouring ids are neighbours on disk.
+- **By another index**: its leaves hold the **primary key** of the row. So there's a second walk for each row found.
+
+## Choose the key with care
+
+A million rows, two kinds of keys:
+
+| Primary key | Filled in | Size of the table |
+|---|---|---|
+| Rising `BIGINT` | 3.8 s | 133 MB |
+| Random 16 bytes | 5.9 s | **230 MB** |
+
+Rising keys append at the end. Random ones [split pages](/learn/databases/b-trees) in the middle, and here it's **whole rows** that move.
+
+And the length of the key, because it's repeated in every index. The same index on `email`:
+
+| Primary key | Table | Index on `email` |
+|---|---|---|
+| `BIGINT` | 50 MB | 62 MB |
+| `CHAR(36)`, a UUID as text | 128 MB | **106 MB** |
+
+So: `BIGINT AUTO_INCREMENT`. If you need UUIDs, store version 7 in `BINARY(16)`. MySQL's own `UUID()` is version 1, whose parts are in the wrong order for this. `UUID_TO_BIN(UUID(), 1)` swaps them so that they rise. Without any primary key, InnoDB makes a hidden one, and replication becomes painfully slow.
+
+## The kinds
+
+| Kind | For |
+|---|---|
+| B+ tree | Everything normal |
+| `FULLTEXT` | Words in texts: `MATCH (title) AGAINST ('lamp')` |
+| `SPATIAL` | Places |
+| Multi-valued | Arrays inside JSON |
+| Hash | Only in `MEMORY` tables. InnoDB takes the word and builds a B+ tree |
+
+There are no partial and no BRIN indexes.
+
+## See it work
+
+```sql mysql
+CREATE TABLE tickets (
+  id         INT AUTO_INCREMENT PRIMARY KEY,
+  customer   INT NOT NULL,
+  status     VARCHAR(10) NOT NULL,
+  created_at DATETIME NOT NULL,
+  email      VARCHAR(100) NOT NULL,
+  title      VARCHAR(200) NOT NULL
+);
+SET SESSION cte_max_recursion_depth = 200000;
+INSERT INTO tickets (customer, status, created_at, email, title)
+WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+SELECT (i * 7919) % 20000, IF(i % 100 = 0, 'open', 'closed'), '2026-01-01' + INTERVAL i MINUTE,
+       CONCAT('user', i % 20000, '@example.com'), CONCAT('Problem number ', i) FROM n;
+
+CREATE INDEX customer_time ON tickets (customer, created_at);
+ANALYZE TABLE tickets;
+```
+
+```sql mysql
+EXPLAIN FORMAT=TREE SELECT * FROM tickets WHERE customer = 42 ORDER BY created_at DESC LIMIT 3;
+```
+```text out keep
+-> Limit: 3 row(s)  (cost=3.5 rows=3)
+    -> Index lookup on tickets using customer_time (customer = 42) (reverse)  (cost=3.5 rows=10)
+```
+
+No sorting: the index is read backwards. Now only columns that are in the index. Remember that `id` is in **every** index:
+
+```sql mysql
+EXPLAIN FORMAT=TREE SELECT id, created_at FROM tickets WHERE customer = 42;
+```
+```text out keep
+-> Covering index lookup on tickets using customer_time (customer = 42)  (cost=2.01 rows=10)
+```
+
+`Covering index`: the second walk isn't needed.
+
+## Tricks
+
+**On an expression**, with double brackets:
+
+```sql mysql
+CREATE INDEX by_email ON tickets ((LOWER(email)));
+EXPLAIN FORMAT=TREE SELECT * FROM tickets WHERE LOWER(email) = 'user77@example.com';
+```
+```text out keep
+-> Index lookup on tickets using by_email (lower(email) = 'user77@example.com')  (cost=3.5 rows=10)
+```
+
+The query must contain **exactly** the same expression, and its result must have the same type and collation. When I created an index on `DATE_FORMAT(created_at, '%Y-%m')` over a connection with another collation, it was silently ignored. So always check with `EXPLAIN`.
+
+**Only the beginning** of a long text: `INDEX (title(20))`. Small, but it can't be covering and can't sort.
+
+**Descending**, for mixed orders: `INDEX (customer, created_at DESC)`.
+
+**Invisible**: try out what happens without an index before you drop it.
+
+```sql mysql
+ALTER TABLE tickets ALTER INDEX customer_time INVISIBLE;
+EXPLAIN FORMAT=TREE SELECT * FROM tickets WHERE customer = 42;
+ALTER TABLE tickets ALTER INDEX customer_time VISIBLE;
+```
+```text out keep
+-> Filter: (tickets.customer = 42)  (cost=20184 rows=9.97)
+    -> Table scan on tickets  (cost=20184 rows=199041)
+```
+
+If something becomes slow, make it visible again. That takes a moment. Building it anew takes hours.
+
+## Useless ones
+
+```sql mysql
+CREATE INDEX customer_only ON tickets (customer);
+SELECT redundant_index_name AS not_needed, dominant_index_name AS already_covered_by FROM sys.schema_redundant_indexes WHERE table_schema = DATABASE();
+```
+```text out
++---------------+--------------------+
+| not_needed    | already_covered_by |
++---------------+--------------------+
+| customer_only | customer_time      |
++---------------+--------------------+
+```
+
+`customer_time` starts with `customer`, so the second one adds nothing. `sys.schema_unused_indexes` shows those nobody has used since the last restart.
+
+## Changing big tables
+
+`ALTER TABLE` has three ways, and you can demand one:
+
+| | Copies the table | Others can write |
+|---|---|---|
+| `ALGORITHM=INSTANT` | No | Yes. Add or drop a column, change a default |
+| `ALGORITHM=INPLACE, LOCK=NONE` | Sometimes, in the background | Yes. Add an index |
+| `ALGORITHM=COPY` | Yes | **No**. Change a type |
+
+Write what you expect: `ALTER TABLE t ADD COLUMN note TEXT, ALGORITHM=INSTANT;`. If it isn't possible, you get an error and not a surprise. For the third kind on large tables, use [gh-ost](https://github.com/github/gh-ost) or pt-online-schema-change. They build a copy, keep it in step, and swap.
+
+Even an instant change needs a short **metadata lock**. A forgotten transaction that once read the table blocks it, and everyone behind it. `SET SESSION lock_wait_timeout = 5` first.
+
+## Pages and files
+
+Pages have 16 KB. Long values move to extra pages. Rows can be compressed. After a large delete, the file doesn't shrink. `OPTIMIZE TABLE t` rebuilds it.
+
+<Note kind="trap" title="Common mistake: SELECT *">
+It's worse here than elsewhere. `SELECT *` forces the second walk for each row, and an index that would cover the query is useless. Ask for the columns you need.
+</Note>
+
+## Interview questions
+
+<Check q="What's in a leaf of a secondary index?">
+The indexed columns and the primary key. That's why a lookup needs a second walk through the primary tree, unless the index already holds all the columns asked for.
+</Check>
+<Check q="What happens in a table without a primary key?">
+InnoDB uses the first unique index without NULLs, or else a hidden 6-byte number. You can't use that number, and row-based replication must search the whole table for each changed row. Set `sql_require_primary_key = ON`.
+</Check>
+<Check q="Why is a range over the primary key so quick?">
+Because the rows are stored in that order. `WHERE id BETWEEN 1000 AND 2000` reads neighbouring pages. You can use that: for chat messages, `PRIMARY KEY (chat_id, message_id)` puts each chat together.
+</Check>
+
+## Try it yourself
+
+1. A table of order lines: `PRIMARY KEY (id)` or `PRIMARY KEY (order_id, line)`? What gets quicker, what gets slower?
+2. Look for redundant indexes in one of your own databases.

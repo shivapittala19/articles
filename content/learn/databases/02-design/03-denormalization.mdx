@@ -1,0 +1,208 @@
+---
+title: Denormalization
+summary: When storing something twice is the right decision, five ways to do it, and how to keep the copies honest.
+level: Intermediate
+needs: [normalization]
+goals: ["Decide with numbers whether a copy is worth it", "Keep a counter or summary correct", "Recognise a star schema"]
+icon: cache
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["Normalize first. Then copy on purpose, for one slow question at a time.", "For every copy, write down who updates it and how you'd notice that it's wrong.", "Star schemas are denormalized because reports read much and change little."]
+related: [normalization, oltp-and-olap, postgresql-objects, system-design/feeds]
+sources: [["PostgreSQL: Materialized views", "https://www.postgresql.org/docs/current/rules-materializedviews.html"], ["PostgreSQL: Generated columns", "https://www.postgresql.org/docs/current/ddl-generated-columns.html"], ["Kimball: Dimensional modeling techniques", "https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/"]]
+---
+The product page shows "4.6 stars, 12,482 ratings". To show it, the database adds up 12,482 rows. For every visitor. The result changes perhaps ten times a day.
+
+So you store the sum. The same information is now in two places: in the ratings, and in the product. That's **denormalization**: breaking the rule of "every fact once", on purpose, to make reading cheaper.
+
+It isn't the opposite of a good design. It's the step after it.
+
+## Is it worth it?
+
+| Ask | Copy | Don't |
+|---|---|---|
+| How often is it read, compared with written? | 1,000 to 1 | 2 to 1 |
+| Have you tried an index first? | Yes, still too slow | No |
+| How bad is an old value? | Nobody notices for a minute | Money goes wrong |
+| Can you compute it again from the real data? | Yes | No. Then it isn't a copy, it's the original |
+
+## Five ways
+
+### 1. A stored sum
+
+```sql pg
+ALTER TABLE customers ADD COLUMN order_count int NOT NULL DEFAULT 0;
+
+UPDATE customers c
+SET order_count = (SELECT count(*) FROM orders o WHERE o.customer_id = c.id);
+```
+
+Now it must follow every change. A **trigger** does that inside the same transaction, whoever makes the change:
+
+```sql pg
+CREATE FUNCTION count_orders() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP IN ('DELETE', 'UPDATE') THEN
+    UPDATE customers SET order_count = order_count - 1 WHERE id = OLD.customer_id;
+  END IF;
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    UPDATE customers SET order_count = order_count + 1 WHERE id = NEW.customer_id;
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER orders_counted AFTER INSERT OR DELETE OR UPDATE OF customer_id ON orders
+FOR EACH ROW EXECUTE FUNCTION count_orders();
+
+INSERT INTO orders VALUES (109, 6, 'open', '2026-12-28');
+UPDATE orders SET customer_id = 3 WHERE id = 108;
+
+SELECT name, order_count FROM customers ORDER BY id;
+```
+```text out
+CREATE FUNCTION
+CREATE TRIGGER
+INSERT 0 1
+UPDATE 1
+    name     | order_count
+-------------+-------------
+ Asha Rao    |           3
+ Ravi Kumar  |           1
+ Meera Iyer  |           2
+ John Mathew |           1
+ Sara Khan   |           1
+ Vikram Shah |           1
+(6 rows)
+```
+
+The price: two orders of the same customer at the same moment now wait for each other, because both change the same row. For a customer that's harmless. For "total number of orders in the shop" it's a [hot spot](/learn/system-design/hot-partitions), and every sale would queue there.
+
+### 2. A copied column
+
+`order_items.unit_price` holds the price at the time of the order. As explained in [relationships](/learn/databases/relationships), that isn't even a copy. It's a different fact.
+
+A real copy would be `orders.customer_name`, to save a join. That's rarely worth it. A join by primary key costs almost nothing.
+
+### 3. A generated column
+
+The database computes it itself, so it can't be wrong:
+
+```sql pg
+ALTER TABLE order_items
+  ADD COLUMN amount numeric(12,2) GENERATED ALWAYS AS (quantity * unit_price) STORED;
+
+SELECT product_id, quantity, unit_price, amount FROM order_items WHERE order_id = 101;
+```
+```text out
+ALTER TABLE
+ product_id | quantity | unit_price | amount
+------------+----------+------------+--------
+          1 |        2 |     400.00 | 800.00
+          3 |        4 |     150.00 | 600.00
+(2 rows)
+```
+
+It can only use columns of its own row.
+
+### 4. A materialized view
+
+The stored result of a query. It gets old, and you refresh it when you like:
+
+```sql pg
+CREATE MATERIALIZED VIEW sales_by_month AS
+SELECT date_trunc('month', o.ordered_on)::date AS month, p.category, sum(i.amount) AS sales
+FROM orders o
+JOIN order_items i ON i.order_id = o.id
+JOIN products p    ON p.id = i.product_id
+WHERE o.status <> 'cancelled'
+GROUP BY 1, 2;
+
+CREATE UNIQUE INDEX ON sales_by_month (month, category);
+REFRESH MATERIALIZED VIEW CONCURRENTLY sales_by_month;
+
+SELECT * FROM sales_by_month WHERE month >= '2026-11-01' ORDER BY month, category;
+```
+```text out
+SELECT 8
+CREATE INDEX
+REFRESH MATERIALIZED VIEW
+   month    | category |  sales
+------------+----------+---------
+ 2026-11-01 | grocery  |  780.00
+ 2026-11-01 | home     | 3090.00
+ 2026-12-01 | kitchen  | 2400.00
+(3 rows)
+```
+
+`CONCURRENTLY` lets people go on reading during the refresh, and needs a unique index. PostgreSQL computes everything again each time. Oracle can refresh with only the changes, and SQL Server's indexed views are always up to date.
+
+### 5. A document in a column
+
+Read together, written together: keep it together. The settings of a user, the address on an invoice, the raw answer of an API, each as one `jsonb` value.
+
+## The star: denormalized by design
+
+In a [warehouse](/learn/databases/oltp-and-olap), nobody changes single rows. So the tables are built for reading:
+
+```mermaid One table of facts in the middle, and small wide tables around it.
+erDiagram
+  DIM_DATE ||--o{ FACT_SALES : ""
+  DIM_PRODUCT ||--o{ FACT_SALES : ""
+  DIM_CUSTOMER ||--o{ FACT_SALES : ""
+  FACT_SALES {
+    int date_key FK
+    int product_key FK
+    int customer_key FK
+    int quantity
+    decimal amount
+  }
+  DIM_PRODUCT {
+    int product_key PK
+    text name
+    text category
+    text supplier
+  }
+```
+
+**Facts** are what happened, with numbers, and there are very many. **Dimensions** describe who, what, where, when. The product table contains the name of the category and of the supplier directly, against third normal form, so that every report needs just one join per dimension. If you do normalize the dimensions, it's called a snowflake.
+
+## Keeping copies honest
+
+Every copy drifts sooner or later: a bug, a manual fix, a restored table. So write the check together with the copy, and run it every night:
+
+```sql pg
+SELECT c.id, c.order_count AS stored, count(o.id) AS real
+FROM customers c LEFT JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id
+HAVING c.order_count <> count(o.id);
+```
+```text out
+ id | stored | real
+----+--------+------
+(0 rows)
+```
+
+No rows, no problem.
+
+<Note kind="trap" title="Common mistake: updating the copy in the app">
+"When an order is saved, we also add one to the counter." In three places in the code, and the import script forgot it. If a copy must be exact, let the database do it, with a trigger or a generated column. If it may be a little old, compute it again regularly. Half of each is the worst.
+</Note>
+
+<Trade gains="A copy gives you" costs="And costs" gain={["Reads that touch one row, not thousands", "Simpler queries"]} cost={["Slower writes, and waiting on shared rows", "It can be wrong", "One more thing to explain to the next person"]} />
+
+## Interview questions
+
+<Check q="How would you store the number of likes of a post that gets 5,000 likes a second?">
+Not in one row, since all writers would wait for each other. Insert each like as a row and count in the background every second, or spread the counter over 50 rows and add them up when reading. Being two seconds behind is fine.
+</Check>
+<Check q="Materialized view or cache in Redis?">
+The view stays in the database, can be joined and indexed, and needs no extra system. Redis is quicker for single values, takes load off the database, and brings the question of [when to delete the entry](/learn/system-design/invalidation).
+</Check>
+<Check q="Is an index denormalization?">
+In a way: it's a sorted second copy of some columns. But the database keeps it exact by itself, and your queries don't have to know about it. That's why it comes first.
+</Check>
+
+## Try it yourself
+
+1. Add `last_order_on` to `customers` and keep it correct with a trigger. What's harder here than with the count when an order is deleted?
+2. Write the star schema for a library: what's the fact, what are the dimensions?

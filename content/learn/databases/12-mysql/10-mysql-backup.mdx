@@ -1,0 +1,112 @@
+---
+title: Backup and recovery in MySQL
+summary: mysqldump, MySQL Shell, XtraBackup and the clone plugin, and how the binary log brings you back to the moment before the mistake.
+level: Intermediate
+needs: [mysql-setup, mysql-replication]
+goals: ["Pick a tool for the size of your data", "Find the bad transaction in the binary log", "Recover everything except that one"]
+icon: bucket
+tested: ["MySQL 9.7.4"]
+checked: 2026-12-29
+takeaways: ["Up to some GB: a dump. Above that: MySQL Shell or XtraBackup.", "`--single-transaction` gives a consistent dump without locking, for InnoDB.", "Backup plus binary log means any moment. With GTIDs you can leave out exactly one transaction."]
+related: [mysql-replication, postgresql-backup, system-design/backup-and-recovery]
+sources: [["MySQL: Backup and recovery", "https://dev.mysql.com/doc/refman/9.7/en/backup-and-recovery.html"], ["MySQL Shell: Dump utilities", "https://dev.mysql.com/doc/mysql-shell/9.7/en/mysql-shell-utilities-dump-instance-schema.html"], ["MySQL: Point-in-time recovery", "https://dev.mysql.com/doc/refman/9.7/en/point-in-time-recovery.html"], ["Percona XtraBackup", "https://docs.percona.com/percona-xtrabackup/"]]
+---
+| Tool | Kind | Good for |
+|---|---|---|
+| `mysqldump` | SQL text, one thread | Small databases, single tables |
+| MySQL Shell, `util.dumpInstance()` | Text files in parallel, compressed | Medium to large, moving to another version or the cloud |
+| Percona XtraBackup | Files, while running. Also incremental | Large ones |
+| Clone plugin | A copy straight to another server | New replicas |
+| Snapshot of the disk | Files | Clouds. InnoDB recovers as after a crash |
+| MySQL Enterprise Backup | Files | With a paid licence |
+
+## A dump
+
+```bash
+mysqldump --single-transaction --source-data=2 --routines --events --triggers \
+  --databases shop | zstd > shop.sql.zst
+
+zstd -dc shop.sql.zst | mysql               # restore
+```
+
+`--single-transaction` reads one consistent moment without blocking anybody. It works only for InnoDB, and structure changes during the dump disturb it. `--source-data=2` notes the position in the binary log.
+
+In parallel, and much quicker:
+
+```js
+// mysqlsh
+util.dumpSchemas(["shop"], "/backup/shop", {threads: 8});
+util.loadDump("/backup/shop", {threads: 8});
+```
+
+## Files
+
+```bash
+xtrabackup --backup --target-dir=/backup/full
+xtrabackup --backup --target-dir=/backup/mon --incremental-basedir=/backup/full
+xtrabackup --prepare --apply-log-only --target-dir=/backup/full
+xtrabackup --prepare --target-dir=/backup/full --incremental-dir=/backup/mon
+xtrabackup --copy-back --target-dir=/backup/full       # into an empty data folder
+```
+
+`--prepare` brings the copied files to one common moment by replaying the log. Without this step they're useless. The version of XtraBackup must fit the version of MySQL.
+
+**A new replica** without any file in between:
+
+```sql
+CLONE INSTANCE FROM 'clone_user'@'10.0.1.11':3306 IDENTIFIED BY '…';
+```
+
+## Back to one second before
+
+Somebody ran `DELETE FROM t`. You have last night's dump, and the [binary log](/learn/databases/write-ahead-log) since then. I played it through.
+
+**1. Find it.** The log is unreadable, but there's a translator:
+
+```bash
+mysqlbinlog -v --base64-output=decode-rows binlog.000001 | less
+```
+
+```text
+SET @@SESSION.GTID_NEXT= '4f13107e-03ae-11f2-b613-02fc00000001:7'
+### DELETE FROM `shop`.`t`
+### DELETE FROM `shop`.`t`
+…  51 rows
+```
+
+Transaction 7 is the bad one.
+
+**2. Restore the dump** on another server.
+
+**3. Replay the log, without number 7:**
+
+```bash
+mysqlbinlog --exclude-gtids='4f13107e-03ae-11f2-b613-02fc00000001:7' \
+  binlog.000001 binlog.000002 | mysql
+```
+
+That's the nice thing about GTIDs. PostgreSQL can only stop **before** the mistake. Here you can leave out one transaction and keep everything after it, as long as the later ones don't build on it. If you'd rather stop: `--stop-datetime="2026-12-29 16:41:59"`.
+
+For this you need the binary logs somewhere **else**, continuously. `mysqlbinlog --read-from-remote-server --raw --stop-never` copies them as they're written.
+
+## Prove it
+
+Every month, by a script: restore, start, count, compare, measure the time. The [five steps](/learn/databases/postgresql-backup) are the same.
+
+<Note kind="trap" title="Common mistake: a dump without the rest">
+`mysqldump shop` leaves out events and routines unless you ask, and never includes the accounts, which are in the database `mysql`. After the disaster the data is back, and nobody can log in. `SHOW CREATE USER` and `SHOW GRANTS` for all accounts belong in the backup. MySQL Shell's `dumpInstance` includes them.
+</Note>
+
+## Interview questions
+
+<Check q="Why isn't a delayed replica a backup?">
+It helps with "oops": with `SOURCE_DELAY = 3600` you have an hour to stop it before the mistake arrives. But it's one copy with no history, on a machine that can fail or be attacked like the others.
+</Check>
+<Check q="mysqldump of 800 GB: what's wrong with that?">
+Dumping takes many hours in one thread. Restoring takes days, because every index is built again. Use physical backups, or at least the parallel dump of MySQL Shell.
+</Check>
+
+## Try it yourself
+
+1. Play the accident: dump, insert, delete, insert again. Bring back everything except the delete.
+2. How far back do your binary logs reach, compared with your oldest usable backup?

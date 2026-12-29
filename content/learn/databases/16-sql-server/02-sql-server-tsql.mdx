@@ -1,0 +1,228 @@
+---
+title: T-SQL
+summary: "Microsoft's SQL with a programming language around it: TOP and OUTPUT, APPLY, variables, procedures, errors, triggers, JSON, and habits worth having."
+level: Intermediate
+needs: [sql-server, first-database]
+goals: ["Write queries with TOP, OUTPUT, APPLY and CTEs", "Write a procedure that handles errors and transactions correctly", "Avoid the traps of MERGE, NOLOCK and scalar functions"]
+icon: fn
+untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
+checked: 2026-12-29
+takeaways: ["Start each procedure with `SET NOCOUNT, XACT_ABORT ON`.", "`TRY … CATCH` with `THROW` is the modern way to deal with errors.", "`NOLOCK` isn't a speed switch. It returns wrong data."]
+related: [sql-server, sql-server-tuning, postgresql-plpgsql, oracle-plsql]
+sources: [["Transact-SQL reference", "https://learn.microsoft.com/en-us/sql/t-sql/language-reference"], ["TRY...CATCH", "https://learn.microsoft.com/en-us/sql/t-sql/language-elements/try-catch-transact-sql"], ["MERGE", "https://learn.microsoft.com/en-us/sql/t-sql/statements/merge-transact-sql"], ["JSON data in SQL Server", "https://learn.microsoft.com/en-us/sql/relational-databases/json/json-data-sql-server"], ["Create triggers", "https://learn.microsoft.com/en-us/sql/t-sql/statements/create-trigger-transact-sql"]]
+---
+**Transact-SQL** is SQL plus variables, conditions, loops and errors. The nice thing: there's no separate language. You can write `IF` and `DECLARE` in any script.
+
+## CRUD
+
+```sql
+CREATE TABLE dbo.products (
+  id        int IDENTITY(1,1) PRIMARY KEY,
+  name      nvarchar(60)  NOT NULL,
+  category  varchar(20)   NOT NULL,
+  price     decimal(10,2) NOT NULL CHECK (price >= 0),
+  stock     int           NOT NULL DEFAULT 0,
+  added_at  datetime2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+INSERT INTO dbo.products (name, category, price, stock)
+OUTPUT inserted.id, inserted.name
+VALUES (N'Desk lamp', 'home', 1150, 14), (N'Umbrella', 'home', 480, 15);
+
+UPDATE dbo.products SET price *= 1.05
+OUTPUT deleted.price AS before, inserted.price AS after
+WHERE category = 'home';
+
+DELETE TOP (1000) FROM dbo.products WHERE stock = 0;
+```
+
+- `OUTPUT` is the `RETURNING` of others, and was there long before it.
+- `N'…'` marks Unicode text. Without the `N`, `'चाय'` may become `???`.
+- `SCOPE_IDENTITY()` gives the last id of **your** insert. `@@IDENTITY` may give one from a trigger.
+- Types to use: `datetime2` or `datetimeoffset`, not the old `datetime`. `varchar(max)`, not `text`.
+
+## Read
+
+```sql
+SELECT TOP (3) WITH TIES name, price FROM dbo.products ORDER BY price DESC;
+
+SELECT name, price FROM dbo.products
+ORDER BY id OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY;
+
+SELECT c.name, o.id, o.ordered_on
+FROM customers c
+OUTER APPLY (SELECT TOP (2) id, ordered_on FROM orders WHERE customer_id = c.id ORDER BY ordered_on DESC) o;
+```
+
+`APPLY` is what others call `LATERAL`: for each row on the left, run what's on the right. `CROSS APPLY` drops rows without a result, `OUTER APPLY` keeps them.
+
+CTEs (recursive ones are written without the word `RECURSIVE`), all window functions, `STRING_AGG`, `PIVOT`, `GROUPING SETS`: all there. New in 2025: regular expressions (`REGEXP_LIKE`), and `||` for joining text.
+
+Text comparison ignores case in most installations. It depends on the *collation* chosen at setup.
+
+## Variables and flow
+
+```sql
+DECLARE @limit int = 15, @names nvarchar(max);
+
+SELECT @names = STRING_AGG(name, N', ') FROM dbo.products WHERE stock < @limit;
+
+IF @names IS NULL
+  PRINT N'Nothing to order';
+ELSE
+  PRINT CONCAT(N'Please order: ', @names);
+
+DECLARE @i int = 1;
+WHILE @i <= 3
+BEGIN
+  SET @i += 1;
+  IF @i = 2 CONTINUE;
+  PRINT @i;
+END;
+```
+
+**Temporary tables.** `#t` lives until your session ends, has statistics and indexes, and is good for many rows. `DECLARE @t TABLE (…)` is a table variable, for a few. The optimizer long believed that it holds one row.
+
+## A procedure, done right
+
+```sql
+CREATE OR ALTER PROCEDURE dbo.place_order
+  @customer int, @product int, @quantity int, @order int OUTPUT
+AS
+BEGIN
+  SET NOCOUNT, XACT_ABORT ON;
+
+  BEGIN TRY
+    BEGIN TRANSACTION;
+
+    DECLARE @price decimal(10,2);
+    UPDATE dbo.products
+    SET stock -= @quantity, @price = price
+    WHERE id = @product AND stock >= @quantity;
+
+    IF @@ROWCOUNT = 0
+      THROW 50001, N'Not enough in stock', 1;
+
+    INSERT INTO dbo.orders (customer_id, status) VALUES (@customer, 'open');
+    SET @order = SCOPE_IDENTITY();
+
+    INSERT INTO dbo.order_items (order_id, product_id, quantity, unit_price)
+    VALUES (@order, @product, @quantity, @price);
+
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
+END;
+GO
+
+DECLARE @id int;
+EXEC dbo.place_order @customer = 4, @product = 5, @quantity = 2, @order = @id OUTPUT;
+SELECT @id AS order_id;
+```
+
+- `NOCOUNT` stops the "1 row affected" messages, which confuse some drivers.
+- `XACT_ABORT ON`: any error ends the whole transaction. Without it, some errors stop only one statement, and the rest goes on.
+- `THROW` without arguments passes the error on. The older `RAISERROR` is still common.
+- **Nested transactions don't exist**, although you can write them. An inner `COMMIT` only counts down `@@TRANCOUNT`. A `ROLLBACK` anywhere undoes everything.
+- Don't name procedures `sp_…`. The server then looks in `master` first.
+
+## Functions
+
+**Inline table functions** are the good ones. They're put into your query like a view with parameters:
+
+```sql
+CREATE OR ALTER FUNCTION dbo.orders_of (@customer int) RETURNS TABLE
+AS RETURN (SELECT id, ordered_on, status FROM dbo.orders WHERE customer_id = @customer);
+GO
+SELECT * FROM dbo.orders_of(1) WHERE status = 'open';
+```
+
+**Scalar functions** were called once for each row for decades, and prevented parallel work. Since 2019 many are inlined automatically. Check the plan if you use one in a large query.
+
+## Upsert
+
+```sql
+BEGIN TRANSACTION;
+UPDATE dbo.settings WITH (UPDLOCK, SERIALIZABLE) SET value = @value WHERE name = @name;
+IF @@ROWCOUNT = 0
+  INSERT INTO dbo.settings (name, value) VALUES (@name, @value);
+COMMIT;
+```
+
+The two hints lock the gap, so that nobody else inserts the same name in between. `MERGE` exists too, but has a history of bugs, and without `WITH (HOLDLOCK)` it isn't safe against this race either. Many experts avoid it.
+
+## Triggers
+
+```sql
+CREATE OR ALTER TRIGGER dbo.products_price ON dbo.products AFTER UPDATE
+AS
+BEGIN
+  SET NOCOUNT ON;
+  INSERT INTO dbo.price_log (product_id, old_price, new_price, who, at)
+  SELECT i.id, d.price, i.price, ORIGINAL_LOGIN(), SYSUTCDATETIME()
+  FROM inserted i JOIN deleted d ON d.id = i.id
+  WHERE i.price <> d.price;
+END;
+```
+
+A trigger fires **once for each statement**, not for each row. `inserted` and `deleted` are tables, and may hold a thousand rows. `SELECT @id = id FROM inserted` takes one of them and forgets the rest. That's the most common bug in triggers.
+
+For history without triggers: **temporal tables**, `WITH (SYSTEM_VERSIONING = ON)`, and then `SELECT … FOR SYSTEM_TIME AS OF '2026-10-01'`. Like [MariaDB's](/learn/databases/mariadb-features).
+
+## JSON
+
+```sql
+CREATE TABLE dbo.events (id int PRIMARY KEY, data json NOT NULL);          -- the type is new in 2025
+SELECT JSON_VALUE(data, '$.user.city') FROM dbo.events;
+SELECT e.id, i.sku, i.n FROM dbo.events e
+CROSS APPLY OPENJSON(e.data, '$.items') WITH (sku varchar(20), n int) i;
+SELECT id, name FROM dbo.products FOR JSON PATH;
+```
+
+Before 2025, JSON was kept in `nvarchar(max)`. The functions are the same.
+
+## Dynamic SQL
+
+```sql
+DECLARE @sql nvarchar(max) = N'SELECT * FROM dbo.products WHERE category = @c ORDER BY ' + QUOTENAME(@column);
+EXEC sys.sp_executesql @sql, N'@c varchar(20)', @c = @category;
+```
+
+Values as parameters, names through `QUOTENAME` **and** compared with a fixed list. Never `EXEC('…' + @input)`.
+
+## Errors
+
+| Number | Means |
+|---|---|
+| 102, 156 | Syntax |
+| 207, 208 | Unknown column, unknown table |
+| 515 | NULL not allowed |
+| 547 | Foreign key or check |
+| 1205 | Deadlock. Repeat |
+| 2601, 2627 | Duplicate |
+| 2628 | Text too long |
+| 8152 | The same, in older versions, without telling you the column |
+
+<Note kind="trap" title="Common mistake: WITH (NOLOCK)">
+Someone once said that it makes queries faster, and now it's behind every table. It reads **uncommitted** changes, can skip rows or return them twice, and the numbers in your report are sometimes wrong, without any error. The real answer to blocked readers is one setting: [read committed snapshot](/learn/databases/sql-server-tuning).
+</Note>
+
+## Interview questions
+
+<Check q="Temporary table or table variable?">
+A temporary table for more than about a hundred rows, or if you need indexes and good estimates. A table variable for small lists, and when the content should survive a rollback.
+</Check>
+<Check q="What does XACT_ABORT do?">
+With `ON`, every run-time error dooms the whole transaction. It also cleans up when the client gives up after a timeout, which would otherwise leave the transaction and its locks open.
+</Check>
+<Check q="What's the difference between CROSS JOIN and CROSS APPLY?">
+A cross join combines two independent sets. With `APPLY`, the right side can use values from the current row on the left.
+</Check>
+
+## Try it yourself
+
+1. Write `cancel_order` with the same skeleton. Test it with an order that doesn't exist.
+2. Take a trigger from an old project. Does it survive `UPDATE … SET` on ten rows at once?

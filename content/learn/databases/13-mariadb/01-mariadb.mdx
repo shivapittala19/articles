@@ -1,0 +1,108 @@
+---
+title: "MariaDB: what it is, and how it left MySQL"
+summary: The same roots, a different road. Its story, engines, versions, and an honest list of what's still the same and what isn't.
+level: Beginner
+needs: [mysql]
+goals: ["Explain how MariaDB and MySQL are related today", "Decide between them", "Know which parts of the MySQL pages apply"]
+icon: db
+tested: ["MariaDB 10.11"]
+checked: 2026-12-29
+takeaways: ["Same family, no longer interchangeable. Moving between them is a migration, not an update.", "MariaDB has some things MySQL lacks: `RETURNING`, sequences, system-versioned tables, a columnar engine.", "On many Linux systems, installing \"mysql\" gives you MariaDB."]
+related: [mysql, mariadb-features, mariadb-operations]
+sources: [["MariaDB documentation", "https://mariadb.com/docs"], ["MariaDB Foundation: Maintenance policy", "https://mariadb.org/about/#maintenance-policy"], ["MariaDB: Q3 2026 releases, and goodbye 10.6", "https://mariadb.org/?p=41784"], ["MariaDB vs MySQL compatibility", "https://mariadb.com/docs/release-notes/community-server/about/compatibility-and-differences"]]
+---
+If you rent a cheap web server and it says "MySQL", look closer: `SELECT version()` often answers `10.11.14-MariaDB`. The two grew up as one. Today they're cousins who no longer dress alike.
+
+## Its story
+
+When Oracle bought Sun in 2010, and MySQL with it, the original author Monty Widenius took the code and started MariaDB, to be sure that a free version would always exist. Up to version 5.5 it was the same with extras. Then it went its own way, and the numbers jumped to 10, to make that clear.
+
+| | |
+|---|---|
+| Who makes it | MariaDB plc and the MariaDB Foundation, which guards the open project |
+| Licence | GPL version 2. The Enterprise Server, with longer support, is paid |
+| Newest LTS | **12.3**, since May 2026, supported until 2029 |
+| Other LTS lines | 11.8 until 2028, 11.4 until 2029, 10.11 until 2028 |
+| End of life | 10.6, since July 2026 |
+| Rhythm | A new version each quarter, now 13.1, and one LTS each year |
+
+My examples ran on 10.11, the version that Ubuntu 24.04 and Debian 12 install. Where something is newer, I say so.
+
+## The architecture
+
+The same two halves as in [MySQL](/learn/databases/mysql): SQL above, storage engines below, a binary log, InnoDB as the default. What's different is what else you can plug in:
+
+| Engine | For |
+|---|---|
+| InnoDB | Everything normal |
+| Aria | A MyISAM that survives crashes. Used for internal temporary tables |
+| **ColumnStore** | Reports over billions of rows, [by column](/learn/databases/oltp-and-olap) |
+| MyRocks | An [LSM tree](/learn/system-design/inside-a-database): much writing, little space |
+| Spider | Spreads a table over several servers |
+| S3 | Old partitions, read only, in object storage |
+| CONNECT | Reads CSV files, other databases and more as tables |
+
+```sql mariadb
+SELECT engine, support, transactions FROM information_schema.engines WHERE engine IN ('InnoDB', 'Aria', 'MyISAM', 'SEQUENCE') ORDER BY engine;
+```
+```text out
++----------+---------+--------------+
+| engine   | support | transactions |
++----------+---------+--------------+
+| Aria     | YES     | NO           |
+| InnoDB   | DEFAULT | YES          |
+| MyISAM   | YES     | NO           |
+| SEQUENCE | YES     | YES          |
++----------+---------+--------------+
+```
+
+A **thread pool** is part of the free edition. In MySQL it costs money. It helps with thousands of connections.
+
+## Same or different?
+
+| | MariaDB | MySQL |
+|---|---|---|
+| Client protocol, most SQL | Same | Same |
+| Data files | Not exchangeable since 8.0 | |
+| `RETURNING` | Yes | No |
+| Sequences, system-versioned tables | Yes | No |
+| `JSON` | Text with a check | A binary type of its own |
+| `->` and `->>` | Only since 13.1. Use `JSON_VALUE` | Yes |
+| Roles, windows, CTEs | Yes | Yes |
+| `EXPLAIN ANALYZE` | Written `ANALYZE SELECT …` | Yes |
+| GTIDs | Its own form, `0-1-42` | `uuid:42`. Not compatible |
+| Cluster | Galera | Group Replication |
+| Vector search | Since 11.7 | A type. The index only in Oracle's cloud |
+| Login method | `mysql_native_password`, ed25519, PARSEC | `caching_sha2_password` |
+
+So replication from one to the other works only in part, and needs care. To move, use a dump, and test your app with it.
+
+## Which one?
+
+<Fit yes={["Your system brings it along, and you want security updates without another repository", "You need history tables, `RETURNING`, or Galera", "You want the project to be led by a foundation"]} no={["Your software says \"MySQL 8.4 or later\"", "You want Aurora, HeatWave, or InnoDB Cluster", "You use JSON heavily"]} />
+
+<Trade gain={["Fully open, with features that cost money elsewhere", "Comes with nearly every Linux", "Interesting engines"]} cost={["Fewer managed offers. Azure has retired its one", "Tutorials for MySQL fit less and less", "Drivers and frameworks test MySQL first"]} />
+
+Performance is similar for ordinary work. Whoever claims that one is always faster is selling something. Measure with your own queries.
+
+## What applies from the MySQL pages
+
+Nearly everything about [InnoDB](/learn/databases/mysql-innodb), [transactions](/learn/databases/mysql-transactions), [performance](/learn/databases/mysql-performance), [security](/learn/databases/mysql-security) and [procedures](/learn/databases/mysql-procedures). The differences are on the next two pages: [features](/learn/databases/mariadb-features) and [operations](/learn/databases/mariadb-operations).
+
+<Note kind="trap" title="Common mistake: 'compatible' in the documentation">
+Your framework supports "MySQL/MariaDB", and you develop with one and run the other. Then a migration with `->>` fails in production on a Friday. Use the same product and the same version on your laptop. With Docker that's one line.
+</Note>
+
+## Interview questions
+
+<Check q="Is MariaDB a drop-in replacement for MySQL?">
+It was, until about MySQL 5.7. Since 8.0 the files, GTIDs, JSON and several features differ. The client protocol and ordinary SQL are still the same.
+</Check>
+<Check q="Why does MariaDB exist?">
+Because its author didn't trust Oracle to keep MySQL free and open after buying it.
+</Check>
+
+## Try it yourself
+
+1. Check what's behind "mysql" on your server. `SELECT version(), @@version_comment;`
+2. Take a query with `->>` from your code, and write it so that both understand it.

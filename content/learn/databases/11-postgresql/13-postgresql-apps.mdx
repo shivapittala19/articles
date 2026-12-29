@@ -1,0 +1,241 @@
+---
+title: Using PostgreSQL from your app and in the cloud
+summary: Drivers and pools for Python, Node.js, Go, Java and .NET, ORMs, Docker, Kubernetes, Terraform, managed services, and the tools worth installing.
+level: Intermediate
+needs: [postgresql-setup]
+goals: ["Connect from your language with a pool and parameters", "Describe the database as code", "Compare the managed services"]
+icon: globe
+tested: ["PostgreSQL 19.0", "psycopg 3", "node-postgres 8"]
+checked: 2026-12-29
+takeaways: ["One pool per process, created once at the start. Always parameters.", "An ORM writes the boring 90%. For the rest, write SQL and don't feel guilty.", "A managed service costs more per hour and less per year, if nobody on the team likes being woken up."]
+related: [postgresql-security, postgresql-performance, system-design/connection-pools, cloud/relational-databases, cloud/infrastructure-as-code]
+sources: [["psycopg 3", "https://www.psycopg.org/psycopg3/docs/"], ["node-postgres", "https://node-postgres.com/"], ["pgx", "https://github.com/jackc/pgx"], ["pgJDBC", "https://jdbc.postgresql.org/documentation/"], ["Npgsql", "https://www.npgsql.org/doc/index.html"], ["CloudNativePG", "https://cloudnative-pg.io/documentation/current/"], ["Amazon RDS for PostgreSQL", "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html"]]
+---
+Three rules in every language: **one pool**, created once. **Parameters**, never glued text. And **time limits**, so that a slow database doesn't take the app down with it.
+
+I ran the Python and Node.js examples against PostgreSQL 19 with the [sample shop](/data/shop.sql). Go, Java and .NET follow their official documentation, and I haven't run them.
+
+## Python
+
+```py
+import os
+from psycopg_pool import ConnectionPool
+from psycopg.rows import dict_row
+
+pool = ConnectionPool(os.environ["DATABASE_URL"], min_size=2, max_size=10, kwargs={"row_factory": dict_row})
+
+def open_orders(customer_id):
+    with pool.connection() as conn:                       # commits at the end, or rolls back
+        return conn.execute(
+            "SELECT id, ordered_on FROM orders WHERE customer_id = %s AND status = %s",
+            (customer_id, "open"),
+        ).fetchall()
+```
+
+`%s` looks like Python's text formatting and isn't. The driver sends the values separately.
+
+## Node.js
+
+```js
+import pg from "pg";
+pg.types.setTypeParser(1082, (v) => v);                  // keep a date as "2026-12-01"
+const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: 10 });
+
+export async function openOrders(customerId) {
+  const { rows } = await pool.query(
+    "SELECT id, ordered_on FROM orders WHERE customer_id = $1 AND status = $2",
+    [customerId, "open"],
+  );
+  return rows;
+}
+
+export async function ship(orderId) {
+  const client = await pool.connect();                   // a transaction needs one fixed connection
+  try {
+    await client.query("BEGIN");
+    await client.query("UPDATE orders SET status = 'shipped' WHERE id = $1", [orderId]);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+```
+
+<Note kind="trap" title="Common mistake: the date is off by one day">
+Without the second line, I got `2026-11-30T18:30:00.000Z` for an order of 1 December. The driver turns a date without a time into midnight **in the local time zone**, and in India that's still yesterday in UTC. Also know that `numeric` and `bigint` arrive as text, because JavaScript's numbers can't hold them exactly.
+</Note>
+
+## Go
+
+```go
+func openOrders(ctx context.Context, pool *pgxpool.Pool, customer int) ([]Order, error) {
+	rows, err := pool.Query(ctx,
+		"SELECT id, ordered_on FROM orders WHERE customer_id = $1 AND status = $2", customer, "open")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByName[Order])
+}
+```
+
+`pgxpool.New(ctx, url)` makes the pool. The context carries the time limit: when it ends, the query is cancelled on the server too.
+
+## Java
+
+```java
+HikariConfig config = new HikariConfig();
+config.setJdbcUrl("jdbc:postgresql://localhost:5432/shop");
+config.setUsername("shop_app");
+config.setPassword(System.getenv("DB_PASSWORD"));
+config.setMaximumPoolSize(10);
+DataSource pool = new HikariDataSource(config);
+
+try (Connection c = pool.getConnection();
+     PreparedStatement s = c.prepareStatement("SELECT id FROM orders WHERE customer_id = ? AND status = ?")) {
+  s.setInt(1, 5);
+  s.setString(2, "open");
+  try (ResultSet r = s.executeQuery()) {
+    while (r.next()) System.out.println(r.getInt("id"));
+  }
+}
+```
+
+## .NET
+
+```csharp
+await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("DATABASE_URL")!);
+await using var cmd = db.CreateCommand("SELECT id FROM orders WHERE customer_id = $1 AND status = $2");
+cmd.Parameters.AddWithValue(5);
+cmd.Parameters.AddWithValue("open");
+await using var reader = await cmd.ExecuteReaderAsync();
+while (await reader.ReadAsync()) Console.WriteLine(reader.GetInt32(0));
+```
+
+`NpgsqlDataSource` contains the pool. It expects the form `Host=…;Username=…;Password=…;Database=…`.
+
+## ORM or SQL?
+
+| | Python | Node.js | Go | Java | .NET |
+|---|---|---|---|---|---|
+| ORM | Django, SQLAlchemy | Prisma, Drizzle | GORM, ent | Hibernate | EF Core |
+| SQL with types | psycopg with Pydantic | Kysely | sqlc | jOOQ | Dapper |
+| Migrations | Django, Alembic | Prisma, Drizzle Kit | goose, Atlas | Flyway, Liquibase | EF Core |
+
+An ORM saves typing and makes **N+1** easy to write by accident. Whatever you use, look at the SQL it sends. For reports and anything with windows or CTEs, write SQL.
+
+**Migrations** are files with a number, in Git, that run once in order. Each one starts with `SET lock_timeout = '2s'`. See [changes without downtime](/learn/system-design/zero-downtime).
+
+## A REST API in front
+
+The database should never face the internet. An app stands between: it checks who's asking, uses the pool, and gives back only the needed columns. For simple cases, PostgREST turns a schema into a REST API, with [row-level security](/learn/databases/postgresql-security) as its rules.
+
+With several services, each owns its tables. No other service reads them directly. Otherwise nobody can ever change a column again.
+
+## Docker Compose for development
+
+```yaml
+services:
+  db:
+    image: postgres:19
+    environment:
+      POSTGRES_PASSWORD: only-for-development
+      POSTGRES_DB: shop
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./shop.sql:/docker-entrypoint-initdb.d/shop.sql:ro   # runs once, on an empty volume
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+      interval: 5s
+volumes:
+  pgdata:
+```
+
+## Kubernetes
+
+Use an operator. It knows failover, backups and upgrades. A plain StatefulSet doesn't. With CloudNativePG:
+
+```yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: shop
+spec:
+  instances: 3
+  storage:
+    size: 100Gi
+  resources:
+    requests: { cpu: "2", memory: 8Gi }
+```
+
+If nobody in the team runs databases in Kubernetes already, take a managed one next to the cluster.
+
+## As code
+
+```hcl
+resource "aws_db_instance" "shop" {
+  identifier                  = "shop"
+  engine                      = "postgres"
+  engine_version              = "18"
+  instance_class              = "db.m7g.large"
+  allocated_storage           = 100
+  storage_type                = "gp3"
+  storage_encrypted           = true
+  multi_az                    = true
+  backup_retention_period     = 14
+  deletion_protection         = true
+  username                    = "postgres"
+  manage_master_user_password = true
+  db_subnet_group_name        = aws_db_subnet_group.private.name
+  vpc_security_group_ids      = [aws_security_group.db.id]
+}
+```
+
+`deletion_protection` has saved more companies than any backup. Check which major versions your provider offers. New ones arrive there later.
+
+## Managed services
+
+| | AWS | Azure | Google Cloud | Others |
+|---|---|---|---|---|
+| PostgreSQL as it is | RDS | Database for PostgreSQL, flexible server | Cloud SQL | Aiven, Crunchy, DigitalOcean |
+| With its own storage underneath | Aurora | HorizonDB | AlloyDB | Neon |
+| You get | Backups, failover, patches, graphs | The same | The same | |
+| You don't get | Superuser, the files, every extension | | | |
+
+What you still do yourself: indexes, queries, the schema, the size of the pool, testing the restore. More in [relational databases in the cloud](/learn/cloud/relational-databases).
+
+## Tools
+
+| For | Free tools |
+|---|---|
+| Clicking around | pgAdmin, DBeaver, Beekeeper Studio. DataGrip costs money |
+| Reading plans | explain.dalibo.com, explain.depesz.com |
+| Monitoring | postgres_exporter, pgwatch, Percona PMM |
+| Logs | pgBadger |
+| Backup | pgBackRest, Barman, WAL-G |
+| Pool | PgBouncer, PgCat |
+| Failover | Patroni |
+| Tests | pgTAP inside the database, Testcontainers from your code |
+| Moving from other databases | pgloader (MySQL), ora2pg (Oracle) |
+
+For tests, use a **real** PostgreSQL in a container, not SQLite as a stand-in. They differ exactly where bugs hide.
+
+## Interview questions
+
+<Check q="Where do you create the pool in a web app?">
+Once, when the process starts, and share it. A pool per request is no pool. And count: 10 processes with 10 connections on 5 servers are 500. Then you need PgBouncer.
+</Check>
+<Check q="Managed or your own?">
+Managed, unless you need an extension or a setting they don't allow, have rules about where data may be, or enough servers and people that the difference in price pays a team.
+</Check>
+<Check q="How do you give the app its password?">
+From a secret store at start, or without a password at all: AWS, Azure and Google let a machine log in with its own identity and a token that lives for minutes.
+</Check>
+
+## Try it yourself
+
+1. Set a time limit of two seconds for every query of your app, and see what breaks.
+2. Turn on the SQL log of your ORM for one page. How many queries does it send?

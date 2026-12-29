@@ -1,0 +1,124 @@
+---
+title: "Oracle Database: what it is and how it's built"
+summary: The database of banks, airlines and governments. Its memory, processes and files, editions and prices, and who should choose it today.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Name the parts of an Oracle instance", "Explain container and pluggable databases", "Judge when Oracle is worth its price"]
+icon: db
+untested: "Examples follow Oracle's documentation for 19c and 26ai. Not run by me"
+checked: 2026-12-29
+takeaways: ["An instance is memory and processes. A database is files. RAC puts several instances on one database.", "One container database holds many pluggable ones.", "Enormously capable, and priced like it. Know which options you've switched on, because each may cost."]
+related: [oracle-sql, oracle-operations, postgresql, sql-server]
+sources: [["Oracle: Database concepts", "https://docs.oracle.com/en/database/oracle/oracle-database/19/cncpt/index.html"], ["Oracle announces AI Database 26ai", "https://blogs.oracle.com/database/post/oracle-announces-oracle-ai-database-26ai"], ["Oracle AI Database Free", "https://www.oracle.com/database/free/"], ["Oracle 26ai: New features", "https://docs.oracle.com/en/database/oracle/oracle-database/26/nfcoa/all-nfg.html"], ["The Register: 26ai on premises and 19c support", "https://www.theregister.com/2026/02/02/oracles_on_prem_ai_database/"]]
+---
+When you withdraw money or book a flight, there's a good chance that an Oracle database is somewhere behind it. Few new start-ups choose it. Few large companies get by without it.
+
+## Its story
+
+Larry Ellison read the papers from IBM about relational databases in 1977 and built one before IBM sold its own. The first version was called version 2, because nobody buys a version 1. Since then it has collected nearly everything a database can do.
+
+| | |
+|---|---|
+| Used most today | **19c**, a long-term release, with premier support until the end of 2029 |
+| Newest | **26ai**, the next long-term release. It replaces 23ai through a normal update. On premises for Linux x86-64 since January 2026 |
+| Licence | Commercial |
+
+**Editions:**
+
+| Edition | For | Limits |
+|---|---|---|
+| **Free** | Learning, small apps, also in production | 2 processor threads, 2 GB of memory, 12 GB of data |
+| **Standard Edition 2** | Smaller companies | Two sockets, few options |
+| **Enterprise Edition** | Everything large | Paid per core, and many **options** cost extra: partitioning, RAC, Active Data Guard, the diagnostics pack |
+| **Autonomous** | Oracle's cloud, which tunes and patches by itself | Pay for what you use |
+
+An option is easy to switch on by accident, and an audit finds it years later. `DBA_FEATURE_USAGE_STATISTICS` shows what has been used.
+
+## Architecture
+
+```mermaid The instance lives in memory. The database lives on disk.
+flowchart TD
+  C[Client] --> L[Listener, port 1521]
+  L --> S[Server process, with its own PGA]
+  S --> G[SGA: buffer cache, shared pool, log buffer]
+  G -->|DBWn| D[(Data files)]
+  G -->|LGWR| R[(Redo log, always two copies)]
+  R -->|ARCn| A[(Archived logs)]
+  class G look
+```
+
+**Memory.** The **SGA** is shared by all. In it: the *buffer cache* with blocks of 8 KB, the *shared pool* with parsed statements and their plans, and the *log buffer*. The **PGA** belongs to one session, for sorting and hashing.
+
+**Processes:**
+
+| Process | Does |
+|---|---|
+| `LGWR` | Writes the redo log. A commit waits for it |
+| `DBWn` | Writes changed blocks to the data files, later |
+| `CKPT` | Notes checkpoints |
+| `ARCn` | Copies full redo logs to the archive |
+| `SMON`, `PMON` | Recover after a crash, clean up after broken sessions |
+
+**On disk:** data files, control files (the table of contents, several copies), redo logs, archived logs, and **undo** in its own tablespace. A *tablespace* is a named group of data files. You put tables into tablespaces, not into files.
+
+The shared pool explains an old rule: use **bind variables** (`:id`). Each new text of a query must be parsed and planned, with locks that everyone shares. A thousand queries that differ only in a number can bring down a large machine.
+
+## Containers
+
+Since 12c, one instance runs a **container database** (CDB), and in it several **pluggable** ones (PDB). Each PDB looks like a complete database to the app, with its own users and tables. You can unplug one, copy it, and plug it in elsewhere. Since 21c there's no other way.
+
+And a **schema** is the same as a **user**: `shop.orders` is the table `orders` of the user `shop`.
+
+## Try it
+
+```bash
+docker run -d --name ora -p 127.0.0.1:1521:1521 -e ORACLE_PWD=Choose-one-1 \
+  container-registry.oracle.com/database/free:latest
+docker logs -f ora                         # wait for DATABASE IS READY TO USE
+docker exec -it ora sqlplus system/Choose-one-1@FREEPDB1
+```
+
+Without installing anything: [FreeSQL](https://freesql.com) runs Oracle SQL in the browser. For real servers there are RPM packages for Oracle Linux and Red Hat, and an installer for Windows. Plan 8 GB of memory for a comfortable test system, and a DBA for a serious one.
+
+A user for your app, inside the PDB:
+
+```sql
+CREATE USER shop IDENTIFIED BY "a-long-random-one" QUOTA UNLIMITED ON users;
+GRANT DB_DEVELOPER_ROLE TO shop;     -- since 23ai. Before: CREATE SESSION, CREATE TABLE, ...
+```
+
+| Tool | For |
+|---|---|
+| SQL\*Plus | The old terminal, on every server |
+| **SQLcl** | The modern one, with history and formats |
+| SQL Developer, also as an extension for VS Code | Clicking and writing |
+| Enterprise Manager | Watching many databases |
+
+## Good at, bad at
+
+<Fit yes={["Very large systems where an hour of downtime costs a fortune", "Heavy use of PL/SQL, or software that demands Oracle", "Active on several servers at once (RAC)", "Companies with a team of DBAs"]} no={["New web apps. PostgreSQL does it for free", "Small budgets", "Teams who want to run everything themselves with a few lines of configuration"]} />
+
+<Trade gain={["Probably the most complete database there is", "Flashback, RAC, Data Guard: mature answers to rare problems", "Excellent optimizer and diagnostics"]} cost={["The price, and the work of understanding the licence", "Hard to leave", "More to learn and to operate"]} />
+
+**Learning curve**: SQL quickly, PL/SQL in weeks, administration in years.
+
+<Note kind="trap" title="Common mistake: an empty text">
+In Oracle, `''` **is** NULL. `WHERE name = ''` never finds anything, and `name <> 'x'` leaves out the empty ones. Whoever comes from another database stumbles over it in the first week. More of these in [Oracle's SQL](/learn/databases/oracle-sql).
+</Note>
+
+## Interview questions
+
+<Check q="Instance and database: what's the difference?">
+The instance is the memory (SGA) and the background processes. The database is the files. Normally there's one of each. With RAC, several instances on several servers open the same database.
+</Check>
+<Check q="What happens at COMMIT?">
+`LGWR` writes the redo of the transaction to disk and the session is told "done". The changed blocks may stay in memory much longer.
+</Check>
+<Check q="What's a pluggable database good for?">
+Many small databases share one instance, its memory and its patching, and stay separate for the apps. Moving or copying one takes minutes.
+</Check>
+
+## Try it yourself
+
+1. Look at `v$sga`, `v$bgprocess` and `v$pdbs` in the free edition. Which processes from the table do you find?
+2. Search for "Oracle" in the requirements of a software your company uses. Which edition does it want?

@@ -1,0 +1,112 @@
+---
+title: Kinds of databases
+summary: Structured or not, SQL or NoSQL, and ten families with what each one is really good at.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Tell structured, semi-structured and unstructured data apart", "Name the families of databases and a typical use of each", "Start a choice with the questions you'll ask, not with a product"]
+icon: globe
+checked: 2026-12-29
+takeaways: ["Choose by the questions you'll ask most, and by what must never go wrong.", "NoSQL isn't one thing. It's at least five very different ideas.", "A relational database is the right first choice for most apps. Add a second one when you can name the problem it solves."]
+related: [oltp-and-olap, acid-and-base, system-design/sql-or-nosql, cloud/nosql-databases]
+sources: [["PostgreSQL: JSON types", "https://www.postgresql.org/docs/current/datatype-json.html"], ["MongoDB: Documents", "https://www.mongodb.com/docs/manual/core/document/"], ["Apache Cassandra: Data modeling", "https://cassandra.apache.org/doc/latest/cassandra/developing/data-modeling/index.html"], ["Neo4j: Graph database concepts", "https://neo4j.com/docs/getting-started/appendix/graphdb-concepts/"], ["Codd: A Relational Model of Data for Large Shared Data Banks (1970)", "https://dl.acm.org/doi/10.1145/362384.362685"]]
+---
+There are several hundred database products. You don't need to know them. They fall into about ten families, and each family gave up something to be very good at something else.
+
+## How much structure does your data have?
+
+| | Looks like | Examples | Usually kept in |
+|---|---|---|---|
+| **Structured** | The same fields for each item, with fixed types | Orders, bookings, bank transfers | Tables |
+| **Semi-structured** | Fields with names, but they differ from item to item | JSON from an API, product details, events | Documents, or a JSON column |
+| **Unstructured** | No fields at all | Photos, audio, PDFs, long text | Files in [object storage](/learn/cloud/object-storage), with a row that points to them |
+
+The lines are soft. An email has structured parts (from, to, date) and an unstructured one (the text).
+
+## SQL or NoSQL?
+
+Relational databases share one idea: tables, keys, and SQL. "NoSQL" is a name from 2009 for everything else. People wanted to spread data over many cheap machines, or to store things that don't fit well into tables.
+
+| | Relational (SQL) | NoSQL |
+|---|---|---|
+| Structure | Decided first, and checked on writing | Flexible. Your app has to cope with old shapes |
+| Questions | Any question, also ones you think of next year | Very fast for those you planned for |
+| Joins | Yes | Mostly no. You store things together instead |
+| Transactions | Over everything | Often for one item. Many products do more today |
+| Growing | A bigger machine first, sharding later and with effort | Many machines from the start, in most products |
+
+The border has become blurred. PostgreSQL stores and indexes JSON. MongoDB has transactions over several documents. DynamoDB understands a dialect of SQL. So "SQL or NoSQL?" is less useful than the next question.
+
+## Which family?
+
+Ask first: **what will I ask most often?**
+
+| Family | Stores | Made for the question | Products |
+|---|---|---|---|
+| **Relational** | Tables with rules | "Orders of Asha that aren't paid, with their products" | PostgreSQL, MySQL, Oracle, SQL Server, SQLite |
+| **Document** | JSON-like objects | "Everything about product 7, at once" | MongoDB, CouchDB, Firestore |
+| **Key-value** | A key and its value | "What's in the cart with this id?" | Redis, DynamoDB, Memcached |
+| **Wide-column** | Rows spread by a key, sorted inside | "The last 50 messages in chat 9", from millions of writes a second | Cassandra, ScyllaDB, HBase |
+| **Graph** | Things and the connections between them | "Who are friends of friends, and like jazz?" | Neo4j, Neptune |
+| **Time series** | Values with a time | "The average temperature for each hour of the last week" | InfluxDB, TimescaleDB, QuestDB |
+| **Search** | Words and where they occur | "wireles headphnes", with two typing errors | Elasticsearch, OpenSearch |
+| **Columnar, analytics** | Each column by itself | "Turnover by country and month, for five years" | ClickHouse, BigQuery, Snowflake, DuckDB |
+| **Vector** | Lists of numbers that stand for meaning | "Pictures that look like this one" | Qdrant, Milvus, pgvector |
+| **In-memory** | Anything, in memory | "Now. No, faster" | Redis, Memcached |
+
+Some products are in two families, and **distributed SQL** (CockroachDB, Spanner, YugabyteDB) tries to combine tables and transactions with many machines. It pays with slower writes, because machines must agree first.
+
+## The same thing in four shapes
+
+An order, as a relational database sees it: one row in `orders`, two in `order_items`, and pointers to `customers` and `products`. As a document it's all in one:
+
+```json
+{
+  "_id": 101,
+  "customer": { "id": 1, "name": "Asha Rao" },
+  "ordered_on": "2026-09-03",
+  "items": [
+    { "product": "Filter coffee 500 g", "quantity": 2, "price": 400 },
+    { "product": "Steel tumbler", "quantity": 4, "price": 150 }
+  ]
+}
+```
+
+Showing this order takes one read. Renaming the product, or asking "how many tumblers did we sell?", takes much more. In a key-value store it would be `order:101` with that text as the value, and the database couldn't look inside. In a graph, Asha, the order and the coffee are dots, and `PLACED` and `CONTAINS` are the lines between them.
+
+**Every shape makes some questions easy and others hard.** That's the whole subject in one sentence.
+
+## Choosing
+
+```mermaid A first guess. Test it with your real questions.
+flowchart TD
+  M{Money, stock, rules?} -->|yes| R[Relational]
+  M -->|no| D{Read as one object?}
+  D -->|yes| DO[Document]
+  D -->|no| K{Always by one key?}
+  K -->|yes| KV[Key-value, wide-column]
+  K -->|no| C[Columnar, for reports]
+  class R look
+```
+
+Not sure? Take PostgreSQL or MySQL. They do most of this well enough for a long time. Every additional database must be backed up, updated, watched and understood by someone at 3 in the morning.
+
+<Note kind="trap" title="Common mistake: NoSQL because we'll be big one day">
+A single PostgreSQL server on ordinary hardware handles thousands of transactions a second and terabytes of data. Most companies never outgrow that. What you give up from day one with many NoSQL databases (joins, rules, questions you didn't plan) hurts immediately.
+</Note>
+
+## Interview questions
+
+<Check q="Give an example where a document database fits better than a relational one.">
+A product catalogue where a shirt has sizes and a laptop has ports: each product has its own fields, is read as a whole, and rarely changes together with others. A relational database with a JSON column would also do.
+</Check>
+<Check q="Does NoSQL mean no schema?">
+It means the database doesn't check it. The schema still exists, in the head of every program that reads the data. Many products can check it on request, such as MongoDB with JSON Schema.
+</Check>
+<Check q="Is NoSQL faster?">
+Not in itself. It's fast when one request reads one item by its key, because all of it lies together and no join is needed. A relational database with the right index answers the same question about as fast on one machine. The difference comes with the number of machines.
+</Check>
+
+## Try it yourself
+
+1. For each of these, name a family and the question you optimised for: a taxi app's positions, a library catalogue, the logins of a website, a family tree.
+2. Write the order above for a key-value store so that "all orders of Asha" is also quick. What do you have to store twice?

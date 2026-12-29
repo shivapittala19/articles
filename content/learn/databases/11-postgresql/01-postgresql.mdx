@@ -1,0 +1,160 @@
+---
+title: "PostgreSQL: what it is and how it's built"
+summary: Its story, its processes, memory and files, what it's good at, and where it will annoy you.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Decide whether PostgreSQL fits your project", "Draw its architecture from memory", "Know which extensions turn it into something else"]
+icon: db
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["One process for each connection, one shared memory, one log.", "Free, without a company that owns it. Each major version is supported for five years.", "Its greatest strength is that it can be extended: maps, vectors, time series."]
+related: [postgresql-setup, postgresql-interview, mysql, system-design/inside-a-database]
+sources: [["PostgreSQL 19 documentation", "https://www.postgresql.org/docs/19/index.html"], ["A brief history of PostgreSQL", "https://www.postgresql.org/docs/current/history.html"], ["PostgreSQL: Versioning policy", "https://www.postgresql.org/support/versioning/"], ["PostgreSQL 19 release notes", "https://www.postgresql.org/docs/19/release-19.html"], ["PostgreSQL: License", "https://www.postgresql.org/about/licence/"], ["Database physical storage", "https://www.postgresql.org/docs/current/storage.html"]]
+---
+If you have no reason to choose something else, choose PostgreSQL. It's the answer most experienced people give, and this page explains when it's right, and when it isn't.
+
+## Its story
+
+In 1986, Michael Stonebraker's group in Berkeley wanted a database that could learn **new types**: not only numbers and text, but maps, shapes, anything. They had built one called Ingres, so the new one was *Post-gres*. In 1994 two students added SQL. Since 1996 it's called PostgreSQL, and a worldwide group of volunteers and companies develops it. Nobody owns it.
+
+That early idea is still its character. Types, index methods, languages, even ways of storing tables can be added from outside.
+
+| | |
+|---|---|
+| Current version | 19, released on 19 November 2026 |
+| Rhythm | One major version a year, small fixes every quarter |
+| Support | Five years for each major version. Today 15 to 19 |
+| Licence | PostgreSQL Licence, similar to MIT. Use it for anything, also in products you sell |
+| Editions | One. Everything is in it |
+| Built on it | Amazon Aurora PostgreSQL, Amazon Redshift (from an old version), Neon, Supabase, TimescaleDB, Citus, EDB, YugabyteDB's upper half |
+
+## The architecture
+
+```mermaid One helper process for each connection. They meet in shared memory.
+flowchart TD
+  C1[Client] --> B1[Backend process 1]
+  C2[Client] --> B2[Backend process 2]
+  B1 --> S[Shared buffers: pages in memory]
+  B2 --> S
+  B1 --> W[WAL buffers]
+  B2 --> W
+  S -->|checkpointer, background writer| F[(Table and index files)]
+  W -->|WAL writer| L[(WAL)]
+  L -->|WAL sender| R[Replicas]
+  class S look
+```
+
+**Processes, not threads.** For each connection the main process (`postmaster`) starts a new operating system process, a *backend*. Robust, since one crash doesn't corrupt the others. But a connection costs a few megabytes and some milliseconds. That's why you put a [pool](/learn/system-design/connection-pools) in front.
+
+You can see the workers:
+
+```sql pg
+SELECT backend_type, count(*) FROM pg_stat_activity GROUP BY 1 ORDER BY 1;
+```
+```text out keep
+         backend_type         | count
+------------------------------+-------
+ autovacuum launcher          |     1
+ background writer            |     1
+ checkpointer                 |     1
+ client backend               |     1
+ io worker                    |     2
+ logical replication launcher |     1
+ walwriter                    |     1
+(7 rows)
+```
+
+| Process | Does |
+|---|---|
+| `client backend` | Runs your queries |
+| `checkpointer` | Writes changed pages to the files from time to time |
+| `background writer` | Writes a few pages early, so backends find free space |
+| `walwriter` | Writes the log |
+| `autovacuum launcher` | Starts workers that [remove old row versions](/learn/databases/postgresql-transactions) |
+| `io worker` | Reads pages in advance, since version 18 |
+
+**Memory.** Shared by all: `shared_buffers`, the page cache. For each operation: `work_mem`, for sorting and hashing. `maintenance_work_mem` for building indexes and vacuuming.
+
+**On disk.** One directory, the *cluster*:
+
+| Folder | Holds |
+|---|---|
+| `base/` | Tables and indexes, one folder for each database, files of up to 1 GB |
+| `pg_wal/` | The [write-ahead log](/learn/databases/write-ahead-log). Never delete anything here |
+| `global/` | What all databases share: roles, the list of databases |
+| `postgresql.conf`, `pg_hba.conf` | Settings, and who may connect |
+
+A table consists of 8 KB pages. Next to it live a *visibility map* (which pages hold only rows that everyone can see) and a *free space map*. Values above about 2 KB are compressed and moved to a side table, called TOAST:
+
+```sql pg
+CREATE TABLE letters (id int PRIMARY KEY, body text);
+INSERT INTO letters SELECT i, repeat('Dear Sir or Madam, ', 1000) FROM generate_series(1, 1000) i;
+
+SELECT pg_size_pretty(sum(length(body))) AS text_size,
+       pg_size_pretty(pg_table_size('letters')) AS on_disk
+FROM letters;
+```
+```text out
+CREATE TABLE
+INSERT 0 1000
+ text_size | on_disk
+-----------+---------
+ 18 MB     | 192 kB
+(1 row)
+```
+
+Compressed with LZ4, which is the default since version 19. (An extreme case, because my letters repeat one sentence. Real text shrinks to perhaps half.)
+
+**One query**: parser, analyser, rewriter, planner, executor, as in [what happens to a query](/learn/databases/how-a-query-runs).
+
+## One database, many talents
+
+| You need | Extension | Comes with PostgreSQL? |
+|---|---|---|
+| Maps, distances, areas | PostGIS | No, install it |
+| Similar pictures or texts | pgvector | No |
+| Time series | TimescaleDB | No |
+| Many servers | Citus | No |
+| Fuzzy text search | `pg_trgm` | Yes |
+| Which queries cost the most | `pg_stat_statements` | Yes |
+| Tables on another server | `postgres_fdw` | Yes |
+| Scheduled jobs | pg_cron | No |
+
+Managed services allow only a list of extensions. Check it before you choose one.
+
+## Good at, bad at
+
+<Fit yes={["Apps of all kinds where data belongs together: shops, bookings, banking, CRMs", "Complicated questions: joins, windows, recursion", "Data that's partly JSON", "Geography, with PostGIS"]} no={["Reports over billions of rows. A [columnar database](/learn/databases/oltp-and-olap) is ten times faster", "Millions of writes a second all over the world", "Inside a phone app. Use [SQLite](/learn/databases/sqlite)", "A pure cache. Use Redis"]} />
+
+<Trade gain={["Correct by default, and strict about types", "The richest SQL of the free databases", "A planner that explains itself", "No licence costs, no owner who can change the rules"]} cost={["A process for each connection. You need a pool above some hundred", "Updates leave old versions behind, and `VACUUM` must keep up", "Automatic failover isn't built in. You add Patroni or use a service", "A major upgrade needs planning"]} />
+
+**Cost**: nothing for the software. You pay for the machine, for a managed service if you want one, and for somebody who understands it.
+
+**Learning curve**: an afternoon to start, a month to be comfortable, years to know why a plan changed.
+
+## Three real shapes
+
+- **A small product**: one server, a nightly backup and the log copied to object storage. Enough for thousands of users.
+- **A serious product**: a primary, a standby in another zone with automatic failover, one or two replicas for reading, PgBouncer in front.
+- **Many customers, much data**: as above, plus [partitions](/learn/databases/partitioning) by month, and reports copied to a columnar database.
+
+<Note kind="trap" title="Common mistake: 500 connections">
+Every app server opens 50 connections, and you have ten servers. PostgreSQL slows down long before `max_connections`, because hundreds of processes fight for the same processor cores. A server with 8 cores works best with a few dozen **active** ones. Put PgBouncer between them.
+</Note>
+
+## Interview questions
+
+<Check q="Why does PostgreSQL use processes and not threads?">
+History and safety: a crash in one process can't overwrite the memory of another. The price is more memory for each connection. Work on a version with threads has been discussed for years and hasn't arrived.
+</Check>
+<Check q="What's the difference between a cluster, a database and a schema?">
+A cluster is one running PostgreSQL with one data directory. It contains databases, which are separate: a query can't reach from one into another. A database contains schemas, which are folders for tables, and you can join across them.
+</Check>
+<Check q="What happens when shared_buffers is full?">
+A page that hasn't been used recently is thrown out. If it was changed, it's written to the file first, and its log record is on disk already. Then the new page takes its place.
+</Check>
+
+## Try it yourself
+
+1. Connect twice and look at `pg_stat_activity`. Which row are you?
+2. Find the file of a table with `SELECT pg_relation_filepath('letters')`, and look at its size on disk.

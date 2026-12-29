@@ -1,0 +1,309 @@
+---
+title: "PL/pgSQL: functions, procedures and triggers"
+summary: Programs inside the database. Variables, conditions, loops, errors, triggers, and an audit log you can copy.
+level: Intermediate
+needs: [postgresql-queries]
+goals: ["Write a function in SQL and in PL/pgSQL", "Handle errors without losing the rest", "Build an audit trigger"]
+icon: fn
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["If plain SQL can do it, use a SQL function. It's shorter, and the planner can see inside.", "Triggers are for rules that must hold whoever writes: audit, counters, timestamps.", "A block with EXCEPTION is a savepoint. Useful, and not free in a loop."]
+related: [postgresql-queries, denormalization, mysql-procedures, oracle-plsql, sql-server-tsql]
+sources: [["PostgreSQL: PL/pgSQL", "https://www.postgresql.org/docs/current/plpgsql.html"], ["PostgreSQL: Trigger functions", "https://www.postgresql.org/docs/current/plpgsql-trigger.html"], ["PostgreSQL: Function volatility", "https://www.postgresql.org/docs/current/xfunc-volatility.html"], ["PostgreSQL: Error codes", "https://www.postgresql.org/docs/current/errcodes-appendix.html"]]
+---
+Sometimes logic belongs next to the data: a rule that every program must follow, or a job that would otherwise carry a million rows over the network only to add them up.
+
+PostgreSQL runs functions in several languages. SQL and PL/pgSQL are always there. Python, Perl and others can be added.
+
+## Start with plain SQL
+
+```sql pg
+CREATE FUNCTION order_total(p_order int) RETURNS numeric
+LANGUAGE sql STABLE
+RETURN (SELECT sum(quantity * unit_price) FROM order_items WHERE order_id = p_order);
+
+SELECT id, order_total(id) FROM orders WHERE customer_id = 1 ORDER BY id;
+```
+```text out
+CREATE FUNCTION
+ id  | order_total
+-----+-------------
+ 101 |     1400.00
+ 103 |     1440.00
+ 106 |     2620.00
+(3 rows)
+```
+
+`STABLE` is a promise about behaviour, and the planner believes you:
+
+| Promise | Means | Example |
+|---|---|---|
+| `IMMUTABLE` | Same input, same output, for ever | `lower(text)`. Only these are allowed in an index |
+| `STABLE` | Same result within one query, changes nothing | Reads tables |
+| `VOLATILE` | Anything can happen. The default | Writes, `random()` |
+
+## PL/pgSQL
+
+When you need variables, conditions or loops:
+
+```sql pg
+CREATE FUNCTION discount(p_customer int) RETURNS numeric
+LANGUAGE plpgsql STABLE AS $$
+DECLARE
+  v_spent  numeric;
+  v_since  date;
+BEGIN
+  SELECT joined INTO STRICT v_since FROM customers WHERE id = p_customer;
+
+  SELECT coalesce(sum(order_total(id)), 0) INTO v_spent
+  FROM orders WHERE customer_id = p_customer AND status <> 'cancelled';
+
+  IF v_spent > 5000 THEN
+    RETURN 0.10;
+  ELSIF v_since < date '2025-07-01' THEN
+    RETURN 0.05;
+  ELSE
+    RETURN 0;
+  END IF;
+EXCEPTION
+  WHEN no_data_found THEN
+    RAISE EXCEPTION 'There is no customer %', p_customer USING HINT = 'Check the id.';
+END $$;
+
+SELECT name, discount(id) FROM customers ORDER BY id;
+```
+```text out
+CREATE FUNCTION
+    name     | discount
+-------------+----------
+ Asha Rao    |     0.10
+ Ravi Kumar  |     0.05
+ Meera Iyer  |     0.05
+ John Mathew |        0
+ Sara Khan   |        0
+ Vikram Shah |        0
+(6 rows)
+```
+
+```sql pg error
+SELECT discount(77);
+```
+```text out
+ERROR:  There is no customer 77
+HINT:  Check the id.
+CONTEXT:  PL/pgSQL function discount(integer) line 20 at RAISE
+```
+
+- `$$ … $$` is just another way of quoting, so that you don't have to double every `'`.
+- `SELECT … INTO` fills variables. With `STRICT` it fails unless there's exactly one row.
+- `v_total orders.id%TYPE` takes the type from a column, `r orders%ROWTYPE` a whole row.
+- Give variables a prefix such as `v_` and parameters `p_`. If a variable is called like a column, PostgreSQL refuses with *column reference is ambiguous*.
+
+## Loops
+
+```sql pg
+DO $$
+DECLARE
+  r record;
+  n int := 0;
+BEGIN
+  FOR r IN SELECT name, stock FROM products WHERE stock < 15 ORDER BY stock LOOP
+    n := n + 1;
+    RAISE NOTICE '%: % left', r.name, r.stock;
+  END LOOP;
+
+  WHILE n < 5 LOOP
+    n := n + 1;
+    CONTINUE WHEN n = 4;
+  END LOOP;
+  RAISE NOTICE 'finished at %', n;
+END $$;
+```
+```text out
+NOTICE:  Cotton blanket: 0 left
+NOTICE:  Pressure cooker 5 L: 9 left
+NOTICE:  Desk lamp: 14 left
+NOTICE:  finished at 5
+DO
+```
+
+`DO` runs a block once without giving it a name. `RAISE NOTICE` prints. And before you write a loop, ask whether one SQL statement can do it. It usually can, and it's far quicker.
+
+## Returning rows
+
+```sql pg
+CREATE FUNCTION customer_orders(p_customer int)
+RETURNS TABLE (order_id int, ordered_on date, total numeric)
+LANGUAGE sql STABLE
+BEGIN ATOMIC
+  SELECT o.id, o.ordered_on, order_total(o.id) FROM orders o WHERE o.customer_id = p_customer ORDER BY o.id;
+END;
+
+SELECT * FROM customer_orders(5);
+```
+```text out
+CREATE FUNCTION
+ order_id | ordered_on |  total
+----------+------------+---------
+      105 | 2026-10-21 | 1170.00
+      108 | 2026-12-01 | 2400.00
+(2 rows)
+```
+
+Use it like a table: join it, filter it.
+
+## Errors
+
+```sql pg
+CREATE FUNCTION add_customer(p_id int, p_name text, p_email text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO customers VALUES (p_id, p_name, p_email, NULL, current_date);
+  RETURN 'added';
+EXCEPTION
+  WHEN unique_violation THEN
+    RETURN 'that id or email is taken';
+  WHEN OTHERS THEN
+    RETURN format('failed with %s: %s', SQLSTATE, SQLERRM);
+END $$;
+
+SELECT add_customer(20, 'Ira', 'asha@example.com') AS a, add_customer(20, NULL, 'ira@example.com') AS b,
+       add_customer(20, 'Ira', 'ira@example.com') AS c;
+```
+```text out
+CREATE FUNCTION
+             a             |                                                  b                                                  |   c
+---------------------------+-----------------------------------------------------------------------------------------------------+-------
+ that id or email is taken | failed with 23502: null value in column "name" of relation "customers" violates not-null constraint | added
+(1 row)
+```
+
+What the block did before the error is undone, and the rest of the transaction goes on. That needs a savepoint, which costs a little. Inside a loop over a million rows, that little adds up.
+
+Don't catch `OTHERS` only to hide it. An error you don't see is one you'll search for later.
+
+## Procedures
+
+A function runs inside your transaction. A **procedure**, called with `CALL`, may commit in between. That's what you need for changing a huge table in steps:
+
+```sql pg
+CREATE TABLE visits (id int PRIMARY KEY, old boolean DEFAULT true);
+INSERT INTO visits SELECT generate_series(1, 25000);
+
+CREATE PROCEDURE clean_visits(p_step int)
+LANGUAGE plpgsql AS $$
+DECLARE n int;
+BEGIN
+  LOOP
+    DELETE FROM visits WHERE id IN (SELECT id FROM visits WHERE old LIMIT p_step);
+    GET DIAGNOSTICS n = ROW_COUNT;
+    EXIT WHEN n = 0;
+    COMMIT;
+    RAISE NOTICE 'removed %', n;
+  END LOOP;
+END $$;
+
+CALL clean_visits(10000);
+```
+```text out
+CREATE TABLE
+INSERT 0 25000
+CREATE PROCEDURE
+NOTICE:  removed 10000
+NOTICE:  removed 10000
+NOTICE:  removed 5000
+CALL
+```
+
+## Triggers
+
+A trigger runs by itself when a row changes. Two that nearly every app can use.
+
+**1. When was it changed?**
+
+```sql pg
+ALTER TABLE products ADD COLUMN updated_at timestamptz;
+
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := now();
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER products_touch BEFORE UPDATE ON products
+FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION touch();
+```
+
+`BEFORE` triggers may change the row in `NEW` before it's written. The `WHEN` skips updates that change nothing.
+
+**2. Who changed what?** One function for all tables:
+
+```sql pg
+CREATE TABLE audit (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now(),
+  who text NOT NULL DEFAULT current_user,
+  what text NOT NULL,
+  table_name text NOT NULL,
+  before jsonb,
+  after jsonb
+);
+
+CREATE FUNCTION audit_row() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO audit (what, table_name, before, after)
+  VALUES (TG_OP, TG_TABLE_NAME,
+          CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD) END,
+          CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW) END);
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER products_audit AFTER INSERT OR UPDATE OR DELETE ON products
+FOR EACH ROW EXECUTE FUNCTION audit_row();
+
+UPDATE products SET price = 1250 WHERE id = 5;
+
+SELECT what, table_name, before->>'price' AS before, after->>'price' AS after, after->>'updated_at' IS NOT NULL AS touched
+FROM audit;
+```
+```text out
+CREATE TABLE
+CREATE FUNCTION
+CREATE TRIGGER
+UPDATE 1
+  what  | table_name | before  |  after  | touched
+--------+------------+---------+---------+---------
+ UPDATE | products   | 1150.00 | 1250.00 | t
+(1 row)
+```
+
+| | `BEFORE` | `AFTER` |
+|---|---|---|
+| Can change the row | Yes, through `NEW` | No |
+| Can stop it | `RETURN NULL`, or raise an error | Raise an error |
+| Good for | Filling in and correcting | Writing to other tables |
+
+If the app logs in with one shared role, `current_user` is always the same. Let it run `SET LOCAL app.user = '42'` at the start of each transaction, and read it in the trigger with `current_setting('app.user', true)`.
+
+<Note kind="trap" title="Common mistake: business logic in ten triggers">
+One changes a table, which fires another, which changes a third. An innocent `UPDATE` takes two seconds, and nobody finds out why, because nothing in the app's code shows it. Keep triggers few, short and boring. And never call the outside world from one: write a row into an [outbox](/learn/system-design/outbox-and-cdc).
+</Note>
+
+<Fit yes={["Audit, counters, timestamps", "Work on many rows that would travel over the network for nothing", "A rule for several programs in different languages"]} no={["Logic that changes every week. It's harder to test and to deploy", "Anything slow: it holds locks and a connection", "Sending emails"]} />
+
+## Interview questions
+
+<Check q="Function or procedure?">
+A function returns something, can be used in a query, and runs within the caller's transaction. A procedure is started with CALL, and can commit or roll back in between.
+</Check>
+<Check q="What does SECURITY DEFINER do?">
+The function runs with the rights of its owner, not of the caller. So you can allow one precise action without giving rights on the table. Always add `SET search_path = pg_catalog, public` or similar, otherwise a caller can slip in his own objects.
+</Check>
+<Check q="Why is a function in WHERE sometimes terribly slow?">
+It may be called for every row, and an ordinary index on the column doesn't help. If it's immutable, create an index on the expression. If it's a simple SQL function, the planner can often replace it by its content.
+</Check>
+
+## Try it yourself
+
+1. Write a trigger that refuses to change an order once it's `shipped`.
+2. Turn `discount` into one SQL statement without PL/pgSQL. Compare the time for 100,000 customers.

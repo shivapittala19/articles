@@ -1,0 +1,186 @@
+---
+title: What happens to a query
+summary: Follow one SELECT through the parser, the planner, the executor and the storage engine, and read your first execution plan.
+level: Intermediate
+needs: [first-database]
+goals: ["Name the steps between SQL text and result", "Read an execution plan from the inside out", "Tell a database engine from a storage engine"]
+icon: fn
+tested: ["PostgreSQL 19.0", "MySQL 9.7.4"]
+data: shop
+takeaways: ["Text, then tree, then plan, then rows. The plan is where the time is won or lost.", "EXPLAIN shows the plan. EXPLAIN ANALYZE also runs it and shows what really happened.", "The storage engine keeps the pages. In MySQL you can swap it, in PostgreSQL it's nearly always the same one."]
+related: [query-planner, join-algorithms, system-design/query-optimization, system-design/inside-a-database]
+sources: [["PostgreSQL: The path of a query", "https://www.postgresql.org/docs/current/query-path.html"], ["PostgreSQL: Using EXPLAIN", "https://www.postgresql.org/docs/current/using-explain.html"], ["MySQL: Alternative storage engines", "https://dev.mysql.com/doc/refman/9.7/en/storage-engines.html"], ["MySQL: EXPLAIN statement", "https://dev.mysql.com/doc/refman/9.7/en/explain.html"]]
+---
+You send a line of text. Two milliseconds later the rows are there. In between, the database has checked your grammar, looked up every name, compared several ways of getting the answer, and carried out the best one.
+
+When a query is slow, one of these steps went wrong. So it's worth walking through them once.
+
+## The five steps
+
+```mermaid From text to rows.
+flowchart TD
+  S[SQL text] --> P[1 Parser: is it correct SQL?]
+  P --> A[2 Analyser: do these tables exist, and may you read them?]
+  A --> R[3 Rewriter: replace views by what they stand for]
+  R --> O[4 Planner: which way is cheapest?]
+  O --> E[5 Executor: do it]
+  E --> D[(Storage engine: pages in memory and on disk)]
+  class O look
+```
+
+**1. Parser.** Turns the text into a tree. Knows grammar, not your tables. A missing comma stops here:
+
+```sql pg error
+SELECT name price, FROM products;
+```
+```text out
+ERROR:  syntax error at or near "FROM"
+LINE 1: SELECT name price, FROM products;
+                           ^
+```
+
+**2. Analyser.** Looks up names and types in the **catalogue**, the database's tables about your tables. A wrong column name stops here:
+
+```sql pg error
+SELECT nam FROM products;
+```
+```text out
+ERROR:  column "nam" does not exist
+LINE 1: SELECT nam FROM products;
+               ^
+HINT:  Perhaps you meant to reference the column "products.name".
+```
+
+**3. Rewriter.** If you asked a [view](/learn/databases/postgresql-objects), it's replaced by its definition.
+
+**4. Planner**, also called optimizer. The interesting one. For a join of three tables there are already dozens of ways: which table first, which index, which [way of joining](/learn/databases/join-algorithms). It estimates the cost of each from statistics, and takes the cheapest.
+
+**5. Executor.** Runs the plan, row by row or in batches, and asks the storage engine for pages.
+
+## Look at the plan
+
+Put `EXPLAIN ANALYZE` in front, and the database runs the query and shows how:
+
+```sql pg
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+SELECT c.name, count(*) AS orders
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'shipped'
+GROUP BY c.name;
+```
+```text out keep
+                               QUERY PLAN
+-------------------------------------------------------------------------
+ GroupAggregate (actual rows=3.00 loops=1)
+   Group Key: c.name
+   ->  Sort (actual rows=4.00 loops=1)
+         Sort Key: c.name
+         Sort Method: quicksort  Memory: 25kB
+         ->  Hash Join (actual rows=4.00 loops=1)
+               Hash Cond: (c.id = o.customer_id)
+               ->  Seq Scan on customers c (actual rows=6.00 loops=1)
+               ->  Hash (actual rows=4.00 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                     ->  Seq Scan on orders o (actual rows=4.00 loops=1)
+                           Filter: ((status)::text = 'shipped'::text)
+                           Rows Removed by Filter: 4
+(13 rows)
+```
+
+Read it **from the inside out**, the deepest line first. Each step hands its rows to the one above:
+
+1. `Seq Scan on orders`: read the whole table, keep the four shipped ones, throw four away.
+2. `Hash`: put those four into a small [lookup table in memory](/learn/databases/hashing).
+3. `Seq Scan on customers`, then `Hash Join`: for each customer, look up the orders.
+4. `Sort` and `GroupAggregate`: sort by name, so that equal names stand together, and count.
+
+It read whole tables. Is that bad? Not here. These tables fit in one page each, and an index would only add steps. **For small tables a sequential scan is right**, and the planner knows it.
+
+MySQL shows the same idea:
+
+```sql mysql
+EXPLAIN FORMAT=TREE
+SELECT c.name, count(*) AS orders
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'shipped'
+GROUP BY c.name;
+```
+```text out keep
+-> Table scan on <temporary>
+    -> Aggregate using temporary table
+        -> Nested loop inner join  (cost=1.4 rows=1)
+            -> Filter: (o.`status` = 'shipped')  (cost=1.05 rows=1)
+                -> Table scan on o  (cost=1.05 rows=8)
+            -> Single-row index lookup on c using PRIMARY (id = o.customer_id)  (cost=0.35 rows=1)
+```
+
+It chose differently: for each shipped order, one lookup in `customers` by its key. With eight orders, both are instant.
+
+## The engine under the engine
+
+**Database engine** often means the whole program. **Storage engine** is only the bottom part: how rows are placed in pages, how they're found again, how they survive a crash.
+
+MySQL lets you choose one for each table:
+
+```sql mysql
+SELECT engine, support, transactions, comment
+FROM information_schema.engines
+WHERE support IN ('DEFAULT', 'YES') AND engine IN ('InnoDB', 'MyISAM', 'MEMORY', 'ARCHIVE')
+ORDER BY engine;
+```
+```text out
++---------+---------+--------------+------------------------------------------------------------+
+| engine  | support | transactions | comment                                                    |
++---------+---------+--------------+------------------------------------------------------------+
+| ARCHIVE | YES     | NO           | Archive storage engine                                     |
+| InnoDB  | DEFAULT | YES          | Supports transactions, row-level locking, and foreign keys |
+| MEMORY  | YES     | NO           | Hash based, stored in memory, useful for temporary tables  |
+| MyISAM  | YES     | NO           | MyISAM storage engine                                      |
++---------+---------+--------------+------------------------------------------------------------+
+```
+
+Use InnoDB. It has been the default since 2010, and it's the only one in that list with transactions. MyISAM can lose data in a crash and has no foreign keys.
+
+Other examples: MongoDB uses WiredTiger, many distributed databases use RocksDB or a relative of it. Two big ideas are behind nearly all of them, [B-trees](/learn/databases/b-trees) and [LSM trees](/learn/system-design/inside-a-database).
+
+## Planning isn't free
+
+Planning takes a fraction of a millisecond, and for a query with 12 joins it may take longer than running it. A **prepared statement** plans once and runs many times:
+
+```sql pg
+PREPARE by_city (text) AS SELECT name FROM customers WHERE city = $1;
+EXECUTE by_city ('Bengaluru');
+```
+```text out
+PREPARE
+   name
+-----------
+ Asha Rao
+ Sara Khan
+(2 rows)
+```
+
+`$1` is sent separately from the SQL, never pasted into it. That's also the cure for [SQL injection](/learn/databases/postgresql-security). Your driver does this for you if you pass parameters instead of building strings.
+
+<Note kind="trap" title="Common mistake: EXPLAIN ANALYZE on a DELETE">
+`EXPLAIN ANALYZE` really **runs** the statement. With `DELETE` the rows are gone. Wrap it: `BEGIN; EXPLAIN ANALYZE DELETE …; ROLLBACK;`. Plain `EXPLAIN` only plans and changes nothing.
+</Note>
+
+## Interview questions
+
+<Check q="A query is slow only the first time. Why?">
+The first time, the pages come from disk. Afterwards they're in memory. In PostgreSQL, `EXPLAIN (ANALYZE, BUFFERS)` shows it: `read` means from outside the database's memory, `hit` means it was there.
+</Check>
+<Check q="Why did the plan change over night, though nobody touched the query?">
+The data grew, or new statistics were collected, and another way now looks cheaper. Usually it is. If the estimate is wrong, find out why the planner believes the wrong number of rows.
+</Check>
+<Check q="What's in the catalogue?">
+Every table, column, type, index, rule and permission, stored in ordinary tables. In most relational databases you can query it through `information_schema`.
+</Check>
+
+## Try it yourself
+
+1. Run the plan above again after `CREATE INDEX ON orders (status)`. Does it change? Why not?
+2. Fill `orders` with a million rows using `generate_series`, run `ANALYZE orders`, and look at the plan once more.

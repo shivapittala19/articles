@@ -1,0 +1,193 @@
+---
+title: Procedures, functions, triggers and events in MySQL
+summary: Programs inside MySQL, with variables, loops, cursors, error handlers and a scheduler that comes built in.
+level: Intermediate
+needs: [mysql-queries]
+goals: ["Write a procedure with error handling", "Use a trigger for a rule that must always hold", "Schedule a job with an event"]
+icon: fn
+tested: ["MySQL 9.7.4"]
+data: shop
+takeaways: ["`DELIMITER` belongs to the client, not to SQL. It's only needed in the terminal.", "`DECLARE … HANDLER` is MySQL's way of catching errors.", "Events are a small cron inside the database. Check that `event_scheduler` is on."]
+related: [mysql-queries, postgresql-plpgsql, mysql-transactions]
+sources: [["MySQL: Stored objects", "https://dev.mysql.com/doc/refman/9.7/en/stored-objects.html"], ["MySQL: DECLARE ... HANDLER", "https://dev.mysql.com/doc/refman/9.7/en/declare-handler.html"], ["MySQL: Trigger syntax", "https://dev.mysql.com/doc/refman/9.7/en/triggers.html"], ["MySQL: Event scheduler", "https://dev.mysql.com/doc/refman/9.7/en/event-scheduler.html"]]
+---
+MySQL's language for this follows the SQL standard (SQL/PSM). It's plainer than [PL/pgSQL](/learn/databases/postgresql-plpgsql), and enough for most needs.
+
+## A function
+
+```sql mysql
+CREATE FUNCTION order_total(p_order INT) RETURNS DECIMAL(12,2)
+READS SQL DATA
+RETURN (SELECT SUM(quantity * unit_price) FROM order_items WHERE order_id = p_order);
+
+SELECT id, order_total(id) AS total FROM orders WHERE customer_id = 1;
+```
+```text out
++-----+---------+
+| id  | total   |
++-----+---------+
+| 101 | 1400.00 |
+| 103 | 1440.00 |
+| 106 | 2620.00 |
++-----+---------+
+```
+
+You must say what it does: `DETERMINISTIC`, `READS SQL DATA` or `NO SQL`. Otherwise MySQL refuses, because of replication.
+
+## A procedure
+
+The body contains `;`, and the terminal would send the first piece too early. So you change the end mark for a moment:
+
+```sql mysql
+DELIMITER //
+CREATE PROCEDURE place_order(IN p_customer INT, IN p_product INT, IN p_quantity INT, OUT p_order INT)
+BEGIN
+  DECLARE v_stock INT;
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    ROLLBACK;
+    RESIGNAL;
+  END;
+
+  START TRANSACTION;
+  SELECT stock INTO v_stock FROM products WHERE id = p_product FOR UPDATE;
+
+  IF v_stock IS NULL THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'No such product';
+  ELSEIF v_stock < p_quantity THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Not enough in stock';
+  END IF;
+
+  SELECT MAX(id) + 1 INTO p_order FROM orders;
+  INSERT INTO orders VALUES (p_order, p_customer, 'open', CURRENT_DATE);
+  INSERT INTO order_items SELECT p_order, id, p_quantity, price FROM products WHERE id = p_product;
+  UPDATE products SET stock = stock - p_quantity WHERE id = p_product;
+  COMMIT;
+END //
+DELIMITER ;
+
+CALL place_order(4, 5, 2, @new_id);
+SELECT @new_id AS order_id, order_total(@new_id) AS total, stock FROM products WHERE id = 5;
+```
+```text out
++----------+---------+-------+
+| order_id | total   | stock |
++----------+---------+-------+
+|      109 | 2300.00 |    12 |
++----------+---------+-------+
+```
+
+```sql mysql error
+CALL place_order(4, 6, 1, @new_id);
+```
+```text out
+ERROR 1644 (45000): Not enough in stock
+```
+
+- `IN`, `OUT` and `INOUT` say in which direction a parameter goes.
+- `@name` is a variable of the session. Those declared inside live only in the block.
+- `SIGNAL` raises an error, `RESIGNAL` passes it on after cleaning up.
+- `FOR UPDATE` locks the product, so that two orders can't both take the last one.
+
+(`MAX(id) + 1` is only for this small sample table. In your own, use `AUTO_INCREMENT`. Two orders at once would get the same number.)
+
+## Conditions and loops
+
+```sql mysql
+DELIMITER //
+CREATE PROCEDURE low_stock(IN p_limit INT)
+BEGIN
+  DECLARE v_done BOOLEAN DEFAULT FALSE;
+  DECLARE v_name VARCHAR(60);
+  DECLARE v_text TEXT DEFAULT '';
+  DECLARE c CURSOR FOR SELECT name FROM products WHERE stock < p_limit ORDER BY name;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = TRUE;
+
+  OPEN c;
+  reading: LOOP
+    FETCH c INTO v_name;
+    IF v_done THEN LEAVE reading; END IF;
+    SET v_text = CONCAT_WS('; ', NULLIF(v_text, ''), v_name);
+  END LOOP;
+  CLOSE c;
+  SELECT v_text AS please_order;
+END //
+DELIMITER ;
+CALL low_stock(15);
+```
+```text out
++------------------------------------------------+
+| please_order                                   |
++------------------------------------------------+
+| Cotton blanket; Desk lamp; Pressure cooker 5 L |
++------------------------------------------------+
+```
+
+There are also `WHILE … DO`, `REPEAT … UNTIL`, and `CASE`. The declarations must be in this order: variables, cursors, handlers.
+
+And as always: `SELECT GROUP_CONCAT(name SEPARATOR '; ') …` does the same in one line, faster.
+
+## A trigger
+
+```sql mysql
+CREATE TABLE price_log (product_id INT, old_price DECIMAL(10,2), new_price DECIMAL(10,2), who VARCHAR(100), at DATETIME(6));
+
+CREATE TRIGGER products_price AFTER UPDATE ON products FOR EACH ROW
+INSERT INTO price_log
+SELECT NEW.id, OLD.price, NEW.price, SUBSTRING_INDEX(USER(), '@', 1), NOW(6) WHERE NOT (OLD.price <=> NEW.price);
+
+UPDATE products SET price = 1290 WHERE id = 5;
+UPDATE products SET stock = 99 WHERE id = 5;
+SELECT product_id, old_price, new_price, who FROM price_log;
+```
+```text out
++------------+-----------+-----------+------+
+| product_id | old_price | new_price | who  |
++------------+-----------+-----------+------+
+|          5 |   1150.00 |   1290.00 | root |
++------------+-----------+-----------+------+
+```
+
+`<=>` compares and treats NULL as a normal value. Triggers work only `FOR EACH ROW`. They **don't** fire for changes made by a foreign key's `CASCADE`. I tried it on 9.7: the child row was gone, and the trigger's log was empty. That's a trap for audit logs.
+
+## An event
+
+A job that runs by itself, without cron:
+
+```sql mysql
+CREATE EVENT clean_price_log
+ON SCHEDULE EVERY 1 DAY STARTS '2027-01-01 03:00:00'
+DO DELETE FROM price_log WHERE at < NOW() - INTERVAL 1 YEAR LIMIT 10000;
+
+SELECT event_name, status, interval_value, interval_field FROM information_schema.events WHERE event_schema = DATABASE();
+```
+```text out
++-----------------+---------+----------------+----------------+
+| EVENT_NAME      | STATUS  | INTERVAL_VALUE | INTERVAL_FIELD |
++-----------------+---------+----------------+----------------+
+| clean_price_log | ENABLED | 1              | DAY            |
++-----------------+---------+----------------+----------------+
+```
+
+On a replica, events are switched off, so that the job runs only once.
+
+<Note kind="trap" title="Common mistake: the vanished user">
+A view or procedure remembers its **definer**, the user who created it, and runs with his rights. Restore it on a server where that user doesn't exist, and you get *The user specified as a definer ('arjun'@'%') does not exist*. Create such objects with a fixed service account, or with `SQL SECURITY INVOKER`.
+</Note>
+
+## Interview questions
+
+<Check q="Function or procedure?">
+A function gives back one value and can be used inside a query. It can't start or end a transaction. A procedure is called with `CALL`, can have several outputs and result sets, and can commit.
+</Check>
+<Check q="How do you raise your own error?">
+`SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '…'`. The class 45 means "a condition defined by the user".
+</Check>
+<Check q="Why do many teams avoid stored procedures?">
+They're harder to test, to version and to debug, and they use the processor of the one machine that's hardest to enlarge. Good reasons for them: a lot of data that needn't travel, and one rule for several programs.
+</Check>
+
+## Try it yourself
+
+1. Extend `place_order` so that it takes a JSON list of products. (`JSON_TABLE`.)
+2. Write a trigger that stops the price of a product from being more than doubled in one step.

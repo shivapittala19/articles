@@ -1,0 +1,142 @@
+---
+title: Install and set up MySQL
+summary: Every system and Docker, the first user, the few settings that matter, and the login errors everyone meets.
+level: Beginner
+needs: [mysql]
+goals: ["Get MySQL 9.7 running", "Create a user that may come from the right place", "Fix the three classic login errors"]
+icon: server
+tested: ["MySQL 9.7.4"]
+checked: 2026-12-29
+takeaways: ["A user is a name **and** a place: `'shop'@'10.0.%'`.", "Set `innodb_buffer_pool_size` to 60 to 75% of the memory of a dedicated server.", "`caching_sha2_password` is the way to log in. Old clients need an update, not a weaker password method."]
+related: [mysql-security, mysql-commands, mysql-performance]
+sources: [["Installing MySQL", "https://dev.mysql.com/doc/refman/9.7/en/installing.html"], ["MySQL: Server system variables", "https://dev.mysql.com/doc/refman/9.7/en/server-system-variables.html"], ["Docker official image: mysql", "https://hub.docker.com/_/mysql"], ["caching_sha2_password", "https://dev.mysql.com/doc/refman/9.7/en/caching-sha2-pluggable-authentication.html"]]
+---
+## Install
+
+**Ubuntu, Debian, Red Hat**: the system's packages are often old, and "mysql" may even give you MariaDB. Add [Oracle's repository](https://dev.mysql.com/downloads/) and pick `mysql-9.7-lts`. Then:
+
+```bash
+sudo apt install mysql-server        # or: sudo dnf install mysql-community-server
+sudo systemctl enable --now mysql    # the service is called mysqld on Red Hat
+sudo mysql_secure_installation       # root password, removes test accounts
+```
+
+**macOS**: `brew install mysql@9.7`. **Windows**: the MSI installer from the download page.
+
+**Docker**:
+
+```bash
+docker run -d --name my \
+  -e MYSQL_ROOT_PASSWORD=choose-one -e MYSQL_DATABASE=shop \
+  -v mydata:/var/lib/mysql \
+  -p 127.0.0.1:3306:3306 \
+  mysql:9.7
+docker exec -it my mysql -uroot -p
+```
+
+Smallest sensible size: 1 GB of memory for playing, 4 GB and an SSD for real work.
+
+## A user for your app
+
+```sql
+CREATE DATABASE shop;
+CREATE USER 'shop'@'10.0.%' IDENTIFIED BY 'a-long-random-one';
+GRANT SELECT, INSERT, UPDATE, DELETE ON shop.* TO 'shop'@'10.0.%';
+```
+
+The part after `@` says **from where**. `'shop'@'localhost'` and `'shop'@'%'` are two different users with two passwords and different rights. Forget that, and you'll search for hours.
+
+## Look around
+
+```sql mysql
+SHOW DATABASES LIKE 'inf%';
+SELECT current_user() IS NOT NULL AS logged_in, version() LIKE '9.7%' AS is_9_7;
+SELECT variable_name, variable_value FROM performance_schema.global_variables
+WHERE variable_name IN ('max_connections', 'sync_binlog', 'innodb_flush_log_at_trx_commit', 'transaction_isolation', 'binlog_format', 'innodb_redo_log_capacity')
+ORDER BY variable_name;
+```
+```text out
++--------------------+
+| Database (inf%)    |
++--------------------+
+| information_schema |
++--------------------+
++-----------+--------+
+| logged_in | is_9_7 |
++-----------+--------+
+|         1 |      1 |
++-----------+--------+
++--------------------------------+-----------------+
+| variable_name                  | variable_value  |
++--------------------------------+-----------------+
+| binlog_format                  | ROW             |
+| innodb_flush_log_at_trx_commit | 1               |
+| innodb_redo_log_capacity       | 104857600       |
+| max_connections                | 151             |
+| sync_binlog                    | 1               |
+| transaction_isolation          | REPEATABLE-READ |
++--------------------------------+-----------------+
+```
+
+| In the client | Does |
+|---|---|
+| `USE shop` | Choose a database |
+| `SHOW TABLES;` `DESCRIBE orders;` | What's there |
+| `SHOW CREATE TABLE orders;` | The exact definition |
+| `\G` in place of `;` | One column per line |
+| `\s` | Status of the connection |
+| `source file.sql` | Run a file |
+
+Commands of the **client**, such as `\G`, work in the terminal, but not when you pipe a script in: *Unknown command '\G'*. Since version 9 they're off there by default, for safety. `--commands` brings them back.
+
+## The settings that matter
+
+In `/etc/mysql/my.cnf` or a file in `conf.d`, under `[mysqld]`:
+
+```ini
+[mysqld]
+innodb_buffer_pool_size = 10G        # of 16 GB, if nothing else runs here
+innodb_redo_log_capacity = 4G        # fewer checkpoints on busy servers
+max_connections = 300
+slow_query_log = ON
+long_query_time = 0.5
+innodb_print_all_deadlocks = ON
+bind_address = 10.0.1.20
+```
+
+Or let the server work it out: `innodb_dedicated_server = ON` sets memory and log sizes from the machine. Only if MySQL is alone there.
+
+Change without a restart, and remember it for the next one: `SET PERSIST max_connections = 300;`.
+
+**Leave alone**: `innodb_flush_log_at_trx_commit = 1` and `sync_binlog = 1`. They're the reason why a commit is a promise. And don't look for the *query cache*. Old guides love it, and it was removed in 8.0.
+
+## When it doesn't work
+
+| Message | Means | Do |
+|---|---|---|
+| `ERROR 1045 Access denied for user 'shop'@'10.0.3.7'` | Wrong password, or no user for that place | Compare with `SELECT user, host FROM mysql.user` |
+| `ERROR 2002 Can't connect … through socket` | Not running, or another path | `systemctl status mysql`, `-h 127.0.0.1` |
+| `ERROR 2003 Can't connect … (111)` | Nothing listens there | `bind_address`, firewall |
+| `Authentication plugin 'mysql_native_password' is not loaded` | An old user. That method was removed in 9.0 | `ALTER USER … IDENTIFIED WITH caching_sha2_password BY '…'` |
+| `Public key retrieval is not allowed` | The first login without encryption | Use TLS |
+| `ERROR 1040 Too many connections` | All taken | [Pool](/learn/system-design/connection-pools) |
+
+Forgotten the root password? On Linux, `sudo mysql` often lets the system's root in without one. Otherwise, start once with `--init-file`, which contains an `ALTER USER`.
+
+<Note kind="trap" title="Common mistake: utf8">
+In old tables, `utf8` means `utf8mb3`: three bytes for each character, and an emoji needs four. The insert fails. `utf8mb4` has been the default since 8.0, but old tables and connection strings keep the old one. Convert them with `ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4`.
+</Note>
+
+## Interview questions
+
+<Check q="Why can user 'app' log in from the server itself, but not from another machine?">
+Because the account is `'app'@'localhost'`. Create one for the other address. Also check `bind_address` and the firewall.
+</Check>
+<Check q="What does the buffer pool hold?">
+Pages of 16 KB from tables and indexes, together with changed pages that are waiting to be written, and some internal structures. If the busy part of your data fits, reads hardly touch the disk.
+</Check>
+
+## Try it yourself
+
+1. Create `'test'@'localhost'` and `'test'@'%'` with different passwords. Which one do you get with `-h 127.0.0.1`? Ask `SELECT current_user()`.
+2. Load the [sample shop](/data/shop.sql) with `mysql shop < shop.sql`.

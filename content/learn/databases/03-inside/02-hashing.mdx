@@ -1,0 +1,146 @@
+---
+title: Hashing in databases
+summary: Finding a thing in one step, growing without moving everything, and the three places where your database uses hashes every day.
+level: Advanced
+needs: [b-trees]
+goals: ["Explain why growing a hash table is the hard part", "Walk through extendible hashing", "Say when a hash index beats a B-tree, and when it can't be used"]
+icon: fn
+tested: ["PostgreSQL 19.0"]
+takeaways: ["A hash finds exact matches in one step, and knows nothing about order.", "Extendible hashing splits one bucket at a time, so growth never stops the world.", "Databases use hashes mostly in memory: for joins, for GROUP BY, and to spread data over machines."]
+related: [b-trees, join-algorithms, partitioning, system-design/consistent-hashing]
+sources: [["PostgreSQL: Hash indexes", "https://www.postgresql.org/docs/current/hash-index.html"], ["Fagin et al.: Extendible hashing (1979)", "https://dl.acm.org/doi/10.1145/320083.320092"], ["Redis: SCAN and incremental rehashing", "https://redis.io/docs/latest/commands/scan/"], ["MySQL: Adaptive hash index", "https://dev.mysql.com/doc/refman/9.7/en/innodb-adaptive-hash.html"]]
+---
+A cloakroom could sort coats by name. Then it needs a few steps to find yours. Or it gives you number 47, and there's exactly one hook with that number. One step, always.
+
+A **hash function** turns a key into such a number: `hash("asha@example.com") % 1000 = 47`. Then you look in bucket 47.
+
+## The price
+
+Neighbours are torn apart. `asha1` and `asha2` land in completely different buckets. So a hash can answer `=`, and nothing else: no `<`, no `BETWEEN`, no sorting, no "starts with", no lowest or highest.
+
+## The hard part is growing
+
+With 1,000 buckets and a million keys, each bucket is a long list. You need more buckets. But `hash % 2000` puts nearly every key somewhere new. Moving a million keys at once would freeze the database for seconds.
+
+Three ways out:
+
+| Way | Idea | Used by |
+|---|---|---|
+| **Extendible hashing** | A directory points to buckets. Split only the full one | Textbooks, some file systems |
+| **Linear hashing** | Split buckets one after the other, in a fixed order, a little with each insert | PostgreSQL's hash index |
+| **Incremental rehashing** | Keep the old and the new table, move a few entries with every request | Redis |
+
+### Extendible hashing, step by step
+
+Use the last few **bits** of the hash. A directory with 2ⁿ entries points to buckets. Several entries may point to the same bucket. If a bucket is full, it's split by looking at **one more bit**, and only its own keys move. The directory doubles only when the bucket already used all the bits, and doubling means copying a list of pointers.
+
+```python
+class Bucket:
+    def __init__(self, bits):
+        self.bits, self.items = bits, {}
+
+class ExtendibleHash:
+    def __init__(self, room=2, hash_fn=hash):
+        self.room, self.hash, self.bits = room, hash_fn, 1
+        self.directory = [Bucket(1), Bucket(1)]
+        self.moved = 0
+
+    def _slot(self, key):
+        return self.hash(key) & ((1 << self.bits) - 1)       # the last `bits` bits
+
+    def get(self, key):
+        return self.directory[self._slot(key)].items.get(key)
+
+    def put(self, key, value):
+        bucket = self.directory[self._slot(key)]
+        if key in bucket.items or len(bucket.items) < self.room:
+            bucket.items[key] = value
+            return
+        self._split(bucket)
+        self.put(key, value)
+
+    def _split(self, full):
+        if full.bits == self.bits:                           # no spare bit: double the directory
+            self.directory += self.directory
+            self.bits += 1
+        a, b = Bucket(full.bits + 1), Bucket(full.bits + 1)
+        for k, v in full.items.items():
+            (b if self.hash(k) >> full.bits & 1 else a).items[k] = v
+            self.moved += 1
+        for i, bucket in enumerate(self.directory):
+            if bucket is full:
+                self.directory[i] = b if i >> full.bits & 1 else a
+
+table = ExtendibleHash(hash_fn=lambda n: n)
+for n in (0, 2, 4):
+    table.put(n, "row")
+print(table.bits, len({id(b) for b in table.directory}))      # 2 3: four entries, three buckets
+```
+
+Keys 0, 2 and 4 all end in the bit `0`. That bucket splits, and the one for odd numbers isn't touched.
+
+## Where your database hashes
+
+**1. Hash joins and `GROUP BY`.** By far the most common. The database builds a table in memory, uses it for one query, and throws it away. See [join algorithms](/learn/databases/join-algorithms).
+
+**2. Hash indexes on disk.** PostgreSQL has them, safe after a crash since version 10:
+
+```sql pg
+CREATE TABLE pages (url text, visits int);
+INSERT INTO pages
+SELECT 'https://example.com/a/rather/long/path/that/many/pages/share/' || i, i FROM generate_series(1, 300000) i;
+
+CREATE INDEX pages_btree ON pages (url);
+CREATE INDEX pages_hash  ON pages USING hash (url);
+
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) AS size
+FROM pg_class WHERE relname IN ('pages_btree', 'pages_hash') ORDER BY 1;
+```
+```text out
+CREATE TABLE
+INSERT 0 300000
+CREATE INDEX
+CREATE INDEX
+   relname   |  size
+-------------+---------
+ pages_btree | 27 MB
+ pages_hash  | 8208 kB
+(2 rows)
+```
+
+The hash index stores only 4 bytes per key, however long the text is. That's its one real advantage. For short keys such as numbers, the B-tree is just as quick and can do more.
+
+It can't be unique, can't have several columns, and can't serve `ORDER BY`. So the honest advice: use a B-tree, unless you look up long texts with `=` only.
+
+In MySQL, `CREATE INDEX … USING HASH` on an InnoDB table is accepted, and quietly creates a B-tree. InnoDB has a feature of its own, the **adaptive hash index**, which it can build in memory over busy pages. It's off by default since MySQL 8.4.
+
+**3. Spreading over partitions and machines.** `hash(customer_id) % 16` decides [which partition](/learn/databases/partitioning). For machines that come and go, plain modulo moves too much, and [consistent hashing](/learn/system-design/consistent-hashing) solves it.
+
+**4. Bloom filters.** Several hashes and a row of bits answer "is this key certainly **not** in this file?" LSM databases use them to skip files.
+
+## What makes a good hash function here
+
+It should be quick, spread evenly, and give the same result tomorrow and on another machine. It doesn't need to be secret. Never use a fast one such as MurmurHash for **passwords**. For those you want a slow one: Argon2 or bcrypt.
+
+<Note kind="trap" title="Common mistake: one key that everyone has">
+Hashing spreads **different** keys. If 40% of your orders belong to one big customer, they all go to the same bucket, whatever the function. In a join that means one very long list. In a cluster it means one overloaded machine. That's called skew, and you solve it by adding something to the key.
+</Note>
+
+<Fit yes={["Exact lookups of long texts", "Joining two big tables without a useful index", "Spreading evenly"]} no={["Ranges, sorting, prefixes", "Uniqueness", "Columns with few different values"]} />
+
+## Interview questions
+
+<Check q="If a hash lookup takes one step, why are B-trees the default?">
+Three or four steps against one, and the upper ones are in memory. In return you get ranges, order, prefixes, uniqueness and several columns. Real queries need these all the time.
+</Check>
+<Check q="What happens when two keys have the same hash?">
+They land in the same bucket, and the database compares the real values. That's why it must be able to check the row. In PostgreSQL's hash index only the hash is stored, so each match is verified in the table.
+</Check>
+<Check q="Why does Redis move entries a few at a time?">
+It runs commands in one thread. Moving millions of keys at once would block everyone. So it keeps two tables for a while, looks in both, and moves a little with every command.
+</Check>
+
+## Try it yourself
+
+1. Put the numbers 0 to 63 into `ExtendibleHash` and count `moved`. Compare it with building a new table twice as large each time.
+2. What happens in this code if three keys have exactly the same hash? How would a real database deal with it?

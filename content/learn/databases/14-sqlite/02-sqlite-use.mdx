@@ -1,0 +1,244 @@
+---
+title: SQL in SQLite
+summary: Its relaxed types and how to make them strict, upserts, JSON, dates, text search, and what it leaves out.
+level: Intermediate
+needs: [sqlite, first-database]
+goals: ["Explain type affinity, and avoid it with STRICT", "Work with dates, which have no type", "Search text with FTS5"]
+icon: fn
+tested: ["SQLite 3.55"]
+data: shop
+takeaways: ["Create tables with `STRICT`. Otherwise a number column accepts `'hello'`.", "Foreign keys must be switched on for each connection.", "Dates are text in the form `2026-12-29`. Then sorting and comparing just work."]
+related: [sqlite, data-types, postgresql-queries]
+sources: [["SQLite: SQL as understood by SQLite", "https://www.sqlite.org/lang.html"], ["SQLite: Datatypes", "https://www.sqlite.org/datatype3.html"], ["SQLite: STRICT tables", "https://www.sqlite.org/stricttables.html"], ["SQLite: FTS5", "https://www.sqlite.org/fts5.html"], ["SQLite: JSON functions", "https://www.sqlite.org/json1.html"], ["SQLite: Quirks", "https://www.sqlite.org/quirks.html"]]
+---
+## Types that aren't
+
+```sql sqlite
+CREATE TABLE relaxed (age INTEGER, name VARCHAR(3));
+INSERT INTO relaxed VALUES ('42', 'Asha Rao'), ('unknown', NULL);
+SELECT age, typeof(age) AS type, name FROM relaxed;
+```
+```text out
+╭─────────┬─────────┬──────────╮
+│   age   │  type   │   name   │
+╞═════════╪═════════╪══════════╡
+│      42 │ integer │ Asha Rao │
+│ unknown │ text    │ NULL     │
+╰─────────┴─────────┴──────────╯
+```
+
+Two surprises. The type belongs to the **value**, not to the column. The column only has a preference, called *affinity*: `'42'` becomes a number, `'unknown'` stays text. And `VARCHAR(3)` limits nothing.
+
+Since version 3.37 there's a cure:
+
+```sql sqlite error
+CREATE TABLE proper (id INTEGER PRIMARY KEY, age INTEGER, name TEXT NOT NULL CHECK (length(name) <= 60)) STRICT;
+INSERT INTO proper (age, name) VALUES ('unknown', 'Asha');
+```
+```text out
+Error: cannot store TEXT value in INTEGER column proper.age
+```
+
+`STRICT` allows only a few types: `INTEGER` (or `INT`), `REAL`, `TEXT`, `BLOB` and `ANY`. There's no decimal type, so store money in whole paise. Use `STRICT` for every new table.
+
+## Foreign keys are off
+
+For the sake of old programs, they aren't checked unless you ask:
+
+```sql sqlite
+INSERT INTO orders VALUES (900, 777, 'open', '2026-12-29');
+DELETE FROM orders WHERE id = 900;
+PRAGMA foreign_keys = ON;
+```
+
+```sql sqlite error
+INSERT INTO orders VALUES (901, 777, 'open', '2026-12-29');
+```
+```text out
+Error: FOREIGN KEY constraint failed
+```
+
+The first order for a customer who doesn't exist went through. The `PRAGMA` counts for **one connection**, so run it each time you open one.
+
+## Ids
+
+```sql sqlite
+CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT) STRICT;
+INSERT INTO t (body) VALUES ('a'), ('b') RETURNING id;
+SELECT last_insert_rowid() AS last_one;
+```
+```text out
+╭────╮
+│ id │
+╞════╡
+│  1 │
+│  2 │
+╰────╯
+╭──────────╮
+│ last_one │
+╞══════════╡
+│        2 │
+╰──────────╯
+```
+
+Every table has a hidden `rowid`, and `INTEGER PRIMARY KEY` is another name for it. That's quick and needs no extra index. You rarely need `AUTOINCREMENT`. It only guarantees that numbers of deleted rows are never used again. It must be exactly `INTEGER`. `INT PRIMARY KEY` is something else, and slower.
+
+## Insert, or update
+
+```sql sqlite
+INSERT INTO products VALUES (7, 'Notebook, ruled', 'office', 99, 300)
+ON CONFLICT (id) DO UPDATE SET price = excluded.price
+RETURNING id, name, price;
+```
+```text out
+╭────┬─────────────────┬───────╮
+│ id │      name       │ price │
+╞════╪═════════════════╪═══════╡
+│  7 │ Notebook, ruled │    99 │
+╰────┴─────────────────┴───────╯
+```
+
+As in PostgreSQL. `INSERT OR REPLACE` also exists. It deletes and inserts, and is better avoided.
+
+## Dates
+
+There's no type for them. Store text in ISO form, in UTC:
+
+```sql sqlite
+SELECT date('2027-01-31', '+1 month')            AS plus_a_month,
+       date('2026-12-29', 'start of month', '+1 month', '-1 day') AS last_day,
+       julianday('2026-12-29') - julianday('2025-01-14')          AS days,
+       strftime('%Y-%m', '2026-12-29')           AS month,
+       unixepoch('2026-12-29 12:00:00')          AS seconds;
+
+SELECT strftime('%Y-%m', ordered_on) AS month, count(*) AS orders FROM orders GROUP BY month;
+```
+```text out
+╭──────────────┬────────────┬───────┬─────────┬────────────╮
+│ plus_a_month │  last_day  │ days  │  month  │  seconds   │
+╞══════════════╪════════════╪═══════╪═════════╪════════════╡
+│ 2027-03-03   │ 2026-12-31 │ 714.0 │ 2026-12 │ 1798545600 │
+╰──────────────┴────────────┴───────┴─────────┴────────────╯
+╭─────────┬────────╮
+│  month  │ orders │
+╞═════════╪════════╡
+│ 2026-09 │      2 │
+│ 2026-10 │      3 │
+│ 2026-11 │      2 │
+│ 2026-12 │      1 │
+╰─────────┴────────╯
+```
+
+Look at the first: a month after 31 January is 3 March here. PostgreSQL and MySQL say 28 February. SQLite makes "31 February" and lets it overflow. Since version 3.46 you can add `'floor'` to get the end of the month.
+
+## The rest is there
+
+Joins, including `FULL JOIN` since 3.39, CTEs with recursion, windows, partial and expression indexes, generated columns, triggers:
+
+```sql sqlite
+WITH RECURSIVE team(id, name, level) AS (
+  SELECT id, name, 1 FROM employees WHERE manager_id IS NULL
+  UNION ALL SELECT e.id, e.name, t.level + 1 FROM employees e JOIN team t ON e.manager_id = t.id
+)
+SELECT level, group_concat(name, ', ' ORDER BY name) AS people FROM team GROUP BY level;
+
+SELECT category, name, rank() OVER (PARTITION BY category ORDER BY price DESC) AS place
+FROM products WHERE category IN ('home', 'kitchen');
+```
+```text out
+╭───────┬───────────────╮
+│ level │    people     │
+╞═══════╪═══════════════╡
+│     1 │ Nisha         │
+│     2 │ Arjun, Divya  │
+│     3 │ Farida, Kiran │
+│     4 │ Tom           │
+╰───────┴───────────────╯
+╭──────────┬─────────────────────┬───────╮
+│ category │        name         │ place │
+╞══════════╪═════════════════════╪═══════╡
+│ home     │ Desk lamp           │     1 │
+│ home     │ Cotton blanket      │     2 │
+│ kitchen  │ Pressure cooker 5 L │     1 │
+│ kitchen  │ Steel tumbler       │     2 │
+╰──────────┴─────────────────────┴───────╯
+```
+
+## JSON
+
+```sql sqlite
+CREATE TABLE events (id INTEGER PRIMARY KEY, data TEXT NOT NULL CHECK (json_valid(data))) STRICT;
+INSERT INTO events VALUES (1, '{"type": "order", "items": [{"sku": "tea", "n": 2}, {"sku": "cup", "n": 1}]}');
+SELECT data->>'$.type' AS type, data->>'type' AS shorter FROM events;
+SELECT i.value->>'sku' AS sku, i.value->>'n' AS n FROM events, json_each(data, '$.items') i;
+CREATE INDEX events_type ON events (data->>'type');
+```
+```text out
+╭───────┬─────────╮
+│ type  │ shorter │
+╞═══════╪═════════╡
+│ order │ order   │
+╰───────┴─────────╯
+╭─────┬───╮
+│ sku │ n │
+╞═════╪═══╡
+│ tea │ 2 │
+│ cup │ 1 │
+╰─────┴───╯
+```
+
+`jsonb(…)` stores a binary form that's smaller and quicker. It isn't the same as PostgreSQL's.
+
+## Searching in texts
+
+A full search engine is built in, FTS5:
+
+```sql sqlite
+CREATE VIRTUAL TABLE docs USING fts5(title, body, tokenize = 'porter unicode61');
+INSERT INTO docs VALUES
+  ('Brewing coffee', 'Grind the beans, heat the water, and wait.'),
+  ('Tea in the hills', 'The best teas grow slowly in cool air.'),
+  ('Cookers', 'A pressure cooker heats food quickly.');
+SELECT title, snippet(docs, 1, '[', ']', '…', 6) AS found FROM docs WHERE docs MATCH 'heating OR tea' ORDER BY rank;
+```
+```text out
+╭──────────────────┬─────────────────────────────────────────╮
+│      title       │                  found                  │
+╞══════════════════╪═════════════════════════════════════════╡
+│ Tea in the hills │ The best [teas] grow slowly in…         │
+│ Cookers          │ A pressure cooker [heats] food quickly. │
+│ Brewing coffee   │ Grind the beans, [heat] the water…      │
+╰──────────────────┴─────────────────────────────────────────╯
+```
+
+`porter` finds *heat*, *heats* and *heating* alike (English only). `rank` puts the best first.
+
+## What's missing
+
+| Missing | Instead |
+|---|---|
+| Stored procedures | Your program. It's in the same process, so nothing is lost. You can add your own functions from Python or C |
+| `ALTER TABLE … ALTER COLUMN TYPE` | Create a new table, copy, drop, rename |
+| `GRANT` | The rights of the file |
+| `SELECT … FOR UPDATE` | `BEGIN IMMEDIATE`, see [inside](/learn/databases/sqlite-inside) |
+| `MERGE` | `ON CONFLICT` |
+
+`ALTER TABLE` can rename, add and drop columns. In SQLite, structure changes can be rolled back.
+
+<Note kind="trap" title="Common mistake: double quotes">
+`WHERE name = "Asha"` works in SQLite, although `"Asha"` means a **column** in standard SQL. If a column with that name exists one day, the query silently means something else. Text always goes in single quotes.
+</Note>
+
+## Interview questions
+
+<Check q="What's type affinity?">
+A column's preferred type. Values are converted if that's possible without loss, and otherwise stored as they are. `STRICT` tables refuse instead.
+</Check>
+<Check q="What does WITHOUT ROWID do?">
+It stores the table inside the tree of its primary key, like InnoDB. Good for composite or text keys and small rows, because one tree is saved.
+</Check>
+
+## Try it yourself
+
+1. Write a trigger that keeps an audit log, using `json_object`.
+2. Build a search over your own notes with FTS5: a folder of text files, thirty lines of Python.

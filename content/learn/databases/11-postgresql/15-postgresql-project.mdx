@@ -1,0 +1,262 @@
+---
+title: "Project: a hotel that never double-books"
+summary: From the problem to a working booking system. Schema, 100,000 bookings, a race between two guests, search in a millisecond, and a small Python program around it.
+level: Intermediate
+needs: [postgresql-objects, postgresql-indexes, postgresql-plpgsql]
+goals: ["Design tables around the rule that matters most", "Prove that a race can't break it", "Measure and improve the search"]
+icon: box
+tested: ["PostgreSQL 19.0"]
+takeaways: ["Put the most important rule into the database. Then no race can break it.", "Ranges make \"is it free?\" a single operator.", "Test the race itself, not only the happy path."]
+related: [postgresql-interview, isolation-levels, system-design/ticket-booking]
+sources: [["PostgreSQL: Range types and exclusion", "https://www.postgresql.org/docs/current/rangetypes.html#RANGETYPES-CONSTRAINT"], ["psycopg 3", "https://www.psycopg.org/psycopg3/docs/"]]
+---
+**The problem.** A chain with 50 hotels and 5,000 rooms. Guests search for free rooms, book, and cancel. Two guests must never have the same room on the same night, even if they click in the same second. The search should take below 20 ms.
+
+```mermaid The app stays small, because the database guards the rule.
+flowchart TD
+  G[Guest] --> A[App]
+  A -->|search| D[(PostgreSQL)]
+  A -->|book| D
+  D -->|no overlap allowed| D
+  D --> R[Occupancy report]
+  class D look
+```
+
+## 1. The data model
+
+```mermaid
+erDiagram
+  HOTELS ||--o{ ROOMS : has
+  ROOM_TYPES ||--o{ ROOMS : describes
+  ROOMS ||--o{ BOOKINGS : "is booked in"
+  GUESTS ||--o{ BOOKINGS : makes
+```
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE hotels     (id int PRIMARY KEY, name text NOT NULL, city text NOT NULL);
+CREATE TABLE room_types (id int PRIMARY KEY, name text NOT NULL, beds int NOT NULL, price numeric(10,2) NOT NULL);
+CREATE TABLE rooms (
+  id       int PRIMARY KEY,
+  hotel_id int NOT NULL REFERENCES hotels,
+  type_id  int NOT NULL REFERENCES room_types,
+  number   text NOT NULL,
+  UNIQUE (hotel_id, number)
+);
+CREATE TABLE guests (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text NOT NULL, email text NOT NULL UNIQUE);
+
+CREATE TABLE bookings (
+  id       bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room_id  int    NOT NULL REFERENCES rooms,
+  guest_id bigint NOT NULL REFERENCES guests,
+  nights   daterange NOT NULL CHECK (NOT isempty(nights) AND lower(nights) IS NOT NULL AND upper(nights) IS NOT NULL),
+  price    numeric(10,2) NOT NULL,
+  status   text NOT NULL DEFAULT 'booked' CHECK (status IN ('booked', 'cancelled')),
+  CONSTRAINT no_double_booking EXCLUDE USING gist (room_id WITH =, nights WITH &&) WHERE (status = 'booked')
+);
+```
+
+The heart is `no_double_booking`: no two rows with the **same room** and **overlapping nights**, as long as both are `booked`. A cancelled one doesn't block anything.
+
+Why not check in the app, "is it free?", and then insert? Because between the question and the insert, someone else can do the same. That's [write skew](/learn/databases/isolation-levels).
+
+## 2. Data
+
+```sql pg
+INSERT INTO hotels SELECT i, 'Hotel ' || i, (ARRAY['Goa', 'Kochi', 'Jaipur', 'Mumbai', 'Shimla'])[1 + i % 5] FROM generate_series(1, 50) i;
+INSERT INTO room_types VALUES (1, 'Single', 1, 2500), (2, 'Double', 2, 4000), (3, 'Family', 4, 6500);
+INSERT INTO rooms SELECT i, 1 + (i - 1) / 100, 1 + i % 3, (100 + (i - 1) % 100)::text FROM generate_series(1, 5000) i;
+INSERT INTO guests (name, email) SELECT 'Guest ' || i, 'g' || i || '@example.com' FROM generate_series(1, 20000) i;
+
+-- stays of three nights with a gap of two, and about a third of them left out
+INSERT INTO bookings (room_id, guest_id, nights, price)
+SELECT r.id, 1 + (r.id * 31 + n * 977) % 20000,
+       daterange(date '2027-01-01' + n * 5 + r.id % 5, date '2027-01-01' + n * 5 + r.id % 5 + 3),
+       3 * t.price
+FROM rooms r JOIN room_types t ON t.id = r.type_id, generate_series(0, 28) n
+WHERE (r.id * 7 + n * 13 + r.id / 100) % 10 < 7;
+
+SELECT count(*) FROM bookings;
+VACUUM ANALYZE;
+```
+```text out
+INSERT 0 50
+INSERT 0 3
+INSERT 0 5000
+INSERT 0 20000
+INSERT 0 101500
+ count
+--------
+ 101500
+(1 row)
+
+VACUUM
+```
+
+## 3. Search
+
+"A double room in Goa, 10 to 13 February."
+
+```sql pg
+SELECT h.name, r.number, t.price * 3 AS total
+FROM rooms r
+JOIN hotels h     ON h.id = r.hotel_id AND h.city = 'Goa'
+JOIN room_types t ON t.id = r.type_id AND t.beds >= 2
+WHERE NOT EXISTS (
+  SELECT 1 FROM bookings b
+  WHERE b.room_id = r.id AND b.status = 'booked' AND b.nights && daterange('2027-02-10', '2027-02-13')
+)
+ORDER BY t.price, h.id, r.number
+LIMIT 4;
+```
+```text out
+  name   | number |  total
+---------+--------+----------
+ Hotel 5 | 108    | 12000.00
+ Hotel 5 | 126    | 12000.00
+ Hotel 5 | 129    | 12000.00
+ Hotel 5 | 138    | 12000.00
+(4 rows)
+```
+
+`&&` means "overlaps". And look at the plan, because the rule's index also serves the search:
+
+```sql pg
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF)
+SELECT r.id FROM rooms r JOIN hotels h ON h.id = r.hotel_id AND h.city = 'Goa'
+WHERE NOT EXISTS (SELECT 1 FROM bookings b
+  WHERE b.room_id = r.id AND b.status = 'booked' AND b.nights && daterange('2027-02-10', '2027-02-13'));
+```
+```text out keep
+                                        QUERY PLAN
+-------------------------------------------------------------------------------------------
+ Hash Right Anti Join (actual rows=300.00 loops=1)
+   Hash Cond: (b.room_id = r.id)
+   ->  Index Only Scan using no_double_booking on bookings b (actual rows=3500.00 loops=1)
+         Index Cond: (nights && '[2027-02-10,2027-02-13)'::daterange)
+         Heap Fetches: 0
+         Index Searches: 1
+   ->  Hash (actual rows=1000.00 loops=1)
+         Buckets: 1024  Batches: 1  Memory Usage: 44kB
+         ->  Hash Join (actual rows=1000.00 loops=1)
+               Hash Cond: (r.hotel_id = h.id)
+               ->  Seq Scan on rooms r (actual rows=5000.00 loops=1)
+               ->  Hash (actual rows=10.00 loops=1)
+                     Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                     ->  Seq Scan on hotels h (actual rows=10.00 loops=1)
+                           Filter: (city = 'Goa'::text)
+                           Rows Removed by Filter: 40
+ Planning Time: 0.162 ms
+ Execution Time: 9.322 ms
+(18 rows)
+```
+
+## 4. Book
+
+```sql pg
+CREATE FUNCTION book(p_room int, p_guest bigint, p_from date, p_to date) RETURNS bigint
+LANGUAGE sql
+BEGIN ATOMIC
+  INSERT INTO bookings (room_id, guest_id, nights, price)
+  SELECT r.id, p_guest, daterange(p_from, p_to), t.price * (p_to - p_from)
+  FROM rooms r JOIN room_types t ON t.id = r.type_id WHERE r.id = p_room
+  RETURNING id;
+END;
+
+SELECT book(1, 7, '2027-06-01', '2027-06-04') IS NOT NULL AS booked;
+```
+```text out
+CREATE FUNCTION
+ booked
+--------
+ t
+(1 row)
+```
+
+```sql pg error
+SELECT book(1, 8, '2027-06-03', '2027-06-05');
+```
+```text out
+ERROR:  conflicting key value violates exclusion constraint "no_double_booking"
+DETAIL:  Key (room_id, nights)=(1, [2027-06-03,2027-06-05)) conflicts with existing key (room_id, nights)=(1, [2027-06-01,2027-06-04)).
+CONTEXT:  SQL function "book" statement 1
+```
+
+And the departure day of one is free for the arrival of the next, because a `daterange` excludes its end:
+
+```sql pg
+SELECT book(1, 8, '2027-06-04', '2027-06-05') IS NOT NULL AS booked;
+```
+```text out
+ booked
+--------
+ t
+(1 row)
+```
+
+## 5. The race
+
+One test is worth more than all promises. Twenty guests, one room, the same night, at once:
+
+```py
+# needs psycopg 3 and the database above
+import threading, psycopg
+from psycopg import errors
+
+results = []
+start = threading.Barrier(20)
+
+def try_to_book(guest):
+    with psycopg.connect("postgresql:///hotel", autocommit=True) as conn:
+        start.wait()                                          # everybody at the same moment
+        try:
+            conn.execute("SELECT book(42, %s, '2027-08-01', '2027-08-03')", (guest,))
+            results.append("booked")
+        except (errors.ExclusionViolation, errors.DeadlockDetected):
+            results.append("taken")
+
+threads = [threading.Thread(target=try_to_book, args=(g,)) for g in range(1, 21)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(results.count("booked"), "booked,", results.count("taken"), "taken")
+```
+
+```text
+1 booked, 19 taken
+```
+
+The app turns "taken" into a friendly message: *"Someone was faster. Here are similar rooms."*
+
+## 6. The report
+
+```sql pg
+SELECT h.city,
+       round(100.0 * count(b.id) / count(*), 1) AS percent_full
+FROM hotels h JOIN rooms r ON r.hotel_id = h.id
+LEFT JOIN bookings b ON b.room_id = r.id AND b.status = 'booked' AND b.nights @> date '2027-02-14'
+GROUP BY h.city ORDER BY percent_full DESC, h.city;
+```
+```text out
+  city  | percent_full
+--------+--------------
+ Shimla |         50.0
+ Goa    |         40.0
+ Jaipur |         40.0
+ Kochi  |         40.0
+ Mumbai |         40.0
+(5 rows)
+```
+
+## What next?
+
+- **Holds**: a guest gets ten minutes to pay. Add a status `held` and a column `held_until`, include it in the rule, and let a job release old ones.
+- **Prices by season**: a table with periods, as in [patterns](/learn/databases/schema-patterns).
+- **More speed**: guests search far more often than they book. Cache the results for a minute. The rule in the database still protects the booking.
+- **Any room of a type** instead of a certain one: pick a free one with `FOR UPDATE SKIP LOCKED`.
+- **At a million times the size**: see how [ticket booking](/learn/system-design/ticket-booking) is designed.
+
+## Try it yourself
+
+1. Add `held`, and repeat the race with two groups: some hold, some book.
+2. A family needs two rooms next to each other on the same nights. Write the query.

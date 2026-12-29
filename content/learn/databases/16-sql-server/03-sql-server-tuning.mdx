@@ -1,0 +1,170 @@
+---
+title: Indexes, locks and tuning in SQL Server
+summary: "The setting that ends most blocking, clustered and columnstore indexes, reading plans, Query Store, and the queries that tell you what's wrong."
+level: Advanced
+needs: [sql-server-tsql, query-planner]
+goals: ["Switch from locking reads to snapshots", "Design clustered, covering, filtered and columnstore indexes", "Find and pin a plan with Query Store"]
+icon: chart
+untested: "Examples follow Microsoft's documentation for SQL Server 2025. Not run by me"
+checked: 2026-12-29
+takeaways: ["`READ_COMMITTED_SNAPSHOT ON`: readers and writers stop waiting for each other.", "A narrow, rising, never-changing clustered key.", "Query Store remembers every plan. Switch it on before you need it."]
+related: [sql-server, isolation-levels, locks-and-deadlocks, query-planner]
+sources: [["Index architecture and design guide", "https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-index-design-guide"], ["Transaction locking and row versioning guide", "https://learn.microsoft.com/en-us/sql/relational-databases/sql-server-transaction-locking-and-row-versioning-guide"], ["Optimized locking", "https://learn.microsoft.com/en-us/sql/relational-databases/performance/optimized-locking"], ["Query Store", "https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store"], ["Intelligent query processing", "https://learn.microsoft.com/en-us/sql/relational-databases/performance/intelligent-query-processing"]]
+---
+## Transactions and the famous setting
+
+By default, `READ COMMITTED` here means: a reader takes shared **locks**. If somebody is changing a row, you wait for him, and he waits for readers. A long report can hold up the whole shop.
+
+The other way, which [most databases](/learn/databases/isolation-levels) use from the start, is to show the last committed version:
+
+```sql
+ALTER DATABASE shop SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;
+```
+
+Old versions are kept in `tempdb`, or in the database itself with *accelerated database recovery*. In Azure SQL it's on by default. For a new database, switch it on on the first day. For an old one, test first: code that relied on waiting may behave differently.
+
+| Level | Behaviour |
+|---|---|
+| `READ UNCOMMITTED` | Same as `NOLOCK`. Reads things that never happened |
+| `READ COMMITTED` | The default. Locks, or versions with the setting above |
+| `REPEATABLE READ` | Keeps shared locks until the end |
+| `SNAPSHOT` | One moment for the whole transaction. A conflicting write gives error 3960. Must be allowed first |
+| `SERIALIZABLE` | Locks ranges too |
+
+**Escalation**: from about 5,000 locks in a statement, SQL Server may lock the whole table. Change large amounts in steps of some thousand rows. **Optimized locking**, in 2025, keeps hardly any row locks until the end, and largely ends escalation. It needs accelerated database recovery, and works best together with read committed snapshot:
+
+```sql
+ALTER DATABASE shop SET ACCELERATED_DATABASE_RECOVERY = ON;
+ALTER DATABASE shop SET OPTIMIZED_LOCKING = ON;
+```
+
+**Who blocks whom?**
+
+```sql
+SELECT r.session_id, r.blocking_session_id, r.wait_type, r.wait_time, t.text
+FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t
+WHERE r.blocking_session_id <> 0;
+```
+
+`KILL 57` ends a session. Deadlocks are recorded without any setup, in the Extended Events session `system_health`.
+
+## Indexes
+
+**Clustered**: the table itself, in the order of the key. Every other index contains this key. So make it narrow, unique, rising, and never changing. An `int` or `bigint` identity is ideal. A random `uniqueidentifier` is the worst choice, for [the usual reasons](/learn/databases/b-trees). The primary key becomes the clustered index unless you say otherwise.
+
+```sql
+CREATE INDEX ix_orders_customer ON dbo.orders (customer_id, ordered_on DESC) INCLUDE (status, total);
+CREATE INDEX ix_orders_open     ON dbo.orders (ordered_on) WHERE status = 'open';
+```
+
+The first is covering, the second is **filtered**. One trap with filtered indexes: `WHERE status = @status` doesn't use it, since the plan must also work for other values.
+
+**Columnstore**: stored [by column](/learn/databases/oltp-and-olap), compressed, and processed in batches. Reports often become ten times faster:
+
+```sql
+CREATE CLUSTERED COLUMNSTORE INDEX cci ON dbo.sales_history;            -- the whole table, for a warehouse
+CREATE NONCLUSTERED COLUMNSTORE INDEX ncci ON dbo.orders (ordered_on, customer_id, total);   -- next to a normal one
+```
+
+The second form gives you reports on a live table, and slows down its writes a little. That's [HTAP](/learn/databases/oltp-and-olap) in a single line.
+
+Others: full text, spatial, JSON and vector indexes (2025), and memory-optimized tables with hash indexes for extreme loads.
+
+`WITH (ONLINE = ON, RESUMABLE = ON)` builds while people work, and can pause. That needs Enterprise or Azure.
+
+**Fragmentation** is overrated on SSDs. Renewing **statistics** helps more often than rebuilding indexes.
+
+## Read a plan
+
+In SSMS, press Ctrl+M and run the query. Read from **right to left**. The thickness of the arrows shows the number of rows.
+
+| You see | Think of |
+|---|---|
+| `Key Lookup` | An index found the row, but columns are missing. `INCLUDE` them |
+| `Table Scan`, `Clustered Index Scan` | Everything is read |
+| A yellow warning sign | Often a **spill** to `tempdb`, or a hidden conversion |
+| `CONVERT_IMPLICIT` in the condition | Types don't fit. An `nvarchar` parameter against a `varchar` column can make an index useless. Common with .NET and Java |
+| Estimated and actual rows far apart | [Statistics](/learn/databases/query-planner) |
+
+And in text:
+
+```sql
+SET STATISTICS IO, TIME ON;
+SELECT status, total FROM dbo.orders WHERE customer_id = 77;
+```
+
+`logical reads` is the number of pages. That's the number to bring down. Unlike the time, it doesn't change from run to run.
+
+## Query Store
+
+A flight recorder for queries. It keeps plans and run times, also over restarts. On by default for new databases since 2022.
+
+```sql
+ALTER DATABASE shop SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE);
+
+SELECT TOP (10) q.query_id, SUM(rs.count_executions) AS runs,
+       SUM(rs.count_executions * rs.avg_duration) / 1e6 AS total_seconds,
+       COUNT(DISTINCT p.plan_id) AS plans, MAX(t.query_sql_text) AS query
+FROM sys.query_store_query q
+JOIN sys.query_store_query_text t     ON t.query_text_id = q.query_text_id
+JOIN sys.query_store_plan p           ON p.query_id = q.query_id
+JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id
+GROUP BY q.query_id ORDER BY total_seconds DESC;
+
+EXEC sys.sp_query_store_force_plan @query_id = 42, @plan_id = 7;       -- the good old plan again
+```
+
+`plans > 1` for a query that's sometimes slow is a hint to the next section.
+
+## Parameter sniffing
+
+The plan is made for the values of the **first** call, and is kept. If the first customer had two orders and the next has two million, the plan is wrong for him. The same procedure is quick in the morning and slow after a restart, by chance.
+
+What helps, in this order: a better index that suits both, `OPTION (RECOMPILE)` for that one query, a forced plan. Newer versions keep several plans for one query by themselves (since 2022, with compatibility level 160).
+
+**Compatibility level**: after an upgrade, a database keeps behaving like the old version. Raise the level on purpose, with Query Store running, and compare.
+
+## What's it waiting for?
+
+```sql
+SELECT TOP (10) wait_type, wait_time_ms / 1000 AS seconds, waiting_tasks_count
+FROM sys.dm_os_wait_stats
+WHERE wait_type NOT LIKE '%SLEEP%' AND wait_type NOT LIKE 'XE%' AND wait_type NOT LIKE '%QUEUE%'
+ORDER BY wait_time_ms DESC;
+```
+
+| Wait | Usually means |
+|---|---|
+| `PAGEIOLATCH_*` | Reading from disk. Missing indexes, or too little memory |
+| `LCK_M_*` | Locks |
+| `WRITELOG` | Slow log disk, or too many small commits |
+| `CXPACKET`, `CXCONSUMER` | Parallel work. Often harmless. Set `cost threshold for parallelism` to 50 instead of 5 |
+| `PAGELATCH_*` on `tempdb` | More files for `tempdb` |
+| `RESOURCE_SEMAPHORE` | Queries wait for memory |
+
+## Ideas for missing indexes
+
+`sys.dm_db_missing_index_details` collects suggestions. They're ideas, not orders: each looks at one query, and following all of them gives you 30 indexes that nearly say the same. `sys.dm_db_index_usage_stats` shows what's never read.
+
+Three settings to change right after installing: `max server memory`, `cost threshold for parallelism`, and the number of `tempdb` files.
+
+<Note kind="trap" title="Common mistake: a restart as a cure">
+"When it gets slow, we restart it on Sunday." It helps, because all plans are made anew, and one of them was bad. It also empties the memory and destroys every trace. Look into Query Store before, and you'll see which plan it was.
+</Note>
+
+## Interview questions
+
+<Check q="What's a key lookup, and how do you get rid of it?">
+A nonclustered index found the rows, but the query needs further columns, so for each row there's a second search in the clustered index. Add the columns with `INCLUDE`, or ask for fewer.
+</Check>
+<Check q="What does READ_COMMITTED_SNAPSHOT change?">
+Readers no longer take shared locks. They see the last committed version of each row as of the start of the statement. Writers still block writers. It costs 14 bytes for each changed row and space for versions.
+</Check>
+<Check q="Why does the same procedure run 20 ms in SSMS and 20 seconds from the app?">
+Different session settings, typically `ARITHABORT`, lead to a separate cached plan. The app's plan was made for an unlucky parameter. Look at both in Query Store.
+</Check>
+
+## Try it yourself
+
+1. Turn on `STATISTICS IO` and bring the logical reads of your slowest query down to a tenth.
+2. Is read committed snapshot on in your databases? If not, find out who'd have to agree.

@@ -1,0 +1,203 @@
+---
+title: Securing PostgreSQL
+summary: Roles with only the rights they need, encryption, row-level security, an injection attack that works and its cure, and a checklist.
+level: Intermediate
+needs: [postgresql-setup]
+goals: ["Set up three roles for one app", "Let the database hide other customers' rows", "Stop SQL injection for good"]
+icon: lock
+tested: ["PostgreSQL 19.0"]
+data: shop
+checked: 2026-12-29
+takeaways: ["One role owns the tables, one for the app, one that only reads.", "Row-level security catches the query that forgot the WHERE.", "Send values as parameters. Never glue them into the SQL."]
+related: [postgresql-setup, postgresql-plpgsql, system-design/api-security, system-design/encryption-and-secrets]
+sources: [["PostgreSQL: Database roles", "https://www.postgresql.org/docs/current/user-manag.html"], ["PostgreSQL: Row security policies", "https://www.postgresql.org/docs/current/ddl-rowsecurity.html"], ["PostgreSQL: SSL support", "https://www.postgresql.org/docs/current/ssl-tcp.html"], ["OWASP: SQL injection prevention", "https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html"], ["pgAudit", "https://github.com/pgaudit/pgaudit"]]
+---
+Four questions, from the outside in: Who can reach the server? Who are you? What may you do? And who did what?
+
+## 1. Reach
+
+The best protection is that nobody can knock. Put the database into a [private network](/learn/cloud/virtual-networks), and open port 5432 only for the app servers. Scanners try every public PostgreSQL port within hours.
+
+`pg_hba.conf` is the second door. Allow precise addresses, demand encryption with `hostssl`, and close with `reject`.
+
+## 2. Who are you?
+
+| Method | Use |
+|---|---|
+| `scram-sha-256` | Passwords. The default |
+| `md5` | Old and weak. Deprecated since 18, and 19 warns at each login |
+| `cert` | A client certificate instead of a password. For machines |
+| `ldap`, `gss` | The company's login |
+| `oauth` | Tokens, since 18 |
+| `trust` | No check at all. Never outside of a throwaway test |
+
+RADIUS was removed in version 19.
+
+**Passwords** belong into a [secret store](/learn/cloud/secrets-and-encryption), not into the code. Use a different one for each service, and change them now and then.
+
+**Encryption on the way**: `ssl = on` with a certificate on the server. On the client, `sslmode=require` encrypts but doesn't check whom it's talking to. `sslmode=verify-full` does. Use that one.
+
+**Encryption on disk**: PostgreSQL has none built in. Use an encrypted disk, which every cloud offers with one click. It protects against a stolen disk, not against a stolen password. For single columns, encrypt in the app, or with `pgcrypto`.
+
+## 3. What may you do?
+
+Three roles for one app:
+
+```sql pg
+CREATE ROLE shop_owner NOLOGIN;
+CREATE ROLE shop_app   LOGIN PASSWORD 'example-only-1';
+CREATE ROLE shop_read  LOGIN PASSWORD 'example-only-2';
+
+ALTER TABLE orders OWNER TO shop_owner;
+ALTER TABLE customers OWNER TO shop_owner;
+
+GRANT USAGE ON SCHEMA public TO shop_app, shop_read;
+GRANT SELECT, INSERT, UPDATE, DELETE ON orders, customers TO shop_app;
+GRANT SELECT ON orders TO shop_read;
+GRANT SELECT (id, name, city) ON customers TO shop_read;
+
+-- also for tables that shop_owner creates later
+ALTER DEFAULT PRIVILEGES FOR ROLE shop_owner IN SCHEMA public GRANT SELECT ON TABLES TO shop_read;
+```
+
+- The **owner** runs migrations. The app can't drop a table, because it doesn't own any.
+- **Reading** is for reports and people. Notice the third grant: it gives only some **columns** of `customers`.
+
+```sql pg error
+SET ROLE shop_read;
+SELECT name, email FROM customers;
+SELECT name, city FROM customers WHERE id = 1;
+RESET ROLE;
+```
+```text out
+SET
+ERROR:  permission denied for table customers
+   name   |   city
+----------+-----------
+ Asha Rao | Bengaluru
+(1 row)
+
+RESET
+```
+
+Roles can contain roles: `GRANT shop_read TO divya` gives Divya everything that `shop_read` may do. Handy ones exist already: `pg_read_all_data`, `pg_monitor`, `pg_signal_backend`.
+
+## Row-level security
+
+An app for many customers. Each query must have `WHERE tenant_id = …`, and one day, one doesn't. With row-level security the database adds it itself:
+
+```sql pg
+CREATE TABLE notes (id int PRIMARY KEY, tenant_id int NOT NULL, body text);
+INSERT INTO notes VALUES (1, 7, 'Ours'), (2, 7, 'Ours too'), (3, 8, 'Theirs');
+GRANT SELECT, INSERT ON notes TO shop_app;
+
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY only_own ON notes
+  USING      (tenant_id = nullif(current_setting('app.tenant', true), '')::int)
+  WITH CHECK (tenant_id = nullif(current_setting('app.tenant', true), '')::int);
+```
+
+```sql pg error
+SET ROLE shop_app;
+BEGIN;
+SET LOCAL app.tenant = '7';
+SELECT * FROM notes;
+INSERT INTO notes VALUES (4, 8, 'Sneaky');
+ROLLBACK;
+SELECT count(*) AS without_a_tenant FROM notes;
+RESET ROLE;
+```
+```text out
+SET
+BEGIN
+SET
+ id | tenant_id |   body
+----+-----------+----------
+  1 |         7 | Ours
+  2 |         7 | Ours too
+(2 rows)
+
+ERROR:  new row violates row-level security policy for table "notes"
+ROLLBACK
+ without_a_tenant
+------------------
+                0
+(1 row)
+
+RESET
+```
+
+No `WHERE`, and only the own rows. Writing for somebody else fails. And without a tenant, nothing is visible at all: it fails closed.
+
+Why the `nullif`? Once `SET LOCAL` has ended, the setting is an **empty text**, not NULL, and `''::int` is an error. My first version without it failed in the test, on the second request of a connection. That's the kind of bug you only see behind a pool.
+
+Three more things to know. `SET LOCAL` ends with the transaction, which is what you need behind a pool. The table's **owner** and superusers aren't limited, unless you add `FORCE ROW LEVEL SECURITY`. And put `tenant_id` first in your indexes, because it's in every condition now.
+
+## SQL injection, live
+
+A login that builds its SQL from text:
+
+```python
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE users (name TEXT, password TEXT)")
+db.execute("INSERT INTO users VALUES ('asha', 'secret')")
+
+def login_bad(name, password):
+    return db.execute(f"SELECT name FROM users WHERE name = '{name}' AND password = '{password}'").fetchone()
+
+def login_good(name, password):
+    return db.execute("SELECT name FROM users WHERE name = ? AND password = ?", (name, password)).fetchone()
+
+print(login_bad("asha' --", "whatever"))     # ('asha',)  in without a password
+print(login_good("asha' --", "whatever"))    # None
+```
+
+The attacker's `'` ends the text, and `--` turns the rest into a comment. (And no real app stores passwords like this. Store a [slow hash](/learn/system-design/authentication).)
+
+With a **parameter**, the SQL is fixed before the value arrives. Whatever is in it, it's only a value. This is the cure. Escaping by hand and lists of forbidden words aren't.
+
+Parameters don't work for names of tables and columns. For sorting by a column that the user picks, compare with a fixed list. In PL/pgSQL, build dynamic SQL with `format('… %I …', name)` and `USING`.
+
+## 4. Who did what?
+
+- `log_connections = on` and `log_disconnections = on`: who came when
+- `log_statement = 'ddl'`: every change to the structure
+- The extension **pgAudit**: who read or wrote which table, as auditors like it
+- An [audit trigger](/learn/databases/postgresql-plpgsql) for the old and new values
+
+Send the logs to another machine. Whoever breaks in deletes them first.
+
+## Checklist
+
+- [ ] No public address. Port open only for the app
+- [ ] `hostssl` and `scram-sha-256` for everyone, no `trust`, no `md5`
+- [ ] The app isn't a superuser and owns no tables
+- [ ] Each service and each person has a role of their own
+- [ ] Clients use `sslmode=verify-full`
+- [ ] Disks **and backups** are encrypted
+- [ ] Only parameters, no SQL from strings
+- [ ] The latest minor version, within weeks
+- [ ] Logs go somewhere else
+- [ ] Someone who leaves loses access on the same day
+
+<Note kind="trap" title="Common mistake: production data on the laptop">
+"I only need a copy to test." Now there are 400,000 real addresses on a laptop in a café. Give developers a database with invented or masked data. If you must copy, replace names and emails **before** the copy leaves the server.
+</Note>
+
+## Interview questions
+
+<Check q="Do prepared statements protect against every injection?">
+Against values, yes. Not if you still build the statement from text around them, such as a table name or the sort order. And a function in the database that glues strings together can be attacked just the same.
+</Check>
+<Check q="What's the difference between a user and a role?">
+None, except that `CREATE USER` adds `LOGIN`. A role can be a person, a program or a group.
+</Check>
+<Check q="An employee needs to read one table for a day. What do you do?">
+Give her own role membership in a reading role, with an end date: `ALTER ROLE divya VALID UNTIL '2027-01-05'` limits her password, and a reminder revokes the membership. Never share the app's password.
+</Check>
+
+## Try it yourself
+
+1. Create the three roles for your own project. What breaks when the app is no longer the owner?
+2. Extend the policy so that a role `support` sees the notes of all tenants, but can't change them.

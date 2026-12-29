@@ -1,0 +1,168 @@
+# Databases
+
+From your first table to running a database for thousands of people. How databases work inside, then the well-known ones in depth, one after another. The examples were run on real servers wherever possible, and each page says on which version.
+
+Read it at [handbook.shivapittala.com/learn/databases](https://handbook.shivapittala.com/learn/databases). This file is made by `npm run readmes`.
+
+66 lessons so far.
+
+## How databases work
+
+Start here. These ideas are the same in every database.
+
+### [Fundamentals](01-fundamentals/README.md)
+
+What a database is, how data is shaped in it, and what happens when you ask it something.
+
+- [What a database is](01-fundamentals/01-what-is-a-database.mdx)
+- [Your first database in ten minutes](01-fundamentals/02-first-database.mdx)
+- [Tables, keys and rules](01-fundamentals/03-tables-and-keys.mdx)
+- [Relationships](01-fundamentals/04-relationships.mdx)
+- [Kinds of databases](01-fundamentals/05-kinds-of-databases.mdx)
+- [What happens to a query](01-fundamentals/06-how-a-query-runs.mdx)
+- [ACID, BASE, CAP and PACELC](01-fundamentals/07-acid-and-base.mdx)
+- [OLTP and OLAP: rows or columns](01-fundamentals/08-oltp-and-olap.mdx)
+
+### [Design and modelling](02-design/README.md)
+
+From a conversation with the shop owner to tables that stay correct for years.
+
+- [From a conversation to a diagram](02-design/01-er-diagrams.mdx)
+- [Normalization](02-design/02-normalization.mdx)
+- [Denormalization](02-design/03-denormalization.mdx)
+- [Choosing data types](02-design/04-data-types.mdx)
+- [Patterns for real schemas](02-design/05-schema-patterns.mdx)
+
+### [Inside the engine](03-inside/README.md)
+
+Trees, logs, locks and plans. Knowing them turns guessing into understanding.
+
+- [B-trees and B+ trees](03-inside/01-b-trees.mdx)
+- [Hashing in databases](03-inside/02-hashing.mdx)
+- [The write-ahead log](03-inside/03-write-ahead-log.mdx)
+- [How databases join](03-inside/04-join-algorithms.mdx)
+- [Inside the query planner](03-inside/05-query-planner.mdx)
+- [Isolation levels, tested](03-inside/06-isolation-levels.mdx)
+- [Locks and deadlocks](03-inside/07-locks-and-deadlocks.mdx)
+- [Partitioning](03-inside/08-partitioning.mdx)
+
+## Relational databases
+
+Tables, rows and SQL. Pick the one you use, or read PostgreSQL first.
+
+### [PostgreSQL](11-postgresql/README.md)
+
+The open-source database that does nearly everything, and says exactly what it's doing.
+
+- [PostgreSQL: what it is and how it's built](11-postgresql/01-postgresql.mdx)
+- [Install and set up PostgreSQL](11-postgresql/02-postgresql-setup.mdx)
+- [Schemas, types and views](11-postgresql/03-postgresql-objects.mdx)
+- [Writing queries in PostgreSQL](11-postgresql/04-postgresql-queries.mdx)
+- [PL/pgSQL: functions, procedures and triggers](11-postgresql/05-postgresql-plpgsql.mdx)
+- [Indexes in PostgreSQL](11-postgresql/06-postgresql-indexes.mdx)
+- [Transactions, MVCC and VACUUM](11-postgresql/07-postgresql-transactions.mdx)
+- [Making PostgreSQL fast](11-postgresql/08-postgresql-performance.mdx)
+- [Replication, failover and scaling](11-postgresql/09-postgresql-replication.mdx)
+- [Securing PostgreSQL](11-postgresql/10-postgresql-security.mdx)
+- [Backup and recovery in PostgreSQL](11-postgresql/11-postgresql-backup.mdx)
+- [Running PostgreSQL day by day](11-postgresql/12-postgresql-operations.mdx)
+- [Using PostgreSQL from your app and in the cloud](11-postgresql/13-postgresql-apps.mdx)
+- [PostgreSQL command reference](11-postgresql/14-postgresql-commands.mdx)
+- [Project: a hotel that never double-books](11-postgresql/15-postgresql-project.mdx)
+- [PostgreSQL interview questions](11-postgresql/16-postgresql-interview.mdx)
+
+### [MySQL](12-mysql/README.md)
+
+The database behind much of the web. InnoDB, replication, and its own ideas about SQL.
+
+- [MySQL: what it is and how it's built](12-mysql/01-mysql.mdx)
+- [Install and set up MySQL](12-mysql/02-mysql-setup.mdx)
+- [Writing queries in MySQL](12-mysql/03-mysql-queries.mdx)
+- [Procedures, functions, triggers and events in MySQL](12-mysql/04-mysql-procedures.mdx)
+- [InnoDB: storage and indexes](12-mysql/05-mysql-innodb.mdx)
+- [Transactions and locks in MySQL](12-mysql/06-mysql-transactions.mdx)
+- [Making MySQL fast](12-mysql/07-mysql-performance.mdx)
+- [MySQL replication and high availability](12-mysql/08-mysql-replication.mdx)
+- [Securing MySQL](12-mysql/09-mysql-security.mdx)
+- [Backup and recovery in MySQL](12-mysql/10-mysql-backup.mdx)
+- [Running MySQL, in the app and in the cloud](12-mysql/11-mysql-operations.mdx)
+- [MySQL command reference](12-mysql/12-mysql-commands.mdx)
+- [MySQL: project and interview questions](12-mysql/13-mysql-interview.mdx)
+
+### [MariaDB](13-mariadb/README.md)
+
+MySQL's sibling, which went its own way.
+
+- [MariaDB: what it is, and how it left MySQL](13-mariadb/01-mariadb.mdx)
+- [What MariaDB can do that MySQL can't](13-mariadb/02-mariadb-features.mdx)
+- [Running MariaDB](13-mariadb/03-mariadb-operations.mdx)
+
+### [SQLite](14-sqlite/README.md)
+
+A whole database in one file, without a server.
+
+- [SQLite: a database in a file](14-sqlite/01-sqlite.mdx)
+- [SQL in SQLite](14-sqlite/02-sqlite-use.mdx)
+- [Inside SQLite: files, locks and speed](14-sqlite/03-sqlite-inside.mdx)
+- [SQLite in production](14-sqlite/04-sqlite-production.mdx)
+
+### [Oracle Database](15-oracle/README.md)
+
+The database of banks and airlines, and the language PL/SQL.
+
+- [Oracle Database: what it is and how it's built](15-oracle/01-oracle.mdx)
+- [Oracle's SQL](15-oracle/02-oracle-sql.mdx)
+- [PL/SQL](15-oracle/03-oracle-plsql.mdx)
+- [Indexes, transactions and tuning in Oracle](15-oracle/04-oracle-tuning.mdx)
+- [Running Oracle: availability, backup, security, cloud](15-oracle/05-oracle-operations.mdx)
+
+### [SQL Server](16-sql-server/README.md)
+
+Microsoft's database, and the language T-SQL.
+
+- [SQL Server: what it is and how it's built](16-sql-server/01-sql-server.mdx)
+- [T-SQL](16-sql-server/02-sql-server-tsql.mdx)
+- [Indexes, locks and tuning in SQL Server](16-sql-server/03-sql-server-tuning.mdx)
+- [Running SQL Server: availability, backup, security, Azure](16-sql-server/04-sql-server-operations.mdx)
+
+## What's done, and what comes next
+
+| Phase | Content | State |
+|---|---|---|
+| 1 | Structure, course pages, tool that runs the examples | Done |
+| 2 | Fundamentals, design, inside the engine | Done |
+| 3 | Relational: PostgreSQL, MySQL, MariaDB, SQLite, Oracle, SQL Server | Done |
+| 4 | NoSQL: MongoDB, Cassandra, Redis, DynamoDB, CouchDB, Neo4j, Firestore | Next |
+| 5 | Specialised: Elasticsearch, OpenSearch, ClickHouse, Druid, InfluxDB, TimescaleDB, QuestDB, Snowflake, BigQuery, Redshift, Milvus, Qdrant, Weaviate, Pinecone, DuckDB, and others such as pgvector and CockroachDB | Open |
+| 6 | Query languages, each by itself: SQL and its dialects, MQL, CQL, Redis, PartiQL, Mango, Cypher, Gremlin, SPARQL, GraphQL, Query DSL, InfluxQL, Flux, PromQL, KQL | Open |
+| 7 | Administration and architecture across databases: warehouses, lakes, lakehouse, HTAP | Open |
+| 8 | Comparisons, projects, interview preparation, twelve learning paths | Open |
+| 9 | Glossary, cheatsheets, checklists | Open |
+| 10 | Final review of everything | Open |
+
+### How each database is covered
+
+The brief asks for 26 topics, A to Z, for every database. They're spread over a few pages, so that each stays readable:
+
+| Topics | PostgreSQL | MySQL | MariaDB | SQLite | Oracle | SQL Server |
+|---|---|---|---|---|---|---|
+| A, B, U, V: introduction, architecture, uses, trade-offs | 01 | 01 | 01 | 01 | 01 | 01 |
+| C: setup | 02 | 02 | 03 | 01 | 01 | 01 |
+| D, Q: objects, types, schema design | 03 | 03 | 02 | 02 | 02 | 02 |
+| E, G, H: language, CRUD, advanced queries | 04, 05 | 03, 04 | 02 | 02 | 02, 03 | 02 |
+| F: command reference | 14 | 12 | with MySQL | 01 | 02 (errors only) | 02 (errors only) |
+| I: indexes | 06 | 05 | with MySQL | 03 | 04 | 03 |
+| J: transactions | 07 | 06 | with MySQL | 03 | 04 | 03 |
+| K: performance | 08 | 07 | with MySQL | 03 | 04 | 03 |
+| L, M: replication, scaling | 09 | 08 | 03 | 04 | 05 | 04 |
+| N: security | 10 | 09 | 03 | 04 | 05 | 04 |
+| O: backup | 11 | 10 | 03 | 04 | 05 | 04 |
+| P, X: monitoring, troubleshooting | 12 | 11 | 03 | 04 | 04, 05 | 03, 04 |
+| R, S, T: integration, cloud, tools | 13 | 11 | 03 | 01, 04 | 05 | 04 |
+| W: best practices | in every page | in every page | in every page | in every page | in every page | in every page |
+| Y: project | 15 | 13 | | 04 | 05 | 04 |
+| Z: interview | 16 | 13 | 01, 02, 03 | in every page | in every page | in every page |
+
+Still thin: full command references for Oracle and SQL Server, and a project of its own for MariaDB.
+
+Topics that the system design course already explains, such as sharding, CAP or event sourcing, are linked and not written twice.

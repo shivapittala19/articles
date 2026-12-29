@@ -1,0 +1,418 @@
+---
+title: Writing queries in PostgreSQL
+summary: From INSERT to recursive queries. Upserts, MERGE, joins, grouping, windows, CTEs, paging and loading files, each with its real output.
+level: Intermediate
+needs: [postgresql-setup, first-database]
+goals: ["Insert or update in one statement", "Use window functions and CTEs with confidence", "Page through a big table without getting slower"]
+icon: fn
+tested: ["PostgreSQL 19.0"]
+data: shop
+takeaways: ["`RETURNING` gives back what was written. `ON CONFLICT` turns an insert into an upsert.", "A window function adds a result to each row. `GROUP BY` melts rows together.", "Page with `WHERE id > last`, not with a large `OFFSET`."]
+related: [postgresql-objects, postgresql-indexes, postgresql-plpgsql, schema-patterns]
+sources: [["PostgreSQL: The SQL language", "https://www.postgresql.org/docs/current/sql.html"], ["PostgreSQL: INSERT", "https://www.postgresql.org/docs/current/sql-insert.html"], ["PostgreSQL: MERGE", "https://www.postgresql.org/docs/current/sql-merge.html"], ["PostgreSQL: Window functions", "https://www.postgresql.org/docs/current/tutorial-window.html"], ["PostgreSQL: COPY", "https://www.postgresql.org/docs/current/sql-copy.html"]]
+---
+All examples use the [sample shop](/data/shop.sql). Load it and type along.
+
+## Create, read, update, delete
+
+**Insert**, and get back what the database filled in:
+
+```sql pg
+INSERT INTO products (id, name, category, price, stock)
+VALUES (8, 'Clay teapot', 'kitchen', 650, 20), (9, 'Bookend', 'office', 340, 12)
+RETURNING id, name;
+```
+```text out
+ id |    name
+----+-------------
+  8 | Clay teapot
+  9 | Bookend
+(2 rows)
+
+INSERT 0 2
+```
+
+**Update**, and see before and after. `old` and `new` work since version 18:
+
+```sql pg
+UPDATE products SET price = round(price * 1.05, 2)
+WHERE category = 'office'
+RETURNING name, old.price AS before, new.price AS after;
+```
+```text out
+      name       | before | after
+-----------------+--------+--------
+ Notebook, ruled |  90.00 |  94.50
+ Bookend         | 340.00 | 357.00
+(2 rows)
+
+UPDATE 2
+```
+
+**Update from another table**: set the stock back for a cancelled order.
+
+```sql pg
+UPDATE products p
+SET stock = p.stock + i.quantity
+FROM order_items i JOIN orders o ON o.id = i.order_id
+WHERE i.product_id = p.id AND o.status = 'cancelled'
+RETURNING p.name, p.stock;
+```
+```text out
+   name    | stock
+-----------+-------
+ Desk lamp |    15
+(1 row)
+
+UPDATE 1
+```
+
+**Delete**. To delete by a condition on another table, add `USING other_table`:
+
+```sql pg
+DELETE FROM products WHERE id IN (8, 9) RETURNING id;
+```
+```text out
+ id
+----
+  8
+  9
+(2 rows)
+
+DELETE 2
+```
+
+`TRUNCATE` empties a whole table at once, without looking at the rows. Unlike in MySQL and Oracle, you can roll it back.
+
+## Insert, or update if it's there
+
+An **upsert**. The second row exists already, so its price is changed instead:
+
+```sql pg
+INSERT INTO products VALUES
+  (10, 'Umbrella', 'home', 480, 15),
+  (7, 'Notebook, ruled', 'office', 99, 300)
+ON CONFLICT (id) DO UPDATE SET price = excluded.price
+RETURNING id, name, price, old.id IS NULL AS inserted;
+```
+```text out
+ id |      name       | price  | inserted
+----+-----------------+--------+----------
+ 10 | Umbrella        | 480.00 | t
+  7 | Notebook, ruled |  99.00 | f
+(2 rows)
+
+INSERT 0 2
+```
+
+`excluded` is the row you tried to insert. `DO NOTHING` skips it. And since version 19, `DO SELECT` gives you the existing row, which is "get or create" in one trip:
+
+```sql pg
+INSERT INTO customers VALUES (99, 'Asha', 'asha@example.com', NULL, '2026-12-29')
+ON CONFLICT (email) DO SELECT
+RETURNING id, name;
+```
+```text out
+ id |   name
+----+----------
+  1 | Asha Rao
+(1 row)
+
+INSERT 0 1
+```
+
+**MERGE** compares a whole list with a table. Good for imports:
+
+```sql pg
+CREATE TEMP TABLE delivery (product_id int, amount int);
+INSERT INTO delivery VALUES (6, 40), (4, 5), (77, 1);
+
+MERGE INTO products p
+USING delivery d ON p.id = d.product_id
+WHEN MATCHED THEN UPDATE SET stock = p.stock + d.amount
+WHEN NOT MATCHED THEN INSERT VALUES (d.product_id, 'Unknown', 'home', 0, d.amount)
+RETURNING merge_action(), p.id, p.name, p.stock;
+```
+```text out
+CREATE TABLE
+INSERT 0 3
+ merge_action | id |        name         | stock
+--------------+----+---------------------+-------
+ UPDATE       |  6 | Cotton blanket      |    40
+ UPDATE       |  4 | Pressure cooker 5 L |    14
+ INSERT       | 77 | Unknown             |     1
+(3 rows)
+
+MERGE 3
+```
+
+For two people upserting the same row at once, use `ON CONFLICT`. It can't fail with a duplicate key. `MERGE` can.
+
+## Filter
+
+```sql pg
+SELECT name, city FROM customers
+WHERE (city IN ('Bengaluru', 'Kochi') OR city IS NULL)
+  AND name ILIKE '%a%'
+  AND joined BETWEEN '2025-01-01' AND '2026-12-31'
+ORDER BY city NULLS LAST, name;
+```
+```text out
+    name     |   city
+-------------+-----------
+ Asha Rao    | Bengaluru
+ Sara Khan   | Bengaluru
+ John Mathew | Kochi
+ Vikram Shah |
+(4 rows)
+```
+
+| Condition | Means |
+|---|---|
+| `ILIKE` | Like `LIKE`, ignoring upper and lower case |
+| `~ '^A.*a$'` | A regular expression. `~*` ignores case |
+| `= ANY ($1)` | In a list sent as one array parameter |
+| `IS DISTINCT FROM` | Not equal, and treats NULL as a normal value |
+| `EXISTS (SELECT …)` | There's at least one |
+
+## Join
+
+| Join | Keeps |
+|---|---|
+| `JOIN` | Only pairs |
+| `LEFT JOIN` | All from the left. NULLs where there's no partner |
+| `FULL JOIN` | All from both sides |
+| `CROSS JOIN` | Every row with every row |
+| `JOIN LATERAL` | For each left row, run a query that can use its values |
+
+`LATERAL` answers "the newest two **for each**…":
+
+```sql pg
+SELECT c.name, o.id, o.ordered_on
+FROM customers c
+LEFT JOIN LATERAL (
+  SELECT id, ordered_on FROM orders WHERE customer_id = c.id ORDER BY ordered_on DESC LIMIT 2
+) o ON true
+ORDER BY c.id, o.ordered_on DESC;
+```
+```text out
+    name     | id  | ordered_on
+-------------+-----+------------
+ Asha Rao    | 106 | 2026-11-02
+ Asha Rao    | 103 | 2026-10-05
+ Ravi Kumar  | 102 | 2026-09-17
+ Meera Iyer  | 104 | 2026-10-08
+ John Mathew | 107 | 2026-11-19
+ Sara Khan   | 108 | 2026-12-01
+ Sara Khan   | 105 | 2026-10-21
+ Vikram Shah |     |
+(8 rows)
+```
+
+If you want just the first one for each, PostgreSQL has a short form: `SELECT DISTINCT ON (customer_id) … ORDER BY customer_id, ordered_on DESC`.
+
+## Group
+
+```sql pg
+SELECT p.category,
+       count(DISTINCT o.id)                                        AS orders,
+       sum(i.quantity * i.unit_price)                              AS sales,
+       sum(i.quantity * i.unit_price) FILTER (WHERE o.ordered_on >= '2026-11-01') AS since_november,
+       string_agg(DISTINCT p.name, ', ' ORDER BY p.name)           AS products
+FROM order_items i
+JOIN orders o   ON o.id = i.order_id AND o.status <> 'cancelled'
+JOIN products p ON p.id = i.product_id
+GROUP BY p.category
+HAVING count(*) > 1
+ORDER BY sales DESC;
+```
+```text out
+ category | orders |  sales  | since_november |               products
+----------+--------+---------+----------------+---------------------------------------
+ kitchen  |      4 | 5700.00 |        2400.00 | Pressure cooker 5 L, Steel tumbler
+ home     |      2 | 3090.00 |        3090.00 | Cotton blanket, Desk lamp
+ grocery  |      5 | 2540.00 |         780.00 | Filter coffee 500 g, Masala tea 250 g
+ office   |      2 | 1350.00 |                | Notebook, ruled
+(4 rows)
+```
+
+`FILTER` gives one aggregate a condition of its own. For subtotals and a grand total in one go, there's `ROLLUP`:
+
+```sql pg
+SELECT coalesce(o.status, 'ALL') AS status, coalesce(p.category, 'all') AS category, sum(i.quantity) AS pieces
+FROM order_items i JOIN orders o ON o.id = i.order_id JOIN products p ON p.id = i.product_id
+WHERE o.status IN ('paid', 'open')
+GROUP BY ROLLUP (o.status, p.category)
+ORDER BY o.status NULLS LAST, p.category NULLS LAST;
+```
+```text out
+ status | category | pieces
+--------+----------+--------
+ open   | kitchen  |      1
+ open   | all      |      1
+ paid   | grocery  |      5
+ paid   | home     |      1
+ paid   | office   |     10
+ paid   | all      |     16
+ ALL    | all      |     17
+(7 rows)
+```
+
+## Windows
+
+`GROUP BY` gives one row for each group. A **window function** keeps every row and adds something about its neighbours:
+
+```sql pg
+WITH monthly AS (
+  SELECT date_trunc('month', o.ordered_on)::date AS month, sum(i.quantity * i.unit_price) AS sales
+  FROM orders o JOIN order_items i ON i.order_id = o.id
+  WHERE o.status <> 'cancelled'
+  GROUP BY 1
+)
+SELECT month, sales,
+       sum(sales) OVER (ORDER BY month)         AS so_far,
+       sales - lag(sales) OVER (ORDER BY month) AS change,
+       rank() OVER (ORDER BY sales DESC)        AS place
+FROM monthly ORDER BY month;
+```
+```text out
+   month    |  sales  |  so_far  |  change  | place
+------------+---------+----------+----------+-------
+ 2026-09-01 | 3800.00 |  3800.00 |          |     2
+ 2026-10-01 | 2610.00 |  6410.00 | -1190.00 |     3
+ 2026-11-01 | 3870.00 | 10280.00 |  1260.00 |     1
+ 2026-12-01 | 2400.00 | 12680.00 | -1470.00 |     4
+(4 rows)
+```
+
+`OVER (…)` describes the window: `PARTITION BY` cuts into groups, `ORDER BY` sorts inside, and `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` limits it, here for a moving average over seven rows.
+
+| Function | Gives |
+|---|---|
+| `row_number()` | 1, 2, 3, 4 |
+| `rank()` | 1, 2, 2, 4 |
+| `dense_rank()` | 1, 2, 2, 3 |
+| `lag(x)`, `lead(x)` | The value of the row before, or after |
+| `first_value(x)` | The first in the window |
+| `ntile(4)` | Which quarter the row is in |
+
+"The most expensive product of each category" is the classic. Number them inside each group, then keep number 1. You need a subquery, because `WHERE` is done before windows:
+
+```sql pg
+SELECT category, name, price FROM (
+  SELECT *, row_number() OVER (PARTITION BY category ORDER BY price DESC) AS n FROM products
+) t WHERE n = 1 ORDER BY category;
+```
+```text out
+ category |        name         |  price
+----------+---------------------+---------
+ grocery  | Filter coffee 500 g |  420.00
+ home     | Desk lamp           | 1150.00
+ kitchen  | Pressure cooker 5 L | 2400.00
+ office   | Notebook, ruled     |   99.00
+(4 rows)
+```
+
+## CTEs
+
+`WITH name AS (…)` gives a step a name, so that long queries can be read from top to bottom. It can also **write**. Here the lines of an order are deleted and the order is copied to an archive, in one statement:
+
+```sql pg
+CREATE TABLE old_orders (LIKE orders);
+
+WITH moved AS (
+  DELETE FROM order_items WHERE order_id = 104 RETURNING order_id
+), gone AS (
+  SELECT DISTINCT order_id FROM moved
+)
+INSERT INTO old_orders SELECT o.* FROM orders o JOIN gone g ON g.order_id = o.id RETURNING *;
+```
+```text out
+CREATE TABLE
+ id  | customer_id |  status   | ordered_on
+-----+-------------+-----------+------------
+ 104 |           3 | cancelled | 2026-10-08
+(1 row)
+
+INSERT 0 1
+```
+
+`WITH RECURSIVE` walks through trees and networks, as shown in [patterns](/learn/databases/schema-patterns).
+
+For a calendar without gaps you don't need recursion. `generate_series` makes the days:
+
+```sql pg
+SELECT d::date AS day, count(o.id) AS orders
+FROM generate_series(date '2026-12-01', '2026-12-03', '1 day') d
+LEFT JOIN orders o ON o.ordered_on = d
+GROUP BY d ORDER BY d;
+```
+```text out
+    day     | orders
+------------+--------
+ 2026-12-01 |      1
+ 2026-12-02 |      0
+ 2026-12-03 |      0
+(3 rows)
+```
+
+## Pages
+
+`LIMIT 20 OFFSET 100000` reads 100,020 rows and throws away nearly all of them. Page 1 is quick, page 5,000 is slow, and if someone inserts a row meanwhile, one is shown twice.
+
+Remember the last row instead, and continue behind it:
+
+```sql pg
+SELECT id, ordered_on FROM orders
+WHERE (ordered_on, id) < ('2026-10-21', 105)
+ORDER BY ordered_on DESC, id DESC
+LIMIT 3;
+```
+```text out
+ id  | ordered_on
+-----+------------
+ 104 | 2026-10-08
+ 103 | 2026-10-05
+ 102 | 2026-09-17
+(3 rows)
+```
+
+With an index on `(ordered_on, id)`, every page costs the same. The `id` is there because several orders can have the same date.
+
+## Many rows at once
+
+| Way | For 100,000 rows |
+|---|---|
+| One `INSERT` each, one commit each | Slowest by far |
+| One `INSERT` each, one transaction | Better |
+| `INSERT … VALUES (…), (…), …` with 1,000 rows | Good |
+| `COPY` | Best |
+
+```bash
+psql shop -c "\copy products FROM 'products.csv' CSV HEADER"
+psql shop -c "\copy (SELECT * FROM orders WHERE status = 'open') TO 'open.csv' CSV HEADER"
+```
+
+Changing or deleting millions of rows? Do it in steps of some thousands, each with its own commit. One huge transaction holds its locks for hours.
+
+<Note kind="trap" title="Common mistake: a condition on the right table of a LEFT JOIN">
+`FROM customers c LEFT JOIN orders o ON … WHERE o.status = 'open'` loses all customers without orders, because NULL isn't `'open'`. The `LEFT` was for nothing. Put the condition into `ON`.
+</Note>
+
+## Interview questions
+
+<Check q="Second highest salary?">
+`SELECT DISTINCT salary FROM employees ORDER BY salary DESC LIMIT 1 OFFSET 1`. With ties and per department: `dense_rank() OVER (PARTITION BY dept ORDER BY salary DESC)` and keep 2.
+</Check>
+<Check q="count(*), count(1), count(email): any difference?">
+The first two are the same. The third counts only rows where `email` isn't NULL.
+</Check>
+<Check q="Is a CTE computed only once?">
+Since version 12, a CTE that's used once and has no side effects is merged into the query like a subquery. If it's used twice or more, it's computed once and kept. You can force either with `MATERIALIZED` and `NOT MATERIALIZED`.
+</Check>
+
+## Try it yourself
+
+1. For each customer: the number of days between one order and the next. (`lag`, `PARTITION BY`.)
+2. Which two products are most often bought together? Join `order_items` with itself.
+3. The share of each category in total sales, in percent, in one query. (`sum(sum(…)) OVER ()`.)

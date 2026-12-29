@@ -1,0 +1,144 @@
+---
+title: SQLite in production
+summary: The settings for a web app, backups while it's running, copies elsewhere with Litestream, security, and questions from interviews.
+level: Intermediate
+needs: [sqlite-inside]
+goals: ["Configure SQLite for a server", "Back it up correctly", "Know the signs that it's time to move on"]
+icon: server
+tested: ["SQLite 3.55"]
+checked: 2026-12-29
+takeaways: ["WAL, a busy timeout, foreign keys, STRICT tables: four settings, and most problems never happen.", "Never copy a live database with `cp`. Use `.backup` or `VACUUM INTO`.", "When a second server must write, move to PostgreSQL."]
+related: [sqlite, sqlite-inside, postgresql]
+sources: [["SQLite: How to corrupt a database file", "https://www.sqlite.org/howtocorrupt.html"], ["SQLite: Backup API", "https://www.sqlite.org/backup.html"], ["Litestream", "https://litestream.io/"], ["Cloudflare D1", "https://developers.cloudflare.com/d1/"], ["SQLite: Security", "https://www.sqlite.org/security.html"]]
+---
+More and more web apps use it on purpose: one server, one file, no network between app and data. Here's how to do it properly.
+
+## At every connection
+
+```python
+import sqlite3
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=5, isolation_level=None)      # you say BEGIN yourself
+    for setting in ("journal_mode = WAL", "synchronous = NORMAL", "foreign_keys = ON",
+                    "busy_timeout = 5000", "cache_size = -64000", "temp_store = MEMORY"):
+        db.execute(f"PRAGMA {setting}")
+    return db
+
+db = connect(":memory:")
+print(db.execute("PRAGMA foreign_keys").fetchone(), db.execute("PRAGMA busy_timeout").fetchone())   # (1,) (5000,)
+```
+
+A good pattern: **one** connection that writes, in one place of the program, and several that read. Then nobody ever waits for a lock.
+
+Django: `"OPTIONS": {"transaction_mode": "IMMEDIATE", "init_command": "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"}`. Rails sets good defaults by itself since version 8.
+
+## Backup
+
+`cp shop.db backup.db` while the app is writing can give you half of a transaction, and it forgets the `-wal` file. Two right ways:
+
+```bash
+sqlite3 shop.db ".backup 'backup.db'"
+sqlite3 shop.db "VACUUM INTO 'backup.db'"       # also makes it compact
+sqlite3 backup.db "PRAGMA integrity_check"      # should say: ok
+```
+
+**Continuously**: [Litestream](https://litestream.io/) reads the WAL and sends each change to object storage, a second or so later. After a disaster, `litestream restore` fetches it. That's your point-in-time recovery, for a few cents.
+
+There's no built-in replication. LiteFS copies to other servers for reading. rqlite and dqlite put [Raft](/learn/system-design/raft) on top. libSQL is a fork with a server.
+
+## Deployment
+
+- The file must live on a **real disk of this machine**, not on NFS and not in the container's own layer. In Docker: a volume.
+- Kubernetes: one replica, with `strategy: Recreate`, so that two versions never run at once.
+- Serverless functions have no lasting disk. Use a service that hosts SQLite for you: Cloudflare D1, or Turso.
+- Changing the structure: the version is in the file, `PRAGMA user_version`. Run the missing steps at start, each in a transaction.
+
+## Security
+
+- The file's rights are the only rights: `chmod 600`, and a folder of its own, **outside** of what the web server hands out.
+- There's no encryption built in. Use an encrypted disk, or SQLCipher, which also exists for phones.
+- [Parameters](/learn/databases/postgresql-security), as everywhere.
+- Opening a file from a stranger? `PRAGMA trusted_schema = OFF`, and `PRAGMA quick_check` first. A prepared file can contain views and triggers.
+
+## Monitoring
+
+Watch the size of the `-wal` file (if it keeps growing, a reader never finishes), the free disk space, and how often you get `database is locked`. Once a week: `PRAGMA quick_check` on the backup.
+
+## How a file breaks
+
+Nearly never by itself. The usual ways: copied while running, deleted `-wal` or `-journal`, a network drive, a disk that lies about having written. `sqlite3 broken.db ".recover" | sqlite3 rescued.db` saves what can be saved.
+
+## How far does it go?
+
+Reading: tens of thousands of queries a second on a small machine, since nothing travels. Writing: hundreds to thousands of transactions a second.
+
+**Time to move on**, when:
+
+- a second server must write
+- one writer isn't enough, and you've already shortened the transactions
+- somebody else needs access, with rights of their own
+- you must survive the loss of the machine without a minute of downtime
+
+Then [PostgreSQL](/learn/databases/postgresql). With `STRICT` tables, ISO dates and standard SQL, moving is a matter of days. `pgloader` can do most of it.
+
+## A small project
+
+**A read-later list with search**, for one person, on the cheapest server there is:
+
+```sql sqlite
+CREATE TABLE links (
+  id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+  added TEXT NOT NULL DEFAULT (datetime('now')), read_at TEXT
+) STRICT;
+CREATE VIRTUAL TABLE links_search USING fts5(title, content = 'links', content_rowid = 'id');
+CREATE TRIGGER links_added AFTER INSERT ON links BEGIN
+  INSERT INTO links_search (rowid, title) VALUES (new.id, new.title);
+END;
+CREATE INDEX unread ON links (added) WHERE read_at IS NULL;
+
+INSERT INTO links (url, title, added) VALUES
+  ('https://www.sqlite.org/wal.html', 'Write-ahead logging in SQLite', '2026-12-01'),
+  ('https://www.postgresql.org/docs/', 'PostgreSQL documentation', '2026-12-05'),
+  ('https://www.sqlite.org/fts5.html', 'Full text search with FTS5', '2026-12-09');
+UPDATE links SET read_at = '2026-12-10' WHERE id = 2;
+
+SELECT l.title FROM links_search s JOIN links l ON l.id = s.rowid WHERE links_search MATCH 'log*' ORDER BY rank;
+SELECT title, added FROM links WHERE read_at IS NULL ORDER BY added;
+```
+```text out
+╭───────────────────────────────╮
+│             title             │
+╞═══════════════════════════════╡
+│ Write-ahead logging in SQLite │
+╰───────────────────────────────╯
+╭───────────────────────────────┬────────────╮
+│             title             │   added    │
+╞═══════════════════════════════╪════════════╡
+│ Write-ahead logging in SQLite │ 2026-12-01 │
+│ Full text search with FTS5    │ 2026-12-09 │
+╰───────────────────────────────┴────────────╯
+```
+
+Next steps: a trigger for changes and one for deletes (the documentation of FTS5 has them ready), a small web page, and Litestream.
+
+<Note kind="trap" title="Common mistake: the database is in the web folder">
+`example.com/app/db.sqlite3` can be downloaded by anybody, with all passwords in it. Scanners look for exactly this name. Keep it outside, and test it with your own browser.
+</Note>
+
+## Interview questions
+
+<Check q="How do you back up a SQLite database of a running app?">
+With the backup function (`.backup`) or `VACUUM INTO`, which see a consistent state. Never with a plain copy of the file. For no more than a second of loss, Litestream.
+</Check>
+<Check q="Two containers use the same SQLite file on a shared volume. What do you say?">
+Dangerous. WAL mode needs shared memory between the processes, so they must be on the same machine, and network drives have unreliable locks. One container writes, or it's time for a server.
+</Check>
+<Check q="Why is SQLite often faster than a server on the same machine?">
+No round trip. A query is a function call. For many small queries, the travelling is most of the time in other databases.
+</Check>
+
+## Try it yourself
+
+1. Start a program that writes ten times a second. Copy the file with `cp` a few times and run `integrity_check` on each copy. Then use `.backup`.
+2. Write the two missing triggers for the search.

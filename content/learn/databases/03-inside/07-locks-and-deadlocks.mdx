@@ -1,0 +1,215 @@
+---
+title: Locks and deadlocks
+summary: Who waits for whom, how to see it while it's happening, how a queue works in one line of SQL, and how to never have a deadlock on purpose.
+level: Advanced
+needs: [isolation-levels]
+goals: ["Read a deadlock message", "Find the session that blocks everyone", "Use FOR UPDATE, SKIP LOCKED and NOWAIT"]
+icon: lock
+tested: ["PostgreSQL 19.0", "MySQL 9.7.4"]
+data: shop
+takeaways: ["Readers and writers of a row don't block each other in most databases. Two writers do.", "A deadlock is two transactions that lock the same things in a different order. Lock in the same order.", "`ALTER TABLE` waits for everyone, and everyone after it waits too. Set `lock_timeout`."]
+related: [isolation-levels, postgresql-operations, system-design/locks-and-leases, system-design/zero-downtime]
+sources: [["PostgreSQL: Explicit locking", "https://www.postgresql.org/docs/current/explicit-locking.html"], ["MySQL: InnoDB locking", "https://dev.mysql.com/doc/refman/9.7/en/innodb-locking.html"], ["MySQL: Deadlocks in InnoDB", "https://dev.mysql.com/doc/refman/9.7/en/innodb-deadlocks.html"], ["SQL Server: Optimized locking", "https://learn.microsoft.com/en-us/sql/relational-databases/performance/optimized-locking"]]
+---
+The site stands still. The processor is idle, the disk is idle, and 200 requests are waiting. That's the signature of a lock: nobody works, everybody waits for one.
+
+## The two basic kinds
+
+| | Another shared lock | Another exclusive lock |
+|---|---|---|
+| **Shared** ("I'm reading, don't change it") | Fine | Waits |
+| **Exclusive** ("I'm changing it") | Waits | Waits |
+
+A lock is held until the **end of the transaction**, not of the statement. That's why long transactions hurt.
+
+In databases with [versions of rows](/learn/system-design/mvcc) a plain `SELECT` takes no row lock at all. It reads the old version. Only writers of the **same row** wait for each other.
+
+Locks exist at several sizes: row, page, table. SQL Server may turn thousands of row locks into one lock on the table, which is known as escalation. Its *optimized locking*, since 2025 also outside the cloud, avoids most of that. PostgreSQL and InnoDB never escalate.
+
+## Lock on purpose
+
+```sql pg
+BEGIN;
+SELECT stock FROM products WHERE id = 4 FOR UPDATE;
+UPDATE products SET stock = stock - 1 WHERE id = 4;
+COMMIT;
+```
+```text out
+BEGIN
+ stock
+-------
+     9
+(1 row)
+
+UPDATE 1
+COMMIT
+```
+
+From the `SELECT … FOR UPDATE` on, nobody else can change this row or lock it. Anyone else who wants it waits. Three variations:
+
+| Add | If someone else has it |
+|---|---|
+| Nothing | Wait |
+| `NOWAIT` | Error at once. "This seat is being booked by someone else" |
+| `SKIP LOCKED` | Pretend the row isn't there |
+
+The last one gives you a **work queue** without any other software. Ten workers run the same statement, and each gets a different job:
+
+```sql pg
+CREATE TABLE jobs (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task text NOT NULL, done_at timestamptz);
+INSERT INTO jobs (task) VALUES ('Send invoice 101'), ('Send invoice 102'), ('Resize photo');
+
+BEGIN;
+SELECT id, task FROM jobs
+WHERE done_at IS NULL
+ORDER BY id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+UPDATE jobs SET done_at = now() WHERE id = 1;
+COMMIT;
+```
+```text out
+CREATE TABLE
+INSERT 0 3
+BEGIN
+ id |       task
+----+------------------
+  1 | Send invoice 101
+(1 row)
+
+UPDATE 1
+COMMIT
+```
+
+If a worker crashes in the middle, its transaction ends, the lock is gone, and another worker takes the job. Works the same in MySQL 8 and later, MariaDB, Oracle, and with `READPAST` in SQL Server.
+
+**Something that isn't a row**, such as "only one import at a time": PostgreSQL has advisory locks, `SELECT pg_try_advisory_xact_lock(42)`. MySQL has `GET_LOCK('import', 0)`.
+
+## Deadlock
+
+```mermaid Each holds what the other one needs. Nobody can go on.
+sequenceDiagram
+  participant A as Transaction 1
+  participant D as Database
+  participant B as Transaction 2
+  A->>D: lock Asha
+  B->>D: lock Ravi
+  A->>D: want Ravi, wait
+  B->>D: want Asha, wait
+  D--xA: deadlock detected
+  D-->>B: go on
+```
+
+I caused one. PostgreSQL's answer to the loser:
+
+```text
+ERROR:  deadlock detected
+DETAIL:  Process 30282 waits for ShareLock on transaction 1943; blocked by process 30283.
+Process 30283 waits for ShareLock on transaction 1942; blocked by process 30282.
+HINT:  See server log for query details.
+CONTEXT:  while updating tuple (0,2) in relation "accounts"
+```
+
+It isn't hard to find: draw an arrow from each waiting transaction to the one it waits for, and look for a circle.
+
+```python
+def find_deadlock(waits_for):
+    """waits_for: {transaction: the one it waits for}. Returns the circle, if there is one."""
+    for start in waits_for:
+        path, at = [], start
+        while at in waits_for and at not in path:
+            path.append(at)
+            at = waits_for[at]
+        if at in path:
+            return path[path.index(at):]
+    return None
+
+print(find_deadlock({"T1": "T2", "T2": "T3", "T4": "T1"}))               # None
+print(find_deadlock({"T1": "T2", "T2": "T3", "T3": "T1", "T4": "T1"}))   # ['T1', 'T2', 'T3']
+```
+
+PostgreSQL looks after one second of waiting (`deadlock_timeout`), because most waits end by themselves. InnoDB looks at once. One transaction is sacrificed, the others go on. In MySQL, `SHOW ENGINE INNODB STATUS` shows the last deadlock with both statements.
+
+**How to avoid them:**
+
+1. **The same order everywhere.** Lock the account with the smaller id first, whoever sends and whoever receives:
+
+```sql pg
+BEGIN;
+SELECT id, name, stock FROM products WHERE id IN (7, 2) ORDER BY id FOR UPDATE;
+ROLLBACK;
+```
+```text out
+BEGIN
+ id |       name       | stock
+----+------------------+-------
+  2 | Masala tea 250 g |    80
+  7 | Notebook, ruled  |   300
+(2 rows)
+
+ROLLBACK
+```
+
+2. Keep transactions short. No calls to other systems inside.
+3. Give updates an index. In MySQL, an `UPDATE` without a useful index locks **every row it looks at**.
+4. Be ready to repeat. With enough traffic, a deadlock happens now and then, and one retry solves it.
+
+## Gap locks, only in InnoDB
+
+At repeatable read, InnoDB also locks the **gaps** between index entries, so that nobody can insert a row there. `SELECT … WHERE id > 100 FOR UPDATE` blocks inserts with higher ids. Two transactions that both check "is there a booking for this night?" and then insert get a deadlock, although they touch different rows. With `READ COMMITTED` most of these locks disappear. Many large MySQL users set it for this reason.
+
+## Who's blocking?
+
+```sql pg
+SELECT w.pid, pg_blocking_pids(w.pid) AS blocked_by, w.wait_event_type,
+       now() - w.query_start AS waiting_for, w.query
+FROM pg_stat_activity w
+WHERE cardinality(pg_blocking_pids(w.pid)) > 0;
+```
+```text out
+ pid | blocked_by | wait_event_type | waiting_for | query
+-----+------------+-----------------+-------------+-------
+(0 rows)
+```
+
+Nothing blocked right now. On a bad day, look for the process that appears in `blocked_by` and isn't waiting itself. Often it's `idle in transaction`: a program that began, changed something, and then forgot to finish.
+
+| Database | Look at | Stop it |
+|---|---|---|
+| PostgreSQL | `pg_blocking_pids()` | `SELECT pg_terminate_backend(pid)` |
+| MySQL | `SELECT * FROM sys.innodb_lock_waits` | `KILL id` |
+| SQL Server | `sys.dm_exec_requests.blocking_session_id` | `KILL id` |
+| Oracle | `v$session.blocking_session` | `ALTER SYSTEM KILL SESSION 'sid,serial#'` |
+
+## The lock that takes the site down
+
+`ALTER TABLE orders ADD COLUMN note text` takes a millisecond. But it needs an exclusive lock on the table. If a report has been reading `orders` for ten minutes, the `ALTER` waits. And **everyone who comes after it waits behind it**, even simple reads.
+
+```sql pg
+SET lock_timeout = '2s';
+ALTER TABLE orders ADD COLUMN note text;
+RESET lock_timeout;
+```
+
+With a limit, the `ALTER` gives up after two seconds and you try again later. Put this into every migration. More in [changes without downtime](/learn/system-design/zero-downtime).
+
+<Note kind="trap" title="Common mistake: idle in transaction">
+A program opens a transaction, asks for something, and then waits for a slow website, or for a person who went to lunch. Its locks stay. Set `idle_in_transaction_session_timeout = '1min'` in PostgreSQL. The program gets an error, and that's better than everyone else getting nothing.
+</Note>
+
+## Interview questions
+
+<Check q="Can two transactions that touch only one row each deadlock?">
+Not on row locks alone, since you need two things to wait for in a circle. But one row can mean several locks: index entries, a foreign key's parent row, gap locks. In MySQL it does happen with inserts.
+</Check>
+<Check q="Why does inserting an order briefly lock the customer?">
+Because of the foreign key. The customer must not be deleted before the order is committed. PostgreSQL uses a weak lock for that, `FOR KEY SHARE`, so that others may still change the customer's other columns.
+</Check>
+<Check q="Optimistic or pessimistic for editing a wiki page?">
+Optimistic. A person types for twenty minutes, and you don't want to hold a lock that long. Store a version number, and when saving check that it's still the same.
+</Check>
+
+## Try it yourself
+
+1. Play the deadlock in two `psql` windows. Which of the two gets the error?
+2. Three workers take jobs with `FOR UPDATE` but without `SKIP LOCKED`. What do you see?

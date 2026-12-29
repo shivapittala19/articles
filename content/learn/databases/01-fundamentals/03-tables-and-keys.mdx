@@ -1,0 +1,189 @@
+---
+title: Tables, keys and rules
+summary: Rows and columns, primary and foreign keys, natural and surrogate ones, and constraints that stop wrong data at the door.
+level: Beginner
+needs: [first-database]
+goals: ["Pick a primary key and defend the choice", "Explain candidate, alternate, composite, natural and surrogate keys", "Write rules that the database enforces"]
+icon: key
+tested: ["PostgreSQL 19.0"]
+takeaways: ["A primary key names one row, for ever. It's unique and never NULL.", "Use a number or UUID without meaning as the primary key, and a UNIQUE rule for the natural one.", "A constraint in the table is worth more than a check in every app."]
+related: [relationships, normalization, data-types, system-design/unique-ids]
+sources: [["PostgreSQL: Constraints", "https://www.postgresql.org/docs/current/ddl-constraints.html"], ["PostgreSQL: Identity columns", "https://www.postgresql.org/docs/current/ddl-identity-columns.html"], ["MySQL: PRIMARY KEY and UNIQUE constraints", "https://dev.mysql.com/doc/refman/9.7/en/constraint-primary-key.html"]]
+---
+Two customers are called Ravi Kumar. One moved, and you update "Ravi Kumar" to the new address. Now both have moved.
+
+A row needs a name that belongs to it alone. That's a **key**, and choosing it well is the first real decision in every table.
+
+## The parts of a table
+
+| Word | Also called | Means |
+|---|---|---|
+| Table | Relation | A collection of things of one kind |
+| Row | Record, tuple | One thing: one customer |
+| Column | Field, attribute | One fact about it: the email |
+| Domain | Type | Which values are allowed in a column |
+| Degree | | How many columns |
+| Cardinality | | How many rows |
+
+Rows have **no order**. Without `ORDER BY`, the database may give them to you in any order, and it will differ on the day you least expect it.
+
+## All those keys
+
+Take a table of employees with `id`, `email`, `passport_no`, `name` and `department`.
+
+| Key | Meaning | Here |
+|---|---|---|
+| **Superkey** | Any set of columns that is unique, even with useless ones | `(id, name)` |
+| **Candidate key** | A superkey with nothing to leave out | `id`, `email`, `passport_no` |
+| **Primary key** | The candidate you choose | `id` |
+| **Alternate key** | The candidates you didn't choose. Make them `UNIQUE` | `email`, `passport_no` |
+| **Composite key** | A key made of several columns | `(order_id, product_id)` in order lines |
+| **Natural key** | Has a meaning in the real world | `email` |
+| **Surrogate key** | Made up, without meaning | `id` |
+| **Foreign key** | The key of another table, used as a reference | `department_id` |
+
+### Natural or surrogate?
+
+The email looks like a fine primary key. It's unique, everyone has one. Then someone marries and changes it, and you must change it in every table that refers to them. A passport gets renewed. A product code is reused by the supplier after ten years.
+
+**Things with a meaning change.** So nearly everyone uses a surrogate key and adds `UNIQUE` for the natural one:
+
+```sql pg
+CREATE TABLE employees (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email       text   NOT NULL UNIQUE,
+  name        text   NOT NULL
+);
+
+INSERT INTO employees (email, name)
+VALUES ('nisha@example.com', 'Nisha'), ('arjun@example.com', 'Arjun')
+RETURNING id, name;
+```
+```text out
+CREATE TABLE
+ id | name
+----+-------
+  1 | Nisha
+  2 | Arjun
+(2 rows)
+
+INSERT 0 2
+```
+
+`GENERATED ALWAYS AS IDENTITY` is the standard way to let the database number the rows. MySQL calls it `AUTO_INCREMENT`, SQL Server `IDENTITY(1,1)`.
+
+Numbers can have **gaps**. A transaction that's rolled back keeps its number. Don't use them for invoice numbers that must have no holes.
+
+For ids that are created in several places, or that shouldn't reveal how many customers you have, use a UUID. Take version 7, which rises with time and is [kinder to the index](/learn/databases/b-trees):
+
+```sql pg
+SELECT uuid_extract_version(uuidv7()) AS version, length(uuidv7()::text) AS characters;
+```
+```text out
+ version | characters
+---------+------------
+       7 |         36
+(1 row)
+```
+
+`uuidv7()` is built into PostgreSQL since version 18.
+
+## Rules in the table
+
+```sql pg
+CREATE TABLE rooms (
+  id      int PRIMARY KEY,
+  name    text NOT NULL UNIQUE
+);
+
+CREATE TABLE bookings (
+  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  room_id   int  NOT NULL REFERENCES rooms (id),
+  guest     text NOT NULL CHECK (guest <> ''),
+  arrival   date NOT NULL,
+  departure date NOT NULL,
+  guests    int  NOT NULL DEFAULT 1 CHECK (guests BETWEEN 1 AND 4),
+  CONSTRAINT leaves_after_arriving CHECK (departure > arrival)
+);
+
+INSERT INTO rooms VALUES (1, 'Garden'), (2, 'Lake');
+```
+
+| Rule | Says |
+|---|---|
+| `NOT NULL` | There must be a value |
+| `UNIQUE` | No two rows with the same value. Several NULLs are allowed, except in SQL Server |
+| `PRIMARY KEY` | Unique and not null, once per table |
+| `REFERENCES` | The value must exist in the other table |
+| `CHECK` | Any condition about this row |
+| `DEFAULT` | The value if you give none. Not a rule, but lives in the same place |
+
+Now try to break them:
+
+```sql pg error
+INSERT INTO bookings (room_id, guest, arrival, departure) VALUES (9, 'Asha', '2027-01-03', '2027-01-05');
+```
+```text out
+ERROR:  insert or update on table "bookings" violates foreign key constraint "bookings_room_id_fkey"
+DETAIL:  Key (room_id)=(9) is not present in table "rooms".
+```
+
+```sql pg error
+INSERT INTO bookings (room_id, guest, arrival, departure) VALUES (1, 'Asha', '2027-01-05', '2027-01-03');
+```
+```text out
+ERROR:  new row for relation "bookings" violates check constraint "leaves_after_arriving"
+DETAIL:  Failing row contains (2, 1, Asha, 2027-01-05, 2027-01-03, 1).
+```
+
+That's why the last rule has a name. `leaves_after_arriving` in an error message at 2 a.m. tells you everything. `bookings_check1` tells you nothing.
+
+## A rule about two rows
+
+"No room is booked twice for the same night" compares a row with **other** rows. `CHECK` can't do that. PostgreSQL has a special rule for it. Since version 18 you can say it in the key:
+
+```sql pg
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+
+CREATE TABLE stays (
+  room_id int,
+  guest   text NOT NULL,
+  nights  daterange,
+  PRIMARY KEY (room_id, nights WITHOUT OVERLAPS)
+);
+
+INSERT INTO stays VALUES (1, 'Asha', '[2027-01-03,2027-01-06)');
+```
+
+```sql pg error
+INSERT INTO stays VALUES (1, 'Ravi', '[2027-01-05,2027-01-08)');
+```
+```text out
+ERROR:  conflicting key value violates exclusion constraint "stays_pkey"
+DETAIL:  Key (room_id, nights)=(1, [2027-01-05,2027-01-08)) conflicts with existing key (room_id, nights)=(1, [2027-01-03,2027-01-06)).
+```
+
+The range `[3,6)` includes the night of the 3rd and not the 6th, so the next guest can arrive on the 6th. In other databases you need a [lock](/learn/databases/locks-and-deadlocks) or a trigger for this.
+
+<Note kind="trap" title="Common mistake: two NULLs aren't equal">
+You make `phone` unique, and still find 300 rows without a phone. That's intended: NULL means "unknown", and two unknown things aren't the same. If you want at most one, write `UNIQUE NULLS NOT DISTINCT (phone)` in PostgreSQL 15 or later.
+</Note>
+
+<Fit yes={["A surrogate key: for nearly every table with things in it", "A composite key: for tables that only connect two others", "A natural key: for fixed lists, such as country codes"]} no={["An email, a phone number or a name as the primary key", "A government number as a key. It's sensitive, and it would be copied into every other table"]} />
+
+## Interview questions
+
+<Check q="Primary key or unique constraint. What's the difference?">
+Both forbid duplicates. A table has one primary key, which can't be NULL, and foreign keys point to it by default. It can have many unique constraints, and they accept NULL. In MySQL's InnoDB the primary key also decides in which order the rows are stored.
+</Check>
+<Check q="When is a composite primary key right?">
+In a table that connects two others, such as `(order_id, product_id)`. It says that a product appears once in each order, and it needs no extra column. If other tables must point to such a row, a surrogate key is easier.
+</Check>
+<Check q="Integer or UUID?">
+Integers are small, fast and readable. UUIDs can be created anywhere without asking, and don't give away numbers. If UUIDs, then version 7, because random ones are scattered all over the index.
+</Check>
+
+## Try it yourself
+
+1. Add a rule that a stay lasts at most 30 nights. Give it a good name.
+2. A library lends books. What are the candidate keys of the table of loans? Can the same person borrow the same book twice?

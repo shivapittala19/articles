@@ -1,0 +1,99 @@
+---
+title: "MySQL: what it is and how it's built"
+summary: Why half the web runs on it, its layers and storage engines, the new version numbers, and what it's good and bad at.
+level: Beginner
+needs: [what-is-a-database]
+goals: ["Decide whether MySQL fits your project", "Explain the split between server and storage engine", "Choose between LTS and Innovation releases"]
+icon: db
+tested: ["MySQL 9.7.4"]
+checked: 2026-12-29
+takeaways: ["One server on top, exchangeable storage engines below. In practice: InnoDB.", "8.0 is out of support since April 2026. Use 8.4 or 9.7, the two LTS lines.", "Simple to run, excellent replication, very quick for reading by key."]
+related: [mysql-setup, mysql-innodb, mariadb, postgresql]
+sources: [["MySQL 9.7 Reference Manual", "https://dev.mysql.com/doc/refman/9.7/en/"], ["MySQL releases: Innovation and LTS", "https://dev.mysql.com/doc/refman/9.7/en/mysql-releases.html"], ["Overview of storage engine architecture", "https://dev.mysql.com/doc/refman/9.7/en/pluggable-storage-overview.html"], ["InnoDB architecture", "https://dev.mysql.com/doc/refman/9.7/en/innodb-architecture.html"], ["Oracle: MySQL 9.7 is out, and the community wins", "https://blogs.oracle.com/mysql/mysql-9-7-is-out-and-the-community-wins"]]
+---
+WordPress, and with it a good part of the web, runs on MySQL. So did Facebook, YouTube and Shopify when they grew large. It became popular because it was free, quick and easy when others were neither.
+
+## Its story
+
+In 1995, Michael "Monty" Widenius and David Axmark in Sweden wrote a small, fast database for websites, and named it after Monty's daughter My. In 2008 Sun bought the company, and in 2010 Oracle bought Sun. Monty left and started [MariaDB](/learn/databases/mariadb), named after his younger daughter.
+
+| | |
+|---|---|
+| Who makes it | Oracle |
+| Licence | Community Edition: GPL version 2, free. Enterprise: paid, with extra tools |
+| Current LTS | **9.7**, since April 2026, supported for eight years. Before it 8.4 |
+| Newest features | Innovation releases every quarter, now named by date: 26.7, 26.10 |
+| End of life | **8.0**, since April 2026. No more security fixes |
+
+Take an **LTS** version for anything that should run for years. Several features that used to cost money are in the free edition since 9.7, among them a newer optimizer for complicated joins.
+
+Relatives: Percona Server (MySQL with more tools for operations), MariaDB (a fork that has grown apart), Aurora MySQL, and Vitess and TiDB, which speak its language and spread over many machines.
+
+## The architecture
+
+```mermaid The upper half knows SQL. The lower half knows pages.
+flowchart TD
+  C[Clients] --> T[One thread for each connection]
+  T --> P[Parser and optimizer]
+  P --> H[Storage engine interface]
+  H --> I[InnoDB]
+  H --> M[MEMORY, MyISAM, ...]
+  I --> B[Buffer pool]
+  I --> R[(Redo log)]
+  I --> F[(Tablespaces, .ibd files)]
+  P --> L[(Binary log)]
+  class I look
+```
+
+**Threads, not processes.** Each connection gets a thread in one big process. That's lighter than in PostgreSQL. A few thousand idle connections are no problem, though several hundred **active** ones still are.
+
+**Storage engines.** The server parses and plans. The engine stores. You could choose one for each table, and in practice the answer is InnoDB. The others are listed in [what happens to a query](/learn/databases/how-a-query-runs).
+
+**Two logs.** InnoDB's *redo log* makes commits safe. The *binary log* is written by the upper half, for [replicas](/learn/databases/mysql-replication) and [recovery](/learn/databases/mysql-backup). Each commit goes into both.
+
+**Memory.** One setting matters more than all others together: `innodb_buffer_pool_size`, the page cache.
+
+**On disk.** One `.ibd` file for each table with its indexes, `ibdata1` for shared things, `#innodb_redo/` for the redo log, `undo_001` for old row versions, `binlog.000001` and so on.
+
+A database and a schema are the **same thing** here. `CREATE SCHEMA` creates a database. And a query can join tables of different databases on the same server.
+
+## How it differs from PostgreSQL
+
+| | MySQL | PostgreSQL |
+|---|---|---|
+| Table | Stored **inside** the primary key's tree | A heap, with indexes beside it |
+| Old row versions | In an undo area | In the table, until vacuum |
+| `CREATE TABLE` in a transaction | Commits at once | Can be rolled back |
+| Comparing text | Ignores case by default | Exact |
+| Types | The basic ones, JSON, spatial, vectors | Arrays, ranges, your own |
+| Index methods | B-tree, full text, spatial | Seven |
+| Replication | Very flexible, built in, also groups with failover | Streaming and logical. Failover from outside |
+
+## Good at, bad at
+
+<Fit yes={["Websites and shops: many small reads by key", "Teams that want something well known, with help everywhere", "Setups with many read replicas"]} no={["Complicated reports. The planner is weaker, and there are no parallel queries worth mentioning", "Data that needs special types, or rules such as \"no overlaps\"", "Changing the structure in one transaction"]} />
+
+<Trade gain={["Easy to install and run", "Strong, proven replication with automatic failover", "Lightweight connections", "Every host, every language, every book knows it"]} cost={["Quiet conversions, if someone switches off strict mode", "Structure changes can't be rolled back", "Fewer possibilities in SQL", "One company decides about its future"]} />
+
+**Cost**: free. The Enterprise edition is paid for each server. **Learning curve**: flat at the beginning, with some traps that are listed in [queries](/learn/databases/mysql-queries).
+
+<Note kind="trap" title="Common mistake: still on 8.0">
+It runs, so nobody touches it. But since April 2026 there are no more security fixes. Cloud providers charge extra for old versions, or upgrade you on a day **they** choose. The step from 8.0 to 8.4 is small. From 8.4 you can go on to 9.7. You can't skip an LTS line.
+</Note>
+
+## Interview questions
+
+<Check q="What's a storage engine?">
+The part that writes rows into pages, finds them, locks them, and recovers after a crash. MySQL lets you pick one for each table. InnoDB is the default and the only common one with transactions and foreign keys.
+</Check>
+<Check q="Why does MySQL have a redo log and a binary log?">
+The redo log belongs to InnoDB and repeats changes to pages after a crash. The binary log belongs to the server, contains changes to rows, and serves replicas and point-in-time recovery. They're kept in agreement by a two-phase commit inside the server.
+</Check>
+<Check q="MySQL or PostgreSQL for a new project?">
+Both are fine. MySQL if the team knows it, if you want simple operation and many replicas. PostgreSQL if you expect complicated questions, special types, or strict rules in the database.
+</Check>
+
+## Try it yourself
+
+1. `SHOW ENGINES;` and `SHOW TABLE STATUS;` Does any of your tables still use MyISAM?
+2. Which version do you run in production? Until when is it supported?

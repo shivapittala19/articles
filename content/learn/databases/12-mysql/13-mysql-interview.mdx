@@ -1,0 +1,168 @@
+---
+title: "MySQL: project and interview questions"
+summary: A stock system that survives a rush of buyers, tested with 40 at once, then the questions people really ask about MySQL.
+level: Advanced
+needs: [mysql-transactions, mysql-innodb]
+goals: ["Build and test a safe reservation of stock", "Answer the usual MySQL questions with reasons"]
+icon: brain
+tested: ["MySQL 9.7.4"]
+takeaways: ["Check and change in one statement, then look at the number of rows.", "Test with many buyers at once, not one after the other."]
+related: [mysql-transactions, mysql-replication, postgresql-interview, system-design/e-commerce]
+sources: [["MySQL 9.7 Reference Manual", "https://dev.mysql.com/doc/refman/9.7/en/"], ["MySQL: InnoDB locking", "https://dev.mysql.com/doc/refman/9.7/en/innodb-locking.html"]]
+---
+## The project: ten lamps, forty buyers
+
+**The problem.** A shop sells the last ten lamps at half price, at 12:00 sharp. Forty people click in the same second. Exactly ten may succeed. Someone who doesn't pay within ten minutes loses the reservation.
+
+```mermaid
+erDiagram
+  ITEMS ||--o{ RESERVATIONS : "is held in"
+  ITEMS {
+    int id PK
+    int available "never below 0"
+  }
+  RESERVATIONS {
+    bigint id PK
+    int item_id FK
+    int buyer
+    datetime expires_at
+    varchar status "held, paid, expired"
+  }
+```
+
+```sql mysql
+CREATE TABLE items (
+  id        INT PRIMARY KEY,
+  name      VARCHAR(60) NOT NULL,
+  available INT NOT NULL CHECK (available >= 0)
+);
+CREATE TABLE reservations (
+  id         BIGINT AUTO_INCREMENT PRIMARY KEY,
+  item_id    INT NOT NULL,
+  buyer      INT NOT NULL,
+  status     VARCHAR(10) NOT NULL DEFAULT 'held',
+  expires_at DATETIME NOT NULL,
+  UNIQUE KEY one_each (item_id, buyer),
+  KEY to_expire (status, expires_at),
+  FOREIGN KEY (item_id) REFERENCES items (id)
+);
+INSERT INTO items VALUES (1, 'Desk lamp', 10);
+
+DELIMITER //
+CREATE PROCEDURE reserve(IN p_item INT, IN p_buyer INT, OUT p_ok BOOLEAN)
+BEGIN
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; SET p_ok = FALSE; END;
+  START TRANSACTION;
+  UPDATE items SET available = available - 1 WHERE id = p_item AND available > 0;
+  SET p_ok = ROW_COUNT() = 1;
+  IF p_ok THEN
+    INSERT INTO reservations (item_id, buyer, expires_at) VALUES (p_item, p_buyer, NOW() + INTERVAL 10 MINUTE);
+  END IF;
+  COMMIT;
+END //
+DELIMITER ;
+
+CALL reserve(1, 1, @a); CALL reserve(1, 1, @b);
+SELECT @a AS first_try, @b AS same_buyer_again, available FROM items;
+```
+```text out
++-----------+------------------+-----------+
+| first_try | same_buyer_again | available |
++-----------+------------------+-----------+
+|         1 |                0 |         9 |
++-----------+------------------+-----------+
+```
+
+The important line is the `UPDATE`. It checks and changes **in one step**, and `ROW_COUNT()` tells whether there was one left. The unique key stops anybody from taking two, and the handler gives the lamp back in that case.
+
+**The rush**, with 40 connections released at the same moment:
+
+```py
+# pip install pymysql
+import threading, pymysql
+start, won = threading.Barrier(40), []
+
+def buy(buyer):
+    db = pymysql.connect(host="localhost", user="root", database="rush", autocommit=True)
+    cur = db.cursor()
+    start.wait()
+    cur.execute("CALL reserve(1, %s, @ok)", (buyer,))
+    cur.execute("SELECT @ok")
+    if cur.fetchone()[0]:
+        won.append(buyer)
+
+threads = [threading.Thread(target=buy, args=(b,)) for b in range(100, 140)]
+for t in threads: t.start()
+for t in threads: t.join()
+print(len(won), "won")
+```
+
+```text
+9 won
+```
+
+Nine, plus the one from the test above: exactly ten reservations, and `available` is 0. The other 31 got a clean "sold out".
+
+**Giving back** what wasn't paid, once a minute with an [event](/learn/databases/mysql-procedures):
+
+```sql
+START TRANSACTION;
+SELECT id, item_id FROM reservations WHERE status = 'held' AND expires_at < NOW() LIMIT 100 FOR UPDATE SKIP LOCKED;
+-- for these ids: status = 'expired', and add them to items.available
+COMMIT;
+```
+
+**How far does it go?** All buyers of one item queue at **one row**. That gives some thousand sales a second. For more: split the stock over ten rows, and let each buyer try a random one. Or put a [waiting room](/learn/cloud/ticket-sale) in front.
+
+## Beginner
+
+<Check q="What is MySQL, and who owns it?">
+A relational database under the GPL, with a paid edition. Oracle has owned it since 2010. MariaDB is a fork by its original author.
+</Check>
+<Check q="InnoDB or MyISAM?">
+InnoDB: transactions, row locks, foreign keys, recovery after a crash. MyISAM has none of these and locks whole tables. There's no reason to use it today.
+</Check>
+<Check q="What does AUTO_INCREMENT guarantee?">
+That numbers are unique and rising. Not that there are no gaps: rolled back inserts leave some.
+</Check>
+<Check q="Difference between WHERE and HAVING, in MySQL's words?">
+`WHERE` filters rows before grouping, `HAVING` filters groups. MySQL allows column aliases in `HAVING`, which tempts people to use it as a second `WHERE`. It's slower, because no index helps.
+</Check>
+
+## Intermediate
+
+<Check q="What's a clustered index?">
+The table itself, stored in the tree of the primary key. All other indexes contain the primary key and need a second lookup, unless they cover the query.
+</Check>
+<Check q="Why did my index on (a, b, c) not help for WHERE b = 1?">
+It's sorted by `a` first. Without `a`, the entries with `b = 1` are scattered. MySQL can sometimes skip through the values of `a` if there are few.
+</Check>
+<Check q="utf8 or utf8mb4?">
+`utf8mb4`. The old `utf8` had only three bytes for a character, and no emoji.
+</Check>
+<Check q="Which isolation level is the default, and what's special?">
+Repeatable read. Plain reads see a snapshot, while changes work on the newest version. It also locks gaps, which causes some of the typical deadlocks.
+</Check>
+
+## Advanced
+
+<Check q="What happens at COMMIT with the binary log on?">
+InnoDB prepares the transaction and writes its redo log. The server writes the binary log and flushes it. Then InnoDB marks the transaction as committed. After a crash, a prepared transaction counts if it's in the binary log. Several commits share the flushes.
+</Check>
+<Check q="Replica lag of one hour, the source is fine. What are the causes?">
+One very large transaction, a missing primary key, too few parallel workers, a slower disk, or a long query on the replica holding a metadata lock while an `ALTER` waits.
+</Check>
+<Check q="Group replication with three nodes loses the connection to one. What happens on each side?">
+The two that see each other have the majority, throw the third out and go on, choosing a new primary if needed. The third one notices that it has no majority and refuses to write.
+</Check>
+<Check q="How would you add an index to a table of 2 TB?">
+`ALGORITHM=INPLACE, LOCK=NONE` works while people write, but replicas then repeat it for hours. Better gh-ost, which copies slowly and can pause, or build it on each replica in turn and switch over.
+</Check>
+<Check q="Design question: a million new rows a minute, kept for 30 days, mostly read by device and time.">
+Primary key `(device_id, recorded_at)`, so that each device's rows lie together. Partitions by day, dropped after 30 days. Batches of inserts, no further indexes if possible. That's 17,000 rows a second, possible on one good machine. If it grows, think of a [time-series database](/learn/system-design/time-series).
+</Check>
+
+## Try it yourself
+
+1. Change `reserve` so that it first reads `available` and then writes `available - 1`. Repeat the rush. How many win now?
+2. Write the event that gives back expired reservations, with a test.

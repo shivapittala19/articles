@@ -1,0 +1,189 @@
+---
+title: Replication, failover and scaling
+summary: Build a replica in five minutes, read your own writes from it, switch over when the primary dies, and copy single tables with logical replication.
+level: Advanced
+needs: [postgresql-transactions, write-ahead-log]
+goals: ["Set up streaming replication with a slot", "Choose between asynchronous and synchronous", "Explain failover and split brain, and what Patroni does about them"]
+icon: server
+tested: ["PostgreSQL 19.0"]
+checked: 2026-12-29
+takeaways: ["Streaming replication copies everything, byte by byte. Logical replication copies chosen tables, row by row.", "Asynchronous may lose the last moment. Synchronous makes each commit wait.", "PostgreSQL can promote a replica, but doesn't decide **when**. That's the job of Patroni or your cloud."]
+related: [write-ahead-log, postgresql-backup, partitioning, system-design/replication, system-design/sharding, system-design/high-availability]
+sources: [["PostgreSQL: High availability", "https://www.postgresql.org/docs/current/high-availability.html"], ["PostgreSQL: Logical replication", "https://www.postgresql.org/docs/current/logical-replication.html"], ["PostgreSQL: WAIT FOR", "https://www.postgresql.org/docs/19/sql-wait-for.html"], ["Patroni", "https://patroni.readthedocs.io/en/latest/"], ["Citus", "https://docs.citusdata.com/en/stable/"]]
+---
+The [general lesson](/learn/system-design/replication) covers the ideas. Here you build it. Everything below was run on two real servers.
+
+```mermaid The primary writes. Replicas repeat its log and answer reads.
+flowchart TD
+  A[App] -->|writes| P[(Primary)]
+  A -->|reads| R1[(Replica 1)]
+  P -->|WAL stream| R1
+  P -->|WAL stream| R2[(Replica 2, other zone)]
+  P -->|WAL files| O[(Archive for backups)]
+  class P look
+```
+
+## A replica in four steps
+
+**1. On the primary**: a role for it, and permission to connect.
+
+```sql
+CREATE ROLE replicator LOGIN REPLICATION PASSWORD 'a-long-random-one';
+```
+
+```text
+# pg_hba.conf
+hostssl  replication  replicator  10.0.1.12/32  scram-sha-256
+```
+
+**2. On the new server**: copy the running primary.
+
+```bash
+pg_basebackup -h 10.0.1.11 -U replicator -D /var/lib/postgresql/19/main \
+  --write-recovery-conf --wal-method=stream \
+  --create-slot --slot=replica1 --checkpoint=fast --progress
+```
+
+`--write-recovery-conf` writes the primary's address into `postgresql.auto.conf`, and creates an empty file `standby.signal`. That file is all that makes a server a replica.
+
+**3. Start it.** That's really all.
+
+**4. Look from the primary:**
+
+```text
+SELECT state, sync_state, sent_lsn, replay_lsn, replay_lag FROM pg_stat_replication;
+
+   state   | sync_state |  sent_lsn  | replay_lsn |   replay_lag
+-----------+------------+------------+------------+-----------------
+ streaming | async      | 0/03000000 | 0/03000000 | 00:00:00.000036
+```
+
+Both numbers are equal, so it's up to date. On the replica, writing is refused:
+
+```text
+ERROR:  cannot execute INSERT in a read-only transaction
+```
+
+The **slot** makes the primary keep the log until the replica has read it. Good, and dangerous: a replica that's gone for ever fills the primary's disk. Set `max_slot_wal_keep_size = '50GB'`.
+
+## Read what you just wrote
+
+A user changes his name, and the next page reads from a replica that's 200 ms behind. The old name appears, and he changes it again. Version 19 has an answer. After writing, ask the primary for its position, and let the replica wait for it:
+
+```text
+-- on the primary, after the commit
+SELECT pg_current_wal_insert_lsn();            -- 0/03014AB8
+
+-- on the replica, before reading
+WAIT FOR LSN '0/03014AB8' WITH (TIMEOUT '1s');
+ status
+---------
+ success
+```
+
+Before 19, or if you prefer it simple: send a user's reads to the primary for a few seconds after he writes.
+
+## Synchronous or not
+
+```sql
+ALTER SYSTEM SET synchronous_standby_names = 'ANY 1 (replica1, replica2)';
+```
+
+Now a commit waits until at least one of the two has the log on disk.
+
+| `synchronous_commit` | A commit waits for | If the primary burns |
+|---|---|---|
+| `off` | Nothing | Last fraction of a second lost, even without a fire |
+| `local` | Its own disk | What hadn't been sent is lost |
+| `on` | The replica's disk too | Nothing is lost |
+| `remote_apply` | Until it's visible on the replica | Nothing, and reads there are current |
+
+Two warnings. With only **one** synchronous replica, its failure stops all writing. So have two and wait for `ANY 1`. And every commit now takes a trip over the network, 1 ms in the same city and 50 ms across a continent.
+
+## When the primary dies
+
+```text
+$ psql -h replica -c "SELECT pg_promote()"
+ pg_promote
+------------
+ t
+```
+
+In my small test it took 28 ms until the first row was written on the new primary. Real failovers take 10 to 60 seconds, and nearly all of that is **deciding**: is it dead, or only slow?
+
+That decision is where it gets dangerous. If you promote a replica while the old primary is still alive somewhere, both accept orders. That's **split brain**, and there's no tool that merges two histories.
+
+PostgreSQL has no built-in judge. People use:
+
+| | How |
+|---|---|
+| **Patroni** | An agent on each server, and etcd as a neutral referee. Only whoever holds the key in etcd may be primary. An old primary without the key shuts itself down |
+| **pg_auto_failover** | One monitor that watches two or more servers |
+| **CloudNativePG** | The same task inside Kubernetes |
+| **Managed services** | RDS, Cloud SQL and Azure do it for you |
+
+How does the app find the new primary? By a virtual address, by HAProxy asking Patroni, or by listing both servers:
+
+```text
+postgresql://shop@db1,db2/shop?target_session_attrs=read-write
+```
+
+The old primary can't simply come back, since it may contain changes that nobody else has. `pg_rewind` turns it into a replica of the new one, or you copy it anew.
+
+## Logical replication
+
+Streaming copies **everything**, and both sides must have the same major version. Logical replication decodes the log into "in table orders, row 7 was changed", and sends only the tables you want:
+
+```sql
+-- where the data is
+CREATE PUBLICATION shop_pub FOR TABLE orders, customers;
+
+-- where it should go: an ordinary, writable server with the same tables
+CREATE SUBSCRIPTION shop_sub
+  CONNECTION 'host=10.0.1.11 dbname=shop user=replicator'
+  PUBLICATION shop_pub;
+```
+
+| | Streaming | Logical |
+|---|---|---|
+| Copies | The whole cluster | Chosen tables, also only some rows or columns |
+| Other side | Read only | Writable |
+| Versions | Same major version | May differ |
+| Changes to the structure | Included | **Not** included. Run them on both sides |
+| Good for | Failover, reading | Upgrades with little downtime, feeding other systems |
+
+Since version 19, sequences can be copied as well, and you no longer need to set `wal_level = logical` by hand. It's switched on when the first logical slot appears.
+
+**Two primaries?** PostgreSQL has no built-in multi-primary cluster. Two servers can replicate logically into each other, with `origin = none` to avoid circles, and versions 18 and 19 got better at **reporting** conflicts. Solving them stays your job. If you think you need it, first read about [distributed databases](/learn/system-design/distributed-databases).
+
+## Growing
+
+In this order, and most stop after the third:
+
+1. **Up**: a bigger machine. Simple, and today that means over 100 cores and several terabytes of memory.
+2. **Pooling and better queries**.
+3. **Read replicas**, if you read much more than you write. They don't help with writing: each replica repeats all of it.
+4. **Partitions**, for very large tables with [old data](/learn/databases/partitioning).
+5. **Split by topic**: invoices into a database of their own.
+6. **Sharding**: customers 1 to a million here, the rest there. With Citus as an extension, or in your app. See [sharding](/learn/system-design/sharding).
+
+<Note kind="trap" title="Common mistake: the replica is our backup">
+`DROP TABLE orders` arrives at the replica within a millisecond. Replication protects from broken machines, not from people. You need [backups](/learn/databases/postgresql-backup) as well.
+</Note>
+
+## Interview questions
+
+<Check q="A long report on a replica fails with 'canceling statement due to conflict with recovery'. What's that?">
+The primary has cleaned up old row versions that the report still needs, and the replica must repeat that. After `max_standby_streaming_delay`, 30 seconds by default, it cancels the report. Raise the limit for a reporting replica, or use `hot_standby_feedback`, which makes the primary keep the rows and grow.
+</Check>
+<Check q="How do you upgrade from 15 to 19 with a minute of downtime?">
+Create a server with 19, copy the structure, replicate the data logically until it's in step. Then stop writing, copy the sequences, switch the app over. Since version 17, `pg_createsubscriber` turns a streaming replica into a logical one, which saves the first copy.
+</Check>
+<Check q="Why three etcd nodes and not two?">
+A decision needs a majority. With two, the loss of one leaves no majority. With three, one may fail.
+</Check>
+
+## Try it yourself
+
+1. Build the replica on your laptop with two ports. Stop the primary with `pg_ctl stop -m immediate` and promote.
+2. Your primary is in Mumbai. Where do you put the synchronous one, where the asynchronous one, and why?

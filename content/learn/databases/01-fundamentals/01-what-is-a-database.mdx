@@ -1,0 +1,105 @@
+---
+title: What a database is
+summary: Why a spreadsheet stops being enough, and what the words database, DBMS, server and schema really mean.
+level: Beginner
+goals: ["Say what a database does that a file doesn't", "Tell apart database, DBMS, RDBMS and server", "Name the parts of a database system"]
+icon: db
+takeaways: ["A database is organised data. The program that looks after it is the database management system, or DBMS.", "You pay for a DBMS because of what goes wrong without one: two people at once, crashes, wrong values, slow searches.", "Relational means tables with rules between them. That's an RDBMS."]
+related: [tables-and-keys, first-database, system-design/inside-a-database]
+sources: [["PostgreSQL: Architectural fundamentals", "https://www.postgresql.org/docs/current/tutorial-arch.html"], ["PostgreSQL: Schemas", "https://www.postgresql.org/docs/current/ddl-schemas.html"], ["MySQL: What is MySQL?", "https://dev.mysql.com/doc/refman/9.7/en/what-is-mysql.html"], ["SQLite: Appropriate uses", "https://www.sqlite.org/whentouse.html"]]
+---
+Nisha runs a small shop. Her orders are in a spreadsheet. It works well for a year. Then, in one week:
+
+- Arjun and Divya have the file open at the same time. Whoever saves last wins, and Arjun's twelve orders are gone.
+- Someone types "Bangalore", someone else "Bengaluru". The report by city is wrong.
+- The laptop crashes in the middle of saving. The file won't open.
+- With 80,000 rows, searching takes several seconds.
+- The new driver needs the addresses. He gets the whole file, salaries included.
+
+None of these is about **storing** data. A file can store data. They're about everything around it, and that's what a database takes over.
+
+<Note title="Think of it like this">
+A spreadsheet is a shelf where everyone puts things and takes things. A database is a warehouse with a counter. You never walk in yourself. You ask at the counter, and the people behind it know where everything is, write down each movement, serve many customers at once, and refuse a parcel without a label.
+</Note>
+
+## The words
+
+People say "database" for four different things. It helps to keep them apart.
+
+| Word | What it is | In the shop |
+|---|---|---|
+| **Database** | The organised data itself | Everything about Nisha's shop |
+| **DBMS** | The program that manages it: PostgreSQL, MongoDB, Redis | The warehouse staff |
+| **RDBMS** | A DBMS for **tables** that refer to each other: PostgreSQL, MySQL, Oracle | Staff with a strict filing system |
+| **Database server** | The computer, or the running program, that answers requests | The building |
+| **Instance** | One running copy of the program, with its memory and its files | One warehouse. You may have several |
+| **Schema** | The plan: which tables, which columns, which rules. In some databases also a folder for tables | The floor plan and the labels |
+| **Client** | Whatever sends requests: your app, a tool, a phone | Whoever stands at the counter |
+
+Every RDBMS is a DBMS. Not every DBMS is relational: MongoDB keeps documents, Redis keeps keys with values, Neo4j keeps a network. [Kinds of databases](/learn/databases/kinds-of-databases) sorts them out.
+
+And not every DBMS is a server. SQLite is a small library **inside** your app, and its database is a single file. There's one in your phone for nearly every app.
+
+## What you get
+
+| The spreadsheet problem | What a DBMS does |
+|---|---|
+| Two people save at once | [Transactions and locks](/learn/databases/acid-and-base): each works as if alone |
+| "Bangalore" and "Bengaluru" | [Constraints](/learn/databases/tables-and-keys): it refuses values that break your rules |
+| A crash while saving | A [log](/learn/databases/write-ahead-log), so that a confirmed change is never lost |
+| Slow searching | [Indexes](/learn/databases/b-trees), and a planner that picks the quickest way |
+| Everyone sees everything | Users and permissions for each table |
+| "How many blankets did we sell in October?" | A language for questions. Usually [SQL](/learn/databases/first-database) |
+
+## What happens when you ask
+
+```mermaid Your app never touches the files. Everything goes through the DBMS.
+flowchart TD
+  A[Your app] -->|SQL over the network| C[Connection and login]
+  C --> P[Parser and planner]
+  P --> E[Executor]
+  E --> M[Pages in memory]
+  M --> F[(Files on disk)]
+  E --> L[(Log)]
+  class P look
+```
+
+You say **what** you want: "the orders of customer 7". You don't say how: open this file, jump to that place. The planner decides that, and it may decide differently next month when the data has grown. This split between *what* and *how* is the best idea in the history of databases. It came from Edgar Codd at IBM in 1970, and it's the reason why an SQL question from 1990 still runs today, much faster.
+
+## Structure on three levels
+
+- **What users see.** The driver sees names and addresses. The accountant sees amounts. These are often [views](/learn/databases/postgresql-objects).
+- **The logical level.** Tables, columns, and how they belong together. That's what you design.
+- **The physical level.** Files, pages of 8 or 16 KB, indexes. That's what the database looks after.
+
+You can change a lower level without telling the upper ones. Add an index, and no query needs to be rewritten. It's called data independence.
+
+## When a file is fine
+
+A database isn't always the answer. Settings of a program, a log that you only append to, a table of 200 rows that one person edits: use a file.
+
+<Trade gain={["Many people at once, without lost work", "Rules that hold for every program", "Answers in milliseconds, also with millions of rows", "Recovery after a crash"]} cost={["Something to install, update, back up and watch", "You must think about the structure first", "A language to learn"]} />
+
+<Note kind="trap" title="Common mistake: the rules live only in the app">
+"The app checks that the price isn't negative." Then someone imports a file, a second app appears, an admin runs a quick fix by hand. All of them go around your check. Put the rules that must always hold into the database. It's the one place nobody can go around.
+</Note>
+
+## Interview questions
+
+<Check q="What's the difference between a database and a DBMS?">
+The database is the data and its structure. The DBMS is the software that stores, protects and answers questions about it. PostgreSQL is a DBMS, "the shop's orders" is a database, and one PostgreSQL server can hold many.
+</Check>
+<Check q="And between a DBMS and an RDBMS?">
+An RDBMS keeps data in tables, links them with keys, and enforces the rules. A DBMS is the general word, and includes document, key-value and graph databases.
+</Check>
+<Check q="Is SQL a database?">
+No. It's a language for asking relational databases. MySQL and SQL Server are products that understand it, each with an accent of its own.
+</Check>
+<Check q="Why not just use files with a lock?">
+You'd have to build recovery after a crash, searching, permissions, and locks that are finer than "the whole file". At the end you'd have written a DBMS.
+</Check>
+
+## Try it yourself
+
+1. Write down three things in your life that are stored in a database. For each: what would happen if two people changed it at once?
+2. Take a spreadsheet you use. Which rules exist only in your head?

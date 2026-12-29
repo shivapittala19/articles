@@ -1,0 +1,164 @@
+---
+title: "Inside SQLite: files, locks and speed"
+summary: Pages and trees in one file, the two kinds of journal, why it says "database is locked", and how the same inserts become 600 times faster.
+level: Advanced
+needs: [sqlite-use, write-ahead-log]
+goals: ["Explain rollback journal and WAL", "Avoid SQLITE_BUSY", "Load data quickly and read a query plan"]
+icon: fn
+tested: ["SQLite 3.55"]
+takeaways: ["`PRAGMA journal_mode = WAL` lets readers and a writer work at once.", "One transaction around many inserts is the biggest speed-up there is.", "`BEGIN IMMEDIATE` for anything that will write, and a `busy_timeout`."]
+related: [sqlite, sqlite-production, write-ahead-log, b-trees]
+sources: [["SQLite: Database file format", "https://www.sqlite.org/fileformat2.html"], ["SQLite: Write-ahead logging", "https://www.sqlite.org/wal.html"], ["SQLite: Atomic commit", "https://www.sqlite.org/atomiccommit.html"], ["SQLite: The query planner", "https://www.sqlite.org/optoverview.html"], ["SQLite: Transactions", "https://www.sqlite.org/lang_transaction.html"]]
+---
+## One file, many trees
+
+The file consists of pages, 4 KB each. A table is a [B+ tree](/learn/databases/b-trees) sorted by `rowid`, with the rows in its leaves. An index is another tree. Page 1 starts with the text `SQLite format 3` and contains the list of all tables:
+
+```sql sqlite
+CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL, status TEXT NOT NULL, total INTEGER NOT NULL) STRICT;
+INSERT INTO orders SELECT value, (value * 7919) % 20000, iif(value % 50 = 0, 'open', 'done'), value % 900 FROM generate_series(1, 200000);
+CREATE INDEX orders_customer ON orders (customer_id);
+SELECT type, name, rootpage FROM sqlite_schema;
+SELECT name, sum(pgsize) / 1024 AS kb, count(*) AS pages FROM dbstat GROUP BY name ORDER BY kb DESC;
+```
+```text out
+╭───────┬─────────────────┬──────────╮
+│ type  │      name       │ rootpage │
+╞═══════╪═════════════════╪══════════╡
+│ table │ orders          │        2 │
+│ index │ orders_customer │      926 │
+╰───────┴─────────────────┴──────────╯
+╭─────────────────┬──────┬───────╮
+│      name       │  kb  │ pages │
+╞═════════════════╪══════╪═══════╡
+│ orders          │ 3696 │   924 │
+│ orders_customer │ 2128 │   532 │
+│ sqlite_schema   │    4 │     1 │
+╰─────────────────┴──────┴───────╯
+```
+
+## Safe without a server
+
+What happens if the power fails in the middle of a commit? Two methods:
+
+| | Rollback journal, the default | WAL |
+|---|---|---|
+| Before a change | The **old** page is copied to `x.db-journal` | Nothing |
+| The change | Goes into the database file | The **new** page goes to `x.db-wal` |
+| After a crash | The old pages are copied back | Unfinished entries are ignored |
+| Readers and a writer together | No | **Yes** |
+| Files | One | Three: `.db`, `-wal`, `-shm` |
+
+```sql
+PRAGMA journal_mode = WAL;       -- once per database, it's remembered
+PRAGMA synchronous = NORMAL;     -- once per connection
+```
+
+With WAL and `synchronous = NORMAL`, a power failure can cost the last commits, but never damages the file. With `FULL`, the default, nothing is lost, and each commit waits for the disk.
+
+Now and then the WAL is copied into the main file, a checkpoint. That happens automatically after 1,000 pages. A reader that never finishes prevents it, and the WAL grows and grows.
+
+## "database is locked"
+
+Only **one** connection writes at a time. A second one gets `SQLITE_BUSY` at once. Two lines avoid nearly all of it:
+
+```sql
+PRAGMA busy_timeout = 5000;      -- wait up to 5 seconds instead of failing
+BEGIN IMMEDIATE;                 -- "I'm going to write", said at the beginning
+```
+
+Why the second? A plain `BEGIN` starts as a reader. If it wants to write later, and someone else has written meanwhile, it can't be upgraded, since its view is outdated. It fails **at once**, and no timeout helps. I tried both:
+
+```python
+import os, sqlite3, tempfile
+
+path = os.path.join(tempfile.mkdtemp(), "t.db")
+def connect():
+    c = sqlite3.connect(path, isolation_level=None, timeout=0.2)
+    c.execute("PRAGMA journal_mode = WAL")
+    return c
+
+a, b = connect(), connect()
+a.execute("CREATE TABLE stock (n INTEGER)")
+a.execute("INSERT INTO stock VALUES (10)")
+
+def two_sellers(begin):
+    a.execute(begin)
+    a.execute("SELECT n FROM stock").fetchone()
+    try:
+        b.execute("UPDATE stock SET n = n - 1")      # somebody else sells one meanwhile
+    except sqlite3.OperationalError:
+        pass                                         # had to wait, and gave up here
+    try:
+        a.execute("UPDATE stock SET n = n - 1")
+        a.execute("COMMIT")
+        return "worked"
+    except sqlite3.OperationalError as e:
+        a.execute("ROLLBACK")
+        return str(e)
+
+print(two_sellers("BEGIN"))               # database is locked
+print(two_sellers("BEGIN IMMEDIATE"))     # worked
+```
+
+Isolation is **serializable**, always. That's easy with one writer.
+
+## Speed
+
+Inserting 20,000 rows into a file on my machine:
+
+| | Time |
+|---|---|
+| Rollback journal, one commit for each row | **9.7 s** |
+| WAL with `synchronous = NORMAL`, one commit for each | 0.13 s |
+| Rollback journal, one transaction around all | 0.016 s |
+| WAL, one transaction around all | **0.015 s** |
+
+Each commit waits for the disk. So put a transaction around everything that belongs together. Prepared statements and WAL help too, but this comes first.
+
+**Plans.** `SCAN` reads everything, `SEARCH` uses an index:
+
+```sql sqlite
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 77 AND status = 'open';
+CREATE INDEX orders_open ON orders (customer_id) WHERE status = 'open';
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE customer_id = 77 AND status = 'open';
+EXPLAIN QUERY PLAN SELECT status, count(*) FROM orders GROUP BY status;
+```
+```text out
+QUERY PLAN
+`--SEARCH orders USING INDEX orders_customer (customer_id=?)
+QUERY PLAN
+`--SEARCH orders USING INDEX orders_open (customer_id=?)
+QUERY PLAN
+|--SCAN orders
+`--USE TEMP B-TREE FOR GROUP BY
+```
+
+`USE TEMP B-TREE` means that it must sort. Joins are always nested loops, sometimes with an index that's built for the moment (`AUTOMATIC INDEX`). If you see that one often, create it yourself.
+
+```sql
+PRAGMA optimize;                 -- renews statistics where useful. Run it when closing, or daily
+PRAGMA cache_size = -64000;      -- 64 MB of cache for this connection
+PRAGMA mmap_size = 268435456;    -- read through memory mapping
+PRAGMA temp_store = MEMORY;
+```
+
+**Space.** Deleted rows leave free pages that are used again. `VACUUM` rebuilds the file, and needs the same amount of space again for a moment.
+
+<Note kind="trap" title="Common mistake: a transaction that waits for the network">
+`BEGIN IMMEDIATE`, change a row, ask a web service, `COMMIT`. For two seconds, nobody in the whole application can write. With only one writer, everything between begin and commit must be short.
+</Note>
+
+## Interview questions
+
+<Check q="Why can't SQLite have two writers?">
+There's one lock for the whole file, not for rows. That keeps it simple and robust. Since writes take microseconds, it's rarely the limit. An experimental branch, `BEGIN CONCURRENT`, relaxes it.
+</Check>
+<Check q="Why does the database still have x.db-wal after my program ended?">
+The last connection normally copies the WAL into the file and deletes it. If the program crashed, it stays, and it contains **committed data**. Never delete it, and never copy the `.db` alone.
+</Check>
+
+## Try it yourself
+
+1. Measure the four lines of the table on your own machine.
+2. In the Python example, set `timeout` to 5 and use `BEGIN`. Does waiting help?

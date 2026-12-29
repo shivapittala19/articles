@@ -7,7 +7,9 @@ const words = (s = "") => s.replace(/<[^>]+>|```[\s\S]*?```/g, " ").split(/\s+/)
 export const minutes = (e: { body?: string }) => Math.max(2, Math.round(words(e.body) / 200) + 2);
 
 export type Lesson = { entry: CollectionEntry<"learn">; slug: string; url: string; part: string; title: string; summary: string; minutes: number };
-export type Track = { id: string; url: string; title: string; summary: string; parts: { id: string; title: string; summary: string; lessons: Lesson[] }[]; lessons: Lesson[] };
+export type Part = { id: string; title: string; summary: string; icon?: string; see: string[]; lessons: Lesson[] };
+export type Group = { title: string; summary: string; parts: Part[] };
+export type Track = { id: string; url: string; title: string; summary: string; parts: Part[]; groups: Group[]; lessons: Lesson[] };
 
 /** Tracks and lessons in reading order. The numbers in file names set the order and stay out of the URL. */
 export const getTracks = once(async (): Promise<Track[]> => {
@@ -24,13 +26,26 @@ export const getTracks = once(async (): Promise<Track[]> => {
           return { entry, slug, part, url: `/learn/${m.id}/${slug}`, title: entry.data.title, summary: entry.data.summary, minutes: minutes(entry) };
         });
       const ids = [...new Set(lessons.map((l) => l.part))];
+      const parts: Part[] = ids.map((id) => ({ id, title: m.data.parts[id]?.title ?? id.replace(/^\d+-/, "").replace(/-/g, " "), summary: m.data.parts[id]?.summary ?? "", icon: m.data.parts[id]?.icon, see: m.data.parts[id]?.see ?? [], lessons: lessons.filter((l) => l.part === id) }));
+      const groups = m.data.groups.map((g) => ({ ...g, parts: parts.filter((p) => g.parts.includes(p.id)) })).filter((g) => g.parts.length);
       return {
         id: m.id, url: `/learn/${m.id}`, title: m.data.title, summary: m.data.summary, lessons,
-        parts: ids.map((id) => ({ id, title: m.data.parts[id]?.title ?? id.replace(/^\d+-/, "").replace(/-/g, " "), summary: m.data.parts[id]?.summary ?? "", lessons: lessons.filter((l) => l.part === id) })),
+        parts, groups,
       };
     })
     .filter((t) => t.lessons.length); // A track appears as soon as it has one lesson.
 });
+
+/** Finds lessons by "slug" or "another-track/slug". A wrong name stops the build. */
+export async function findLessons(names: string[], from: string, where: string) {
+  const tracks = await getTracks();
+  return names.map((n) => {
+    const [t, slug] = n.includes("/") ? n.split("/") : [from, n];
+    const found = tracks.find((x) => x.id === t)?.lessons.find((l) => l.slug === slug);
+    if (!found) throw new Error(`${where} points to "${n}", which doesn't exist.`);
+    return found;
+  });
+}
 
 type Dated = "blog" | "problems";
 const load = (c: Dated) => async () => (await getCollection(c, live)).sort((a, b) => +b.data.date - +a.data.date);
