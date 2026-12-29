@@ -1,0 +1,14 @@
+---
+/** One moment of an animation, standing still, with what it says and the way to the lesson. For cheatsheets. */
+import { shoot } from "@/viz/server.ts";
+import { draw, rich } from "@/viz/draw.ts";
+import { getTracks } from "@/content";
+interface Props { viz: string; step?: number; args?: string[]; say?: string }
+const { viz: name, step = 0, args, say } = Astro.props;
+const { viz, frames } = shoot(name, args), f = frames.at(step >= frames.length ? -1 : step)!;
+const lesson = (await getTracks()).flatMap((t) => t.lessons).find((l) => l.entry.body?.includes(`<Viz name="${name}"`));
+---
+<figure class="shot" data-pagefind-ignore>
+  <div class="v-stage" role="img" aria-label={viz.title} set:html={draw(f.scene)} />
+  <figcaption><span set:html={rich(say ?? f.say)} />{lesson && <> <a href={lesson.url}>Watch it move</a></>}</figcaption>
+</figure>

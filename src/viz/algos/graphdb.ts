@@ -164,7 +164,7 @@ export const ascii: Viz = {
   code: "",
   run() {
     const { frames, shot } = film(), n: N[] = [["c", "Asha", 50, 45], ["o", "Order", 290, 45]];
-    const s = (t: string[], hot: number[], g: [N[], E[], T?, T?]) => [row(t, { label: "what you type", tones: tint({}, hot, "look") }), net(90, ...g)];
+    const s = (t: string[], hot: number[], g: [N[], E[], T?, T?]) => [chips(t, { label: "what you type", tones: tint({}, hot, "look") }), net(90, ...g)];
     shot("Round brackets are a **circle**, so a node.", undefined, s(["( )"], [0], [[["c", " ", 50, 45]], [], { c: "look" }]));
     shot("After a colon comes the **label**: what kind of thing. `(:Customer)`", undefined, s(["(", ":Customer", ")"], [1], [[["c", "Customer", 60, 45]], [], { c: "look" }]));
     shot("In curly brackets are **properties**. `(:Customer {name: 'Asha'})`", undefined, s(["(", ":Customer", "{name: 'Asha'}", ")"], [2], [[n[0]], [], { c: "look" }]));

@@ -1,0 +1,241 @@
+---
+title: "SQL"
+summary: "Queries, joins, grouping, windows and changes, in the form that works nearly everywhere."
+updated: 2026-12-30
+group: databases
+order: 1
+icon: array
+tone: extra
+docs: ["PostgreSQL manual: SQL", "https://www.postgresql.org/docs/current/sql.html"]
+course: ["Learn it from the first table", "/learn/databases/first-database"]
+---
+## Read | array range
+
+### The order of things | wide layers
+
+<Shot viz="tables/clauses" step={3} />
+
+| Written | Carried out | Does |
+|---|---|---|
+| 5 | 1 | `FROM`, `JOIN`: which rows |
+| – | 2 | `WHERE`: throw out rows |
+| – | 3 | `GROUP BY`: make piles |
+| – | 4 | `HAVING`: throw out piles |
+| 1 | 5 | `SELECT`: compute columns |
+| – | 6 | `ORDER BY`, then `LIMIT` |
+
+### Select | array
+
+```sql
+SELECT name, price * 1.18 AS total
+FROM products
+WHERE price < 500 AND category = 'home'
+ORDER BY price DESC, name
+LIMIT 10;
+```
+```sql
+SELECT DISTINCT city FROM customers;
+```
+
+### Conditions | gate
+
+| | |
+|---|---|
+| `price BETWEEN 10 AND 20` | Both ends included |
+| `city IN ('Pune', 'Goa')` | One of these |
+| `name LIKE 'A%'` | Begins with A |
+| `email IS NULL` | Not `= NULL`! |
+| `NOT EXISTS (SELECT …)` | None there. Safe with NULL |
+| `COALESCE(city, 'unknown')` | The first that isn't NULL |
+
+### If, then | split
+
+```sql
+SELECT name,
+  CASE WHEN price < 200 THEN 'cheap'
+       WHEN price < 1000 THEN 'normal'
+       ELSE 'dear' END AS level
+FROM products;
+```
+
+## Join | chain extra
+
+### The kinds | wide chain
+
+<Shot viz="engine/join" step={6} args={["hash join"]} say="A **hash join**: put the smaller side into a table in memory, then look up each row of the other side. For few rows, the database uses a nested loop with an index instead." />
+
+| | You get |
+|---|---|
+| `JOIN` | Only pairs that fit |
+| `LEFT JOIN` | All of the left, NULL where nothing fits |
+| `FULL JOIN` | All of both sides (not in MySQL) |
+| `CROSS JOIN` | Everything with everything |
+
+### Join and count | chart
+
+```sql
+SELECT c.name, count(o.id) AS orders
+FROM customers c
+LEFT JOIN orders o ON o.customer_id = c.id
+GROUP BY c.id, c.name;
+```
+
+`count(o.id)` gives 0 for those without orders. `count(*)` would give 1.
+
+### Who has none? | user
+
+```sql
+SELECT c.name FROM customers c
+WHERE NOT EXISTS (
+  SELECT 1 FROM orders o
+  WHERE o.customer_id = c.id);
+```
+
+### Condition in the wrong place | bell
+
+```sql
+-- keeps customers without paid orders
+LEFT JOIN orders o
+  ON o.customer_id = c.id
+ AND o.status = 'paid'
+```
+
+The same condition in `WHERE` turns the `LEFT JOIN` into a normal one.
+
+## Group and compute | chart look
+
+### Aggregates | chart
+
+| | |
+|---|---|
+| `count(*)` | Rows |
+| `count(DISTINCT city)` | Different values |
+| `sum`, `avg`, `min`, `max` | NULLs are left out |
+| `sum(x) FILTER (WHERE …)` | Only some rows (PostgreSQL, SQLite) |
+
+### Group and filter | gate
+
+```sql
+SELECT category, avg(price)
+FROM products
+GROUP BY category
+HAVING count(*) > 1;
+```
+
+### The best 3 of each group | star
+
+```sql
+SELECT * FROM (
+  SELECT *, row_number() OVER (
+    PARTITION BY category
+    ORDER BY price DESC) AS n
+  FROM products) t
+WHERE n <= 3;
+```
+
+### Window functions | wide wave
+
+<Shot viz="tables/windowed" step={3} say="`GROUP BY` melts rows into one. A window function keeps every row and **adds a column**, here the total up to that month." />
+
+| | |
+|---|---|
+| `sum(x) OVER (ORDER BY day)` | Running total |
+| `lag(x) OVER (ORDER BY day)` | The value before |
+| `row_number() OVER (PARTITION BY city ORDER BY price DESC)` | 1, 2, 3 in each city |
+| `rank()`, `dense_rank()` | Equal values get the same place |
+| `avg(x) OVER (ORDER BY day ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)` | Average of seven days |
+
+## Build it up | layers done
+
+### CTE | layers
+
+```sql
+WITH big AS (
+  SELECT customer_id, sum(total) AS spent
+  FROM invoices GROUP BY customer_id
+)
+SELECT * FROM big WHERE spent > 1000;
+```
+
+### A tree | tree
+
+```sql
+WITH RECURSIVE team AS (
+  SELECT id, name FROM employees
+  WHERE manager_id IS NULL
+  UNION ALL
+  SELECT e.id, e.name
+  FROM employees e JOIN team t
+    ON e.manager_id = t.id
+)
+SELECT * FROM team;
+```
+
+### Under each other | array
+
+| | |
+|---|---|
+| `UNION` | Together, without repeats |
+| `UNION ALL` | Together, and quicker |
+| `INTERSECT` | In both |
+| `EXCEPT` | In the first only |
+
+### Pages | book
+
+```sql
+-- quick on every page
+SELECT * FROM products
+WHERE id > 120      -- last id seen
+ORDER BY id LIMIT 20;
+```
+
+`OFFSET 100000` reads and throws away 100,000 rows.
+
+## Change | flag clash
+
+### Add, change, remove | flag
+
+```sql
+INSERT INTO products (id, name, price)
+VALUES (8, 'Cup', 120), (9, 'Bowl', 260);
+```
+```sql
+UPDATE products SET price = price * 1.05
+WHERE category = 'home';
+```
+```sql
+DELETE FROM products WHERE id = 9;
+```
+
+Run it as a `SELECT` first. Without `WHERE`, it hits **every** row.
+
+### Tables | sheet
+
+```sql
+CREATE TABLE orders (
+  id          integer PRIMARY KEY,
+  customer_id integer NOT NULL
+              REFERENCES customers (id),
+  status      varchar(10) NOT NULL
+              CHECK (status IN ('open','paid')),
+  ordered_on  date NOT NULL
+);
+```
+```sql
+ALTER TABLE orders ADD COLUMN note text;
+```
+```sql
+CREATE INDEX orders_customer
+  ON orders (customer_id);
+```
+
+### All or nothing | shield
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance - 100
+WHERE id = 1;
+UPDATE accounts SET balance = balance + 100
+WHERE id = 2;
+COMMIT;   -- or ROLLBACK;
+```

@@ -1,14 +1,63 @@
 ---
 import { render } from "astro:content";
-import Reading from "@/layouts/Reading.astro";
+import Base from "@/layouts/Base.astro";
+import Icon from "@/components/Icon.astro";
+import Pic from "@/components/Pic.astro";
 import { components } from "@/components/mdx";
-import { day, getSheets } from "@/content";
+import { day, getSheetGroups } from "@/content";
 import { site } from "@/site";
-export const getStaticPaths = async () => (await getSheets()).map((sheet) => ({ params: { id: sheet.id }, props: { sheet } }));
-const { sheet } = Astro.props;
-const { Content, headings } = await render(sheet);
+export const getStaticPaths = async () => (await getSheetGroups()).flatMap((group) => group.sheets.map((sheet) => ({ params: { id: sheet.id }, props: { sheet, group } })));
+const { sheet, group } = Astro.props, { title, summary, code, icon, docs, course, updated } = sheet.data;
+const { Content } = await render(sheet);
+const tone = sheet.data.tone ?? group.tone;
+const parts = [...(sheet.body ?? "").replace(/^```[\s\S]*?^```/gm, "").matchAll(/^## (.+?)(?: \|.*)?$/gm)].map((m) => [m[1], m[1].toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "")]);
+const i = group.sheets.indexOf(sheet), near = [group.sheets[i - 1], group.sheets[i + 1]];
 ---
-<Reading title={sheet.data.title} summary={sheet.data.summary} headings={headings} crumbs={[{ href: "/cheatsheets", label: "Cheatsheets" }]} source={`${site.repo}/blob/main/${sheet.filePath}`}>
-  <Fragment slot="facts"><span>Updated {day(sheet.data.updated)}</span><button type="button" class="textual" onclick="print()">Print or save as PDF</button></Fragment>
-  <Content components={components} />
-</Reading>
+<Base title={`${title} cheatsheet`} description={summary} article>
+  <article class="sheet" data-pagefind-body>
+    <header class="s-head-box">
+      <Pic code={code} icon={icon} tone={tone} />
+      <div>
+        <p class="crumbs" data-pagefind-ignore><a href="/cheatsheets">Cheatsheets</a><span aria-hidden="true">/</span><a href={`/cheatsheets#${group.id}`}>{group.title}</a></p>
+        <h1>{title}</h1>
+        <p class="summary">{summary}</p>
+        <p class="s-links" data-pagefind-ignore>
+          {course && <a href={course[1]}><Icon name="play" size={15} />{course[0]}</a>}
+          {docs && <a href={docs[1]}><Icon name="out" size={16} />{docs[0]}</a>}
+          <button type="button" onclick="print()"><Icon name="list" size={16} />Print or save as PDF</button>
+        </p>
+      </div>
+    </header>
+    {parts.length > 2 && <nav class="s-jump" aria-label="Sections" data-pagefind-ignore>{parts.map(([t, id]) => <a href={`#${id}`}>{t}</a>)}</nav>}
+    <div class="s-body"><Content components={components} /></div>
+    <footer data-pagefind-ignore>
+      <p>{near.map((s) => s && <a href={`/cheatsheets/${s.id}`}><Pic code={s.data.code} icon={s.data.icon} tone={s.data.tone ?? group.tone} />{s.data.title}</a>)}</p>
+      <p class="fix">Updated {day(updated)}. <a href={`${site.repo}/blob/main/${sheet.filePath}`}>Suggest a correction on GitHub</a></p>
+    </footer>
+  </article>
+</Base>
+<script>
+  // Click a command to copy it.
+  const sheet = document.querySelector<HTMLElement>(".s-body")!;
+  const items = [...sheet.querySelectorAll<HTMLElement>("pre, td:first-child > code:only-child")];
+  for (const el of items) { el.tabIndex = 0; el.setAttribute("role", "button"); el.title = "Click to copy"; el.classList.add("copy"); }
+  const copy = async (el: HTMLElement) => {
+    if (getSelection()?.toString()) return; // someone is marking text by hand
+    try { await navigator.clipboard.writeText(el.innerText.trim()); } catch { return; }
+    el.classList.add("copied");
+    setTimeout(() => el.classList.remove("copied"), 1100);
+  };
+  sheet.addEventListener("click", (e) => { const el = (e.target as Element).closest<HTMLElement>(".copy"); if (el) copy(el); });
+  sheet.addEventListener("keydown", (e) => { const el = e.target as HTMLElement; if (e.key === "Enter" && el.matches(".copy")) copy(el); });
+  // The jump bar shows where you are.
+  const bar = document.querySelector<HTMLElement>(".s-jump"), links = [...(bar?.querySelectorAll<HTMLAnchorElement>("a") ?? [])], parts = [...document.querySelectorAll<HTMLElement>(".s-part")];
+  let now = "";
+  const mark = () => {
+    const here = (innerHeight + scrollY > document.documentElement.scrollHeight - 40 ? parts.at(-1) : parts.findLast((p) => p.getBoundingClientRect().top < 190))?.id ?? "";
+    if (here === now) return;
+    now = here;
+    for (const a of links) { const on = a.hash.slice(1) === here; a.toggleAttribute("aria-current", on); if (on) bar!.scrollTo({ left: a.offsetLeft - bar!.clientWidth / 2 + a.clientWidth / 2, behavior: "smooth" }); }
+  };
+  addEventListener("scroll", mark, { passive: true });
+  mark();
+</script>

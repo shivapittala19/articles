@@ -1,0 +1,135 @@
+---
+title: "Reliability and security"
+summary: "Survive failures, notice them early, keep strangers out, and get back to yesterday."
+updated: 2026-12-30
+group: system-design
+order: 6
+icon: shield
+tone: clash
+course: ["The lessons", "/learn/system-design#trust"]
+---
+## When a neighbour fails | shield clash
+
+### Four tools, in this order | flag
+
+| | |
+|---|---|
+| Time limit | On **every** call. Shorter than your caller's |
+| Retry | 2–3 times, longer pauses, with chance. Only if repeating is harmless |
+| Breaker | After many errors, don't ask for a while |
+| Bulkhead | One slow neighbour gets only part of the threads |
+
+### Retry apart from each other | wide wave
+
+<Shot viz="load/jitter" step={3} say="If all clients wait equally long, they come back **together** and knock the server down again. Add chance to the pause." />
+
+### Breaker | gate
+
+| | |
+|---|---|
+| Closed | All goes through, errors are counted |
+| Open | Fails at once, no waiting |
+| Half open | A few tries: is it back? |
+
+### Do less instead of nothing | layers
+
+Recommendations are down? Show bestsellers. Search is down? Show categories. Decide it **before** it happens.
+
+## Up or down | chart range
+
+### In a row, side by side | wide chart
+
+<Shot viz="design/nines" step={2} />
+
+| Available | Down in a month | In a year |
+|---|---|---|
+| 99% | 7.3 hours | 3.7 days |
+| 99.9% | 44 minutes | 8.8 hours |
+| 99.99% | 4.4 minutes | 53 minutes |
+
+### SLI, SLO, error budget | ruler
+
+| | |
+|---|---|
+| SLI | What you measure: share of quick, good answers |
+| SLO | What you aim for: 99.9% in 30 days |
+| Budget | What's left: 0.1%. Used up? Repair before new features |
+
+### What to watch | wave
+
+- **Latency** (p50, p95, p99), **traffic**, **errors**, **saturation**
+- Alarm on what users feel, not on every processor
+- Each alarm needs something to do
+
+### Logs, metrics, traces | brain
+
+| | |
+|---|---|
+| Metric | Something is wrong |
+| Trace | Where |
+| Log | Why. With a request id in every line |
+
+## Get it back | bucket done
+
+### Two numbers | ruler
+
+| | |
+|---|---|
+| RPO | How much may be lost? Decides how often you copy |
+| RTO | How long may it take? Decides how |
+
+### 3-2-1 | bucket
+
+3 copies, 2 kinds of storage, 1 somewhere else, and **restored** at least once a quarter.
+
+### Release without fear | flag
+
+| | |
+|---|---|
+| Rolling | One after the other |
+| Blue-green | Two complete sets, switch over |
+| Canary | 1% first, watch, then all |
+| Feature flag | Release and switching on are two things |
+
+## Keep strangers out | lock extra
+
+### Who are you, and what may you do? | wide key
+
+<Shot viz="design/token" step={3} args={["makes herself admin"]} />
+
+| | |
+|---|---|
+| Session | A number, looked up each time. Can be ended |
+| JWT | Signed, no lookup, can't be called back. Let it live for minutes |
+| OAuth 2.0 | An app may act for you, without your password |
+| OpenID Connect | …and also learns who you are |
+
+### Passwords | lock
+
+Argon2id or bcrypt, with a salt. Never encrypted, never SHA-256 alone. Allow long ones, check against leaked lists, offer passkeys.
+
+### The usual holes | bell
+
+| | Cure |
+|---|---|
+| Someone else's order by changing the number | Check the owner at **every** access |
+| SQL injection | Parameters |
+| Script in a comment (XSS) | Escape on output, `Content-Security-Policy` |
+| Request from another site (CSRF) | `SameSite` cookies, token |
+| Secrets in the code | A vault, and change them |
+| Server fetches any address (SSRF) | A list of what's allowed |
+
+### Headers | shield
+
+```text
+Strict-Transport-Security: max-age=31536000
+Content-Security-Policy: default-src 'self'
+X-Content-Type-Options: nosniff
+Set-Cookie: id=…; HttpOnly; Secure; SameSite=Lax
+```
+
+### Too many requests | wide gate
+
+<Shot viz="load/bucket" step={4} say="Every second one token drops in. A request takes one. No token: refused. Saved-up tokens allow a short burst." />
+
+A bucket of tokens: short bursts are fine, the average is limited. Answer `429` with `Retry-After`.

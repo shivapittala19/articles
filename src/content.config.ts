@@ -62,6 +62,7 @@ const tracks = defineCollection({
       icon: z.string().optional(),
       /** Two or three letters for a product, shown in place of the icon, such as Pg. */
       code: z.string().optional(),
+      tone: z.enum(["look", "range", "done", "extra", "clash"]).optional(),
       /** Lessons of other courses that belong to this part: another-track/slug. */
       see: z.array(z.string()).default([]),
     })).default({}),
@@ -82,7 +83,22 @@ const posts = (folder: string) =>
 
 const cheatsheets = defineCollection({
   loader: glob({ base: "./content/cheatsheets", pattern: "**/*.mdx" }),
-  schema: base.extend({ updated: z.coerce.date(), tags: z.array(z.string()).default([]) }),
+  schema: base.extend({
+    updated: z.coerce.date(),
+    /** Where it stands in the list. The groups are in src/content.ts. */
+    group: z.enum(["databases", "algorithms", "system-design", "cloud"]),
+    order: z.number().default(50),
+    /** The tile: letters for a product, or an icon from src/viz/draw.ts. */
+    code: z.string().optional(),
+    icon: z.string().default("sheet"),
+    /** A colour of its own. Without it, the sheet has the colour of its subject. */
+    tone: z.enum(["look", "range", "done", "extra", "clash"]).optional(),
+    /** The official manual, and the lessons that explain it all. */
+    docs: z.tuple([z.string(), z.url()]).optional(),
+    course: z.tuple([z.string(), z.string()]).optional(),
+    /** Set this if it's printed in the header menu under another name. */
+    short: z.string().optional(),
+  }),
 });
 
 export const collections = { learn, tracks, blog: posts("blog"), problems: posts("problems"), cheatsheets };

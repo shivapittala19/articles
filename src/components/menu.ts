@@ -8,9 +8,9 @@ let hits: Hit[] | undefined;
 export async function menuHits(): Promise<Hit[]> {
   if (hits) return hits;
   const doc = new DOMParser().parseFromString(await menuText(), "text/html");
-  return (hits = [...doc.querySelectorAll<HTMLAnchorElement>("[data-hit], .m-lessons li a, .m-more li a")].map((a) => {
+  return (hits = [...doc.querySelectorAll<HTMLAnchorElement>("[data-hit], .m-lessons li a")].map((a) => {
     const course = a.closest<HTMLElement>("[data-course]")!.dataset.name!, part = a.matches("li a") ? a.closest(".m-lessons")?.querySelector("p a")?.textContent : "";
-    return { title: a.dataset.hit ?? a.textContent!, url: a.getAttribute("href")!, where: a.matches(".m-more a") ? "Cheatsheet" : part ? `${course}, ${part}` : course };
+    return { title: a.dataset.hit ?? a.textContent!, url: a.getAttribute("href")!, where: part ? `${course}, ${part}` : course };
   }));
 }
 

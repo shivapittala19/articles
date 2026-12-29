@@ -1,0 +1,90 @@
+---
+title: "Which technique?"
+summary: "Clues in the question and in its limits that point to the right algorithm, and a calm way through a new problem."
+updated: 2026-12-30
+group: algorithms
+order: 3
+icon: brain
+tone: extra
+course: ["The lesson behind it", "/learn/dsa/which-technique"]
+---
+## The clue in the words | book extra
+
+### Arrays and texts | array
+
+| It says | Try |
+|---|---|
+| Sorted, find | [Binary search](/learn/dsa/binary-search) |
+| Sorted, two numbers | [Two pointers](/learn/dsa/two-pointers) |
+| Longest unbroken stretch | [Sliding window](/learn/dsa/sliding-window) |
+| Sums of many ranges | [Prefix sums](/learn/dsa/arrays) |
+| Seen before? Count | [Hash map](/learn/dsa/hashing) |
+| Next greater | [Monotonic stack](/learn/dsa/stacks) |
+
+### Best and most | star
+
+| It says | Try |
+|---|---|
+| The k largest | [Heap](/learn/dsa/heaps) |
+| Smallest largest | [Binary search on the answer](/learn/dsa/binary-search) |
+| How many ways | [Dynamic programming](/learn/dsa/dp-basics) |
+| All combinations | [Backtracking](/learn/dsa/backtracking) |
+| Overlapping times | [Sort, then greedy](/learn/dsa/greedy) |
+
+### Graphs | net
+
+| It says | Try |
+|---|---|
+| Fewest steps | [BFS](/learn/dsa/graph-traversal) |
+| Cheapest route | [Dijkstra](/learn/dsa/shortest-paths) |
+| Before, after | [Topological sort](/learn/dsa/topological-sort) |
+| Connected? | [Union-find](/learn/dsa/union-find) |
+| Connect all, cheaply | [Spanning tree](/learn/dsa/minimum-spanning-trees) |
+| Begins with | [Trie](/learn/dsa/tries) |
+
+## The clue in the limits | ruler look
+
+### How fast it grows | wide chart
+
+<Shot viz="foundations/growth" step={4} />
+
+| Largest n | You can afford | So think of |
+|---|---|---|
+| 20 | O(2ⁿ) | Backtracking, bitmask |
+| 500 | O(n³) | Interval DP |
+| 5,000 | O(n²) | 2D DP, every pair |
+| 200,000 | O(n log n) | Sort, heap, window, map |
+| 10⁹ | O(log n) | Binary search, a formula |
+
+## A new problem | flag done
+
+### Seven steps | flag
+
+1. Say it in your own words. Smallest, largest, empty, equal, negative?
+2. A small example by hand
+3. The slow way that surely works, and its cost
+4. Where's the **waste**?
+5. Match a technique
+6. Say the plan in three sentences
+7. Write it, and run the example through it on paper
+
+### The waste and its cure | bucket
+
+| The waste | The cure |
+|---|---|
+| Searching again and again | Map, set |
+| Adding the same range | Prefix sums |
+| Finding the smallest again | Heap |
+| The same smaller problem | DP |
+
+### Forgotten cases | bell
+
+- Empty, one element
+- All equal, already sorted, reversed
+- Negative numbers, zero
+- Too large for 32 bits
+- Cycle, or not connected
+
+### Find the waste | wide brain
+
+<Shot viz="design/waste" step={7} args={["", "with a memory"]} />

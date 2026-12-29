@@ -1,13 +1,22 @@
 ---
-title: DSA templates
-summary: Short, tested starting points for the patterns that come up most.
-updated: 2026-12-28
-tags: [dsa]
+title: "Algorithm templates"
+summary: "The dozen pieces of Python that solve most interview problems, each with a picture of how it moves."
+updated: 2026-12-30
+group: algorithms
+order: 2
+icon: path
+course: ["The full course", "/learn/dsa"]
 ---
-## Two pointers, from both ends
+## Arrays | array range
+
+### How two pointers move | wide array
+
+<Shot viz="pointers/pairSum" step={2} say="The sum is too small, so move the left one. Too large, so move the right one. One pass instead of all pairs." />
+
+### Two pointers, from both ends | array
 
 ```python
-def pair_sum(nums, target):               # nums must be sorted
+def pair_sum(nums, target):  # nums must be sorted
     l, r = 0, len(nums) - 1
     while l < r:
         s = nums[l] + nums[r]
@@ -19,16 +28,16 @@ def pair_sum(nums, target):               # nums must be sorted
             r -= 1
 ```
 
-[Lesson](/learn/dsa/two-pointers)
+[Read the lesson](/learn/dsa/two-pointers)
 
-## Sliding window
+### Sliding window | array
 
 ```python
-def longest(s, k):                        # at most k different letters
+def longest(s, k):  # at most k different letters
     count, left, best = {}, 0, 0
     for right, ch in enumerate(s):
         count[ch] = count.get(ch, 0) + 1
-        while len(count) > k:             # broken: shrink
+        while len(count) > k:  # broken: shrink
             count[s[left]] -= 1
             if not count[s[left]]:
                 del count[s[left]]
@@ -37,9 +46,9 @@ def longest(s, k):                        # at most k different letters
     return best
 ```
 
-For the **shortest** window, record the answer inside the while loop. [Lesson](/learn/dsa/sliding-window)
+For the **shortest** window, record the answer inside the while loop. [Read the lesson](/learn/dsa/sliding-window)
 
-## Binary search for a boundary
+### Binary search for a boundary | ruler
 
 ```python
 def first_true(lo, hi, ok):
@@ -52,9 +61,9 @@ def first_true(lo, hi, ok):
     return lo
 ```
 
-[Lesson](/learn/dsa/binary-search)
+[Read the lesson](/learn/dsa/binary-search)
 
-## Monotonic stack
+### Monotonic stack | sort
 
 ```python
 def next_greater(nums):
@@ -66,9 +75,11 @@ def next_greater(nums):
     return out
 ```
 
-[Lesson](/learn/dsa/stacks)
+[Read the lesson](/learn/dsa/stacks)
 
-## Backtracking
+## Try everything | tree look
+
+### Backtracking | tree
 
 ```python
 def subsets(nums):
@@ -76,16 +87,22 @@ def subsets(nums):
     def go(start):
         out.append(path[:])
         for i in range(start, len(nums)):
-            path.append(nums[i])          # choose
-            go(i + 1)                     # explore
-            path.pop()                    # undo
+            path.append(nums[i])  # choose
+            go(i + 1)  # explore
+            path.pop()  # undo
     go(0)
     return out
 ```
 
-[Lesson](/learn/dsa/backtracking)
+[Read the lesson](/learn/dsa/backtracking)
 
-## BFS
+## Graphs | net extra
+
+### How BFS spreads | wide net
+
+<Shot viz="graphs/bfs" step={3} say="BFS goes outwards in circles: first everyone one step away, then two. The queue holds whose turn it is." />
+
+### BFS | wave
 
 ```python
 from collections import deque
@@ -101,12 +118,12 @@ def bfs(graph, start):
     return dist
 ```
 
-[Lesson](/learn/dsa/graph-traversal)
+[Read the lesson](/learn/dsa/graph-traversal)
 
-## Topological sort
+### Topological sort | path
 
 ```python
-def topo(n, edges):                       # a comes before b
+def topo(n, edges):  # a comes before b
     graph, need = [[] for _ in range(n)], [0] * n
     for a, b in edges:
         graph[a].append(b)
@@ -120,12 +137,12 @@ def topo(n, edges):                       # a comes before b
             need[v] -= 1
             if need[v] == 0:
                 queue.append(v)
-    return order if len(order) == n else []   # empty: there is a cycle
+    return order if len(order) == n else []  # empty: there is a cycle
 ```
 
-[Lesson](/learn/dsa/topological-sort)
+[Read the lesson](/learn/dsa/topological-sort)
 
-## Union-find
+### Union-find | chain
 
 ```python
 class DSU:
@@ -147,14 +164,14 @@ class DSU:
         return True
 ```
 
-[Lesson](/learn/dsa/union-find)
+[Read the lesson](/learn/dsa/union-find)
 
-## Dijkstra
+### Dijkstra | path
 
 ```python
 from heapq import heappop, heappush
 
-def dijkstra(graph, start):               # graph[u] = [(v, weight), ...]
+def dijkstra(graph, start):  # graph[u] = [(v, weight), ...]
     dist, heap = {start: 0}, [(0, start)]
     while heap:
         d, u = heappop(heap)
@@ -167,9 +184,11 @@ def dijkstra(graph, start):               # graph[u] = [(v, weight), ...]
     return dist
 ```
 
-[Lesson](/learn/dsa/shortest-paths)
+[Read the lesson](/learn/dsa/shortest-paths)
 
-## Knapsack in one row
+## Dynamic programming | layers done
+
+### Knapsack in one row | bucket
 
 ```python
 def knapsack(items, cap):
@@ -180,9 +199,9 @@ def knapsack(items, cap):
     return dp[cap]
 ```
 
-[Lesson](/learn/dsa/dp-grids-knapsack)
+[Read the lesson](/learn/dsa/dp-grids-knapsack)
 
-## Longest increasing subsequence
+### Longest increasing subsequence | sort
 
 ```python
 from bisect import bisect_left
@@ -195,4 +214,4 @@ def lis(nums):
     return len(tails)
 ```
 
-[Lesson](/learn/dsa/dp-sequences)
+[Read the lesson](/learn/dsa/dp-sequences)

@@ -1,0 +1,117 @@
+---
+title: "MariaDB"
+summary: "What MariaDB does differently from MySQL, and its own tools."
+updated: 2026-12-30
+group: databases
+order: 4
+code: Ma
+tone: extra
+docs: ["Official documentation", "https://mariadb.com/docs/server"]
+course: ["The lessons", "/learn/databases/mariadb"]
+---
+Nearly everything on the [MySQL sheet](/cheatsheets/mysql) works here too. This is the rest.
+
+## Connect | gate range
+
+### Start and connect | gate
+
+```bash
+mariadb -h db.example.com -u app -p shop
+```
+```bash
+docker run -d --name ma -p 3306:3306 -e MARIADB_ROOT_PASSWORD=change-me -v ma:/var/lib/mysql mariadb:11.8
+```
+
+### Other names | sheet
+
+| MySQL | MariaDB |
+|---|---|
+| `mysql` | `mariadb` |
+| `mysqldump` | `mariadb-dump` |
+| `xtrabackup` | `mariadb-backup` |
+| `EXPLAIN ANALYZE` | `ANALYZE SELECT …` |
+| `SHOW REPLICA STATUS` | The same |
+
+### Which one is it? | brain
+
+```sql
+SELECT VERSION();
+```
+
+The version of MariaDB contains the word `MariaDB`.
+
+## Only here | star extra
+
+### A table that remembers | wide wave
+
+<Shot viz="tables/versions" step={4} />
+
+```sql
+CREATE TABLE prices (
+  id INT PRIMARY KEY, price DECIMAL(10,2)
+) WITH SYSTEM VERSIONING;
+```
+```sql
+SELECT * FROM prices
+FOR SYSTEM_TIME AS OF '2026-10-15 00:00:00';
+```
+```sql
+SELECT *, ROW_START, ROW_END FROM prices
+FOR SYSTEM_TIME ALL;
+```
+
+### Return what changed | flag
+
+```sql
+INSERT INTO t (name) VALUES ('Cup')
+RETURNING id, name;
+```
+```sql
+DELETE FROM t WHERE id = 7 RETURNING *;
+```
+
+### Sequences | array
+
+```sql
+CREATE SEQUENCE invoice_nr START WITH 1000;
+SELECT NEXTVAL(invoice_nr);
+```
+
+### JSON is text | bell
+
+`JSON` is another name for `LONGTEXT` with a check. `->` and `->>` don't exist. Use `JSON_VALUE(extra, '$.browser')`.
+
+## Galera cluster | net done
+
+### Everyone may write | wide net
+
+<Shot viz="servers/galera" step={3} />
+
+| | |
+|---|---|
+| `SHOW STATUS LIKE 'wsrep_cluster_size';` | How many are there? |
+| `SHOW STATUS LIKE 'wsrep_local_state_comment';` | Should say `Synced` |
+| `SHOW STATUS LIKE 'wsrep_flow_control_paused';` | Above 0.1: one node is too slow |
+| `galera_new_cluster` | Start the very first node |
+
+## Run it | wave look
+
+### Backup | bucket
+
+```bash
+mariadb-dump --single-transaction --routines shop > shop.sql
+```
+```bash
+mariadb-backup --backup --target-dir=/backup/full
+```
+```bash
+mariadb-backup --prepare --target-dir=/backup/full
+```
+
+### Upgrade | shield
+
+```bash
+mariadb-upgrade -u root -p
+```
+
+After installing the new version. One big version at a time is the safe way.

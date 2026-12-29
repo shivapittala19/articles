@@ -1,0 +1,193 @@
+---
+title: "Oracle Database"
+summary: "SQL*Plus, what Oracle does its own way, PL/SQL, and the views that show what is going on."
+updated: 2026-12-30
+group: databases
+order: 6
+code: Or
+tone: clash
+docs: ["Official documentation", "https://docs.oracle.com/en/database/oracle/oracle-database/"]
+course: ["The lessons", "/learn/databases/oracle"]
+---
+Written from the official documentation. I can't run Oracle here, so test before you rely on it.
+
+## Connect | gate range
+
+### SQLcl and SQL*Plus | gate
+
+```bash
+sql app@//db.example.com:1521/shop
+```
+
+| | |
+|---|---|
+| `DESC orders` | Columns |
+| `SHOW USER` | Who am I? |
+| `SET LINESIZE 200` | Wider lines |
+| `SET TIMING ON` | How long it takes |
+| `SET SERVEROUTPUT ON` | Show `DBMS_OUTPUT` |
+| `@file.sql` | Run a file |
+| `/` | Run the last block again |
+
+### Look around | sheet
+
+| | |
+|---|---|
+| `SELECT table_name FROM user_tables;` | My tables |
+| `SELECT * FROM user_tab_columns;` | Columns |
+| `SELECT * FROM user_errors;` | Why it doesn't compile |
+| `SELECT * FROM v$version;` | Version |
+
+### Create a user | user
+
+```sql
+CREATE USER app IDENTIFIED BY "change-me"
+  DEFAULT TABLESPACE users QUOTA 5G ON users;
+GRANT CREATE SESSION, CREATE TABLE TO app;
+```
+
+## Its own ways | star look
+
+### First rows | array
+
+```sql
+SELECT * FROM products
+ORDER BY price DESC
+FETCH FIRST 3 ROWS ONLY;
+```
+
+### ROWNUM counts before it sorts | wide bell
+
+<Shot viz="tables/rownum" step={2} />
+
+### Habits to change | bell
+
+- The empty text `''` **is** NULL.
+- `DATE` also contains the time. For a whole day: `>= d AND < d + 1`.
+- `CREATE` and `ALTER` commit.
+- Before 23ai: `SELECT 1 FROM dual`, and no `BOOLEAN` in tables.
+
+### Dates | wave
+
+| | |
+|---|---|
+| `SYSTIMESTAMP` | Now |
+| `DATE '2026-12-30'` | A day |
+| `TO_DATE('30.12.26', 'DD.MM.RR')` | From text |
+| `TO_CHAR(d, 'YYYY-MM')` | To text |
+| `TRUNC(d, 'MM')` | First of the month |
+| `ADD_MONTHS(d, 1)` | A month later |
+
+### Insert or update | flag
+
+```sql
+MERGE INTO stock s
+USING (SELECT 7 AS id, 5 AS n FROM dual) x
+ON (s.id = x.id)
+WHEN MATCHED THEN UPDATE SET s.n = s.n + x.n
+WHEN NOT MATCHED THEN INSERT (id, n) VALUES (x.id, x.n);
+```
+
+### Look back in time | wave
+
+```sql
+SELECT * FROM orders AS OF TIMESTAMP
+  SYSTIMESTAMP - INTERVAL '10' MINUTE;
+```
+```sql
+FLASHBACK TABLE orders TO BEFORE DROP;
+```
+
+## PL/SQL | fn extra
+
+### A block | fn
+
+```sql
+DECLARE
+  n PLS_INTEGER;
+BEGIN
+  SELECT count(*) INTO n FROM orders;
+  DBMS_OUTPUT.PUT_LINE(n || ' orders');
+EXCEPTION
+  WHEN NO_DATA_FOUND THEN NULL;
+END;
+/
+```
+
+### A procedure | layers
+
+```sql
+CREATE OR REPLACE PROCEDURE raise_price (
+  p_id IN products.id%TYPE, p_pct IN NUMBER) AS
+BEGIN
+  UPDATE products SET price = price * (1 + p_pct/100)
+  WHERE id = p_id;
+  IF SQL%ROWCOUNT = 0 THEN
+    RAISE_APPLICATION_ERROR(-20001, 'No such product');
+  END IF;
+END;
+/
+```
+
+### By the thousand | wide queue
+
+<Shot viz="servers/bulk" step={3} args={["FORALL"]} />
+
+```sql
+FETCH c BULK COLLECT INTO ids LIMIT 1000;
+FORALL i IN 1 .. ids.COUNT
+  UPDATE products SET price = price * 1.05 WHERE id = ids(i);
+```
+
+## What's going on? | wave clash
+
+### Sessions and locks | lock
+
+```sql
+SELECT sid, serial#, username, event, blocking_session
+FROM v$session WHERE status = 'ACTIVE';
+```
+```sql
+ALTER SYSTEM KILL SESSION '123,4567';
+```
+
+### The plan that really ran | chart
+
+```sql
+SELECT /*+ GATHER_PLAN_STATISTICS */ …;
+SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(
+  format => 'ALLSTATS LAST'));
+```
+
+Compare `E-Rows` with `A-Rows`.
+
+### Statistics | ruler
+
+```sql
+EXEC DBMS_STATS.GATHER_TABLE_STATS(USER, 'ORDERS');
+```
+
+### Errors | bell
+
+| | |
+|---|---|
+| `ORA-00001` | Unique key already there |
+| `ORA-00054` | Table is busy |
+| `ORA-00060` | Deadlock |
+| `ORA-01017` | Wrong user or password |
+| `ORA-01555` | Snapshot too old |
+| `ORA-12514` | Listener doesn't know the service |
+
+### Backup | bucket
+
+```bash
+rman target /
+```
+```text
+BACKUP DATABASE PLUS ARCHIVELOG;
+RESTORE DATABASE VALIDATE;
+```
+
+### What a commit touches | wide db
+
+<Shot viz="servers/commitOra" step={3} />

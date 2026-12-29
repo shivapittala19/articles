@@ -1,0 +1,324 @@
+---
+title: "PostgreSQL"
+summary: "psql, everyday SQL, indexes, locks, backup, and the queries that show what's going on."
+updated: 2026-12-30
+group: databases
+order: 2
+code: Pg
+tone: range
+docs: ["Official manual", "https://www.postgresql.org/docs/current/"]
+course: ["The full course", "/learn/databases/postgresql"]
+---
+## Connect | gate range
+
+### Start and connect | gate
+
+```bash
+psql -U app -h localhost -p 5432 shop
+```
+```bash
+psql "postgresql://app@db.example.com/shop?sslmode=verify-full"
+```
+```bash
+docker run -d --name pg -p 5432:5432 -e POSTGRES_PASSWORD=change-me -v pg:/var/lib/postgresql postgres:19
+```
+
+### In psql | sheet
+
+| | |
+|---|---|
+| `\l` | Databases |
+| `\c shop` | Change the database |
+| `\dt` | Tables |
+| `\d orders` | One table, with indexes and keys |
+| `\di`, `\dv`, `\df` | Indexes, views, functions |
+| `\du` | Roles |
+| `\x auto` | Wide rows under each other |
+| `\timing` | How long each query takes |
+| `\e` | Write in your editor |
+| `\i file.sql` | Run a file |
+| `\copy t TO 't.csv' CSV HEADER` | Export |
+| `\watch 2` | Again every 2 seconds |
+| `\q` | Leave |
+
+### Database and role | user
+
+```sql
+CREATE ROLE app LOGIN PASSWORD 'change-me';
+CREATE DATABASE shop OWNER app;
+```
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON ALL TABLES IN SCHEMA public TO app;
+```
+
+### Who may come in? | wide lock
+
+<Shot viz="servers/door" step={2} />
+
+```text
+# pg_hba.conf: the first line that fits decides
+hostssl  shop  app  10.0.0.0/16  scram-sha-256
+```
+
+After a change: `SELECT pg_reload_conf();`
+
+## Tables and types | sheet done
+
+### Types to use | ruler
+
+| | |
+|---|---|
+| `bigint GENERATED ALWAYS AS IDENTITY` | Ids |
+| `text` | Any text. No need for `varchar(n)` |
+| `numeric(12,2)` | Money |
+| `timestamptz` | A moment in time |
+| `date`, `interval` | Day, duration |
+| `boolean` | Yes or no |
+| `jsonb` | JSON that can be searched |
+| `uuid` | `DEFAULT uuidv7()` |
+| `text[]` | A list |
+| `tstzrange` | From, until |
+
+### Create | flag
+
+```sql
+CREATE TABLE tickets (
+  id     bigint GENERATED ALWAYS AS IDENTITY
+         PRIMARY KEY,
+  title  text NOT NULL,
+  status text NOT NULL DEFAULT 'open',
+  extra  jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+### Change, safely | shield
+
+```sql
+SET lock_timeout = '2s';
+ALTER TABLE tickets ADD COLUMN note text;
+```
+```sql
+ALTER TABLE tickets ADD CONSTRAINT ok
+  CHECK (length(title) > 2) NOT VALID;
+ALTER TABLE tickets VALIDATE CONSTRAINT ok;
+```
+
+## Query | array look
+
+### Insert or update | flag
+
+```sql
+INSERT INTO stock (id, n) VALUES (7, 5)
+ON CONFLICT (id)
+DO UPDATE SET n = stock.n + excluded.n
+RETURNING *;
+```
+
+### Return what changed | chart
+
+```sql
+UPDATE products SET price = price * 1.1
+WHERE id = 5
+RETURNING old.price, new.price;
+```
+
+### JSON | brain
+
+| | |
+|---|---|
+| `extra ->> 'browser'` | As text |
+| `extra -> 'tags' -> 0` | As JSON |
+| `extra @> '{"vip": true}'` | Contains |
+| `extra ? 'vip'` | Has this key |
+| `jsonb_set(extra, '{vip}', 'true')` | Change one field |
+
+### Dates | wave
+
+| | |
+|---|---|
+| `now() - interval '7 days'` | A week ago |
+| `date_trunc('month', created_at)` | First of the month |
+| `created_at AT TIME ZONE 'Asia/Kolkata'` | Local time |
+| `age(born)` | Years, months, days |
+| `generate_series(a, b, interval '1 day')` | One row for each day |
+
+### The latest of each | star
+
+```sql
+SELECT DISTINCT ON (customer_id) *
+FROM orders
+ORDER BY customer_id, ordered_on DESC;
+```
+
+### Full-text search | book
+
+```sql
+SELECT title FROM articles
+WHERE to_tsvector('english', body)
+   @@ websearch_to_tsquery('english', 'index -hash');
+```
+
+## Indexes | key extra
+
+### Which kind? | wide key
+
+<Shot viz="engine/kinds" step={2} args={["tags contain 'sql'"]} />
+
+| | |
+|---|---|
+| `CREATE INDEX CONCURRENTLY i ON t (customer_id, created_at)` | B-tree: `=` first, then range or order |
+| `CREATE INDEX CONCURRENTLY i ON t (created_at) WHERE status = 'open'` | Only some rows: small and quick |
+| `CREATE INDEX CONCURRENTLY i ON t (customer_id) INCLUDE (total)` | Answers without visiting the table |
+| `CREATE INDEX CONCURRENTLY i ON t (lower(email))` | On an expression |
+| `CREATE INDEX CONCURRENTLY i ON t USING gin (extra)` | Inside JSON, arrays, texts |
+| `CREATE INDEX CONCURRENTLY i ON t USING brin (created_at)` | Huge tables in order of time |
+
+### See the plan | chart
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM orders WHERE customer_id = 42;
+```
+
+Look for: rows expected and rows found far apart, `Seq Scan` on a big table for few rows, a `Sort` that goes to disk.
+
+### Indexes nobody uses | bell
+
+```sql
+SELECT indexrelname, idx_scan,
+  pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes
+WHERE idx_scan = 0
+ORDER BY pg_relation_size(indexrelid) DESC;
+```
+
+## What's going on? | wave clash
+
+### Right now | wave
+
+```sql
+SELECT pid, state, wait_event_type,
+  now() - query_start AS since,
+  left(query, 60) AS query
+FROM pg_stat_activity
+WHERE state <> 'idle' ORDER BY since DESC;
+```
+
+### Who blocks whom? | lock
+
+```sql
+SELECT pid, pg_blocking_pids(pid), query
+FROM pg_stat_activity
+WHERE cardinality(pg_blocking_pids(pid)) > 0;
+```
+```sql
+SELECT pg_cancel_backend(4711);    -- the query
+SELECT pg_terminate_backend(4711); -- the connection
+```
+
+### The most expensive queries | chart
+
+```sql
+SELECT calls, round(total_exec_time) AS ms,
+  left(query, 70) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC LIMIT 10;
+```
+
+### Sizes | ruler
+
+```sql
+SELECT relname,
+  pg_size_pretty(pg_total_relation_size(relid))
+FROM pg_stat_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 10;
+```
+
+### Dead rows and VACUUM | wide wave
+
+<Shot viz="servers/vacuum" step={4} />
+
+```sql
+SELECT relname, n_live_tup, n_dead_tup, last_autovacuum
+FROM pg_stat_user_tables ORDER BY n_dead_tup DESC LIMIT 10;
+```
+
+## Transactions and locks | lock range
+
+### Isolation | shield
+
+| | |
+|---|---|
+| `READ COMMITTED` | The default. Each statement sees the newest |
+| `REPEATABLE READ` | One picture for the whole transaction |
+| `SERIALIZABLE` | As if one after the other. Be ready to retry |
+
+### Take one job from a queue | queue
+
+```sql
+SELECT id FROM jobs WHERE state = 'open'
+ORDER BY id LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+### Lock by name | key
+
+```sql
+SELECT pg_try_advisory_lock(42);
+```
+
+### Never sold twice | gate
+
+```sql
+UPDATE items SET available = available - 1
+WHERE id = 7 AND available > 0;  -- 0 rows: sold out
+```
+
+## Backup and copies | bucket done
+
+### Dump and restore | bucket
+
+```bash
+pg_dump -Fc -d shop -f shop.dump
+```
+```bash
+pg_restore -d shop_new -j 4 --no-owner shop.dump
+```
+```bash
+pg_dumpall --globals-only > roles.sql
+```
+
+### Replicas | server
+
+```sql
+SELECT client_addr, state, replay_lag
+FROM pg_stat_replication;
+```
+```sql
+SELECT slot_name, active, wal_status
+FROM pg_replication_slots;
+```
+
+A slot that isn't active fills the disk.
+
+### First settings | ruler
+
+| | |
+|---|---|
+| `shared_buffers` | A quarter of the memory |
+| `effective_cache_size` | Three quarters |
+| `work_mem` | 16–64 MB, for each sort |
+| `max_connections` | 100, with a pool in front |
+| `idle_in_transaction_session_timeout` | `60s` |
+| `random_page_cost` | `1.1` on SSD |
+
+### Back to any second | wide wave
+
+<Shot viz="servers/pitr" step={6} />
+
+```bash
+pg_basebackup -D /backup/base -Ft -z -P      # and archive the WAL all the time
+```

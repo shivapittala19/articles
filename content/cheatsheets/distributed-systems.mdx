@@ -1,0 +1,106 @@
+---
+title: "Distributed systems"
+summary: "Consistency, CAP, quorums, clocks, locks and transactions over several machines, each in a few lines."
+updated: 2026-12-30
+group: system-design
+order: 4
+icon: net
+tone: extra
+course: ["The lessons", "/learn/system-design#distributed"]
+---
+## What's different | net extra
+
+### Silence isn't a no | wide bell
+
+<Shot viz="design/thirdAnswer" step={2} />
+
+- The request was lost. **Not done.**
+- The server crashed. **Perhaps done.**
+- The answer was lost. **Done.**
+
+You can't tell which. So make every repetition harmless.
+
+### Never believe that | bell
+
+- the network is reliable, quick, free or safe
+- clocks agree
+- a machine that doesn't answer is dead
+- messages arrive once and in order
+
+## Consistency | shield range
+
+### From strict to loose | layers
+
+| | You see |
+|---|---|
+| Linearizable | Always the newest, as with one machine |
+| Causal | Never an answer before its question |
+| Read your writes | At least your own changes |
+| Eventual | Some day all copies are equal |
+
+### CAP and PACELC | split
+
+If the line is cut, choose: answer, perhaps with something **old**, or **refuse**. And without a cut: quick, or always the newest.
+
+| | |
+|---|---|
+| Refuse | Money, stock, seats |
+| Answer | Likes, profiles, baskets |
+
+### Quorum | wide net
+
+<Shot viz="agree/quorum" step={3} />
+
+`W + R > N`: writing and reading overlap in at least one copy. Usual: N = 3, W = 2, R = 2.
+
+## Agree | flag done
+
+### Raft in five lines | server
+
+1. One leader for each term, elected by a majority
+2. All writes go to it
+3. It counts as soon as a majority has it
+4. No sign of life? New election
+5. 3 servers survive 1 failure, 5 survive 2
+
+### A lock over the network | lock
+
+A lock with a time limit can run out while you still believe in it. So the storage must check a **rising number** (a fencing token) and refuse older ones.
+
+### Which came first? | wave
+
+| | |
+|---|---|
+| Wall clock | Differs by milliseconds and more. Not for order |
+| Lamport clock | An order that respects cause |
+| Vector clock | Also knows: independent of each other |
+| Snowflake, UUID v7 | Ids that sort roughly by time |
+
+### The second leader | wide lock
+
+<Shot viz="agree/fence" step={5} />
+
+## Over several services | chain look
+
+### Saga | wide path
+
+<Shot viz="flows/saga" step={4} />
+
+| | |
+|---|---|
+| Two-phase commit | All or nothing, and all wait if the coordinator dies |
+| Saga | One step after the other, each with a way back |
+| Outbox | Change and event in **one** transaction, sent afterwards |
+| Idempotency key | The same request twice has one effect |
+
+### Spread the data | split
+
+| Shard by | |
+|---|---|
+| Hash of the key | Even, but no ranges |
+| Range | Ranges are quick, the newest end gets hot |
+| Customer | All of one customer together. The usual one |
+
+### Data that merges itself | net
+
+CRDTs: counters, sets and lists whose merge gives the same in any order. Good for offline apps. Not for "only one may have it".

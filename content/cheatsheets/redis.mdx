@@ -1,0 +1,173 @@
+---
+title: "Redis"
+summary: "The types and their commands, patterns from real apps, and the settings that decide what survives."
+updated: 2026-12-30
+group: databases
+order: 9
+code: Re
+tone: clash
+docs: ["Official commands", "https://redis.io/docs/latest/commands/"]
+course: ["How it works inside", "/learn/system-design/redis-inside"]
+---
+## Connect | gate range
+
+### Start and connect | gate
+
+```bash
+docker run -d --name redis -p 6379:6379 redis:8
+```
+```bash
+redis-cli -h localhost -p 6379
+```
+
+### Keys | key
+
+| | |
+|---|---|
+| `EXISTS cart:7` | Is it there? |
+| `TYPE cart:7` | What kind? |
+| `DEL cart:7`, `UNLINK cart:7` | Remove. The second one in the background |
+| `EXPIRE cart:7 3600` | Gone in an hour |
+| `TTL cart:7` | How long still? |
+| `SCAN 0 MATCH cart:* COUNT 100` | Look for keys in small steps |
+
+### One thread for everyone | wide bell
+
+<Shot viz="servers/redisLoop" step={3} args={["KEYS *"]} />
+
+## Types | box done
+
+### String | array
+
+| | |
+|---|---|
+| `SET k v EX 60` | With a time limit |
+| `SET k v NX EX 30` | Only if it isn't there |
+| `GET k`, `MGET a b` | Read |
+| `INCR views` | Count up, never lost |
+
+### Hash | sheet
+
+| | |
+|---|---|
+| `HSET user:7 name Asha city Pune` | Fields |
+| `HGET user:7 name` | One |
+| `HGETALL user:7` | All |
+| `HINCRBY user:7 points 5` | Count |
+
+### List | chain
+
+| | |
+|---|---|
+| `LPUSH q job1` | Add in front |
+| `BRPOP q 5` | Take from the back, wait 5 s |
+| `LRANGE q 0 9` | The first ten |
+| `LTRIM q 0 99` | Keep only 100 |
+
+### Set | net
+
+| | |
+|---|---|
+| `SADD online 7 9` | Add |
+| `SISMEMBER online 7` | In it? |
+| `SINTER friends:7 online` | In both |
+| `SCARD online` | How many? |
+
+### Sorted set | sort
+
+| | |
+|---|---|
+| `ZADD top 120 asha 90 ravi` | With points |
+| `ZREVRANGE top 0 9 WITHSCORES` | The best ten |
+| `ZRANK top asha` | Position from below |
+| `ZINCRBY top 5 ravi` | More points |
+
+### Stream | queue
+
+| | |
+|---|---|
+| `XADD orders * id 7 total 120` | Add |
+| `XGROUP CREATE orders mail $ MKSTREAM` | A group of readers |
+| `XREADGROUP GROUP mail w1 COUNT 10 BLOCK 5000 STREAMS orders >` | Read new ones |
+| `XACK orders mail 1735-0` | Done |
+
+### And also | star
+
+| | |
+|---|---|
+| `PFADD day u1 u2`, `PFCOUNT day` | About how many different ones, in 12 kB |
+| `SETBIT seen 7 1` | One bit each |
+| `GEOADD shops 77.59 12.97 blr` | Places |
+| `JSON.SET u:7 $ '{"a":1}'` | JSON (part of Redis 8) |
+
+## Patterns | brain extra
+
+### Cache | wide cache
+
+<Shot viz="stores/aside" step={4} say="The price changes in the database, and the cache still has the old one. So delete the key after each change, **and** give it a time limit." />
+
+```text
+GET product:7            → nothing
+(ask the database)
+SET product:7 "…" EX 300
+after a change: DEL product:7
+```
+
+### Lock | lock
+
+```text
+SET lock:invoice random123 NX PX 30000
+```
+
+Release it only if the value is still yours, in a small script. For things that must never happen twice, let the database guard it.
+
+### Limit | gate
+
+```text
+INCR  rate:asha:1207
+EXPIRE rate:asha:1207 60 NX
+```
+
+More than 100? Then answer 429.
+
+### All or nothing | shield
+
+```text
+MULTI
+DECRBY balance:7 100
+INCRBY balance:9 100
+EXEC
+```
+
+There's no rollback if one command fails. For conditions, use a script with `EVAL`.
+
+## Run it | wave look
+
+### What survives? | bucket
+
+| | You can lose |
+|---|---|
+| Nothing set | Everything |
+| `save 300 100` (RDB) | Minutes |
+| `appendonly yes`, `appendfsync everysec` | A second |
+| `appendfsync always` | Nothing, but slow |
+
+### Memory | ruler
+
+```text
+maxmemory 2gb
+maxmemory-policy allkeys-lfu
+```
+
+Without a limit, it grows until the system kills it.
+
+### What's going on? | wave
+
+| | |
+|---|---|
+| `INFO memory` | Memory |
+| `SLOWLOG GET 10` | Slow commands |
+| `CLIENT LIST` | Connections |
+| `redis-cli --bigkeys` | Large keys |
+| `redis-cli --latency` | Delay |
+| `MONITOR` | Every command. Not in production |

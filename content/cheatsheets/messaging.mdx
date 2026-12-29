@@ -1,0 +1,143 @@
+---
+title: "Queues, streams and events"
+summary: "RabbitMQ, Kafka and Celery: which one, how not to lose anything, and what to do with messages that fail."
+updated: 2026-12-30
+group: system-design
+order: 5
+icon: queue
+tone: done
+course: ["The lessons", "/learn/system-design#messaging"]
+---
+## Which one? | split done
+
+### Queue or stream | wide queue
+
+<Shot viz="events/stream" step={3} say="The key decides the partition. Everything about Asha lands in the **same** one, so it stays in order. Between partitions there is no order." />
+
+| | Queue (RabbitMQ, SQS) | Stream (Kafka, Redis Streams) |
+|---|---|---|
+| A message is | a job, gone when done | a fact that stays |
+| Read by | one worker | every group, again if needed |
+| Order | hardly | within a partition |
+| For | mails, pictures, retries | events, copies of data, analysis |
+
+### The smallest solution | db
+
+You have PostgreSQL? A table `jobs` with `FOR UPDATE SKIP LOCKED` does thousands of jobs a minute.
+
+### Command or event? | flag
+
+| | |
+|---|---|
+| Command | "Send the email." One receiver, may fail |
+| Event | "Order was placed." Anyone may listen, it's a fact |
+
+## Lose nothing | shield clash
+
+### Confirm after the work | wide shield
+
+<Shot viz="design/ack" step={3} args={["when the job is finished"]} />
+
+### Three promises | bell
+
+| | |
+|---|---|
+| At most once | May get lost |
+| At least once | May come twice. **The usual one** |
+| Exactly once | Only within one system. Otherwise: at least once, and skip repeats |
+
+### Change and event together | chain
+
+```sql
+BEGIN;
+UPDATE orders SET status = 'paid' WHERE id = 7;
+INSERT INTO outbox (topic, body) VALUES (…);
+COMMIT;
+```
+
+A small program sends what's in `outbox`.
+
+### Five places to lose a job | bell
+
+1. Sent, but the broker never confirmed
+2. The queue isn't durable
+3. The message isn't persistent
+4. Confirmed before the work
+5. Only one broker
+
+## When it fails | wave look
+
+### Move it aside | wide queue
+
+<Shot viz="design/poison" step={3} args={["move it aside"]} />
+
+- Passing problem (timeout)? Try again: 1 s, 2 s, 4 s, with some chance in it.
+- Lasting problem (wrong data)? At once to the **dead letters**.
+- An alarm on dead letters, and a button to send them again.
+
+### Too many | gate
+
+- Limit the queue. A full one says no early.
+- More workers, up to the limit of what's behind them
+- Watch the **age** of the oldest message, not only the number
+
+## Kafka | wave range
+
+### Words | book
+
+| | |
+|---|---|
+| Topic | A named stream |
+| Partition | A part of it. Order holds only here |
+| Key | Decides the partition: same key, same order |
+| Offset | How far a group has read |
+| Consumer group | Share the partitions among them |
+| Lag | How far behind |
+
+### Commands | sheet
+
+```bash
+kafka-topics.sh --bootstrap-server localhost:9092 --create --topic orders --partitions 12 --replication-factor 3
+```
+```bash
+kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders --from-beginning
+```
+```bash
+kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group mail
+```
+
+### Safe settings | shield
+
+| | |
+|---|---|
+| `acks=all` | Wait for the copies |
+| `min.insync.replicas=2` | At least two have it |
+| `enable.idempotence=true` | No repeats from retrying |
+| `enable.auto.commit=false` | Commit after the work |
+
+## RabbitMQ and Celery | queue extra
+
+### Exchanges | split
+
+| | |
+|---|---|
+| `direct` | By exact name |
+| `topic` | By pattern: `order.*` |
+| `fanout` | To everyone |
+
+### Celery, set up carefully | shield
+
+```python part
+app.conf.update(
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    task_time_limit=300,
+)
+```
+```bash
+celery -A shop worker --concurrency=8 --queues=mail
+```
+```bash
+celery -A shop inspect active
+```

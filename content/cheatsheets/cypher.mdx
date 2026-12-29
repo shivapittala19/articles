@@ -1,0 +1,241 @@
+---
+title: "Neo4j and Cypher"
+summary: "Patterns, paths, writing, indexes, and the commands to run Neo4j."
+updated: 2026-12-30
+group: databases
+order: 8
+code: Ne
+tone: done
+docs: ["Cypher manual", "https://neo4j.com/docs/cypher-manual/current/"]
+---
+## Patterns | net range
+
+### Reading a pattern | wide net
+
+<Shot viz="graphdb/ascii" step={5} />
+
+| | |
+|---|---|
+| `(c:Customer)` | A node with a label, called c |
+| `(c:Customer {id: 7})` | With a property |
+| `(c)-[:PLACED]->(o)` | An arrow of this type |
+| `(c)-[k:KNOWS]-(x)` | Either direction. The arrow is called k |
+| `(c)-[:KNOWS\|LIKES]->(x)` | One of two types |
+| `(c)-[:KNOWS]-{1,3}(x)` | One to three steps |
+
+### Find | array
+
+```cypher
+MATCH (c:Customer {name: 'Asha'})
+      -[:PLACED]->(o)-[:CONTAINS]->(p)
+WHERE o.status <> 'cancelled'
+RETURN p.name, count(*) AS times
+ORDER BY times DESC LIMIT 10
+```
+
+### Conditions | gate
+
+| | |
+|---|---|
+| `p.name STARTS WITH 'A'` | Also `ENDS WITH`, `CONTAINS` |
+| `p.id IN [1, 2, 3]` | One of these |
+| `p.stock IS NULL` | Isn't there |
+| `NOT (c)-[:PLACED]->()` | Has no such arrow |
+| `EXISTS { (c)-[:PLACED]->(o) WHERE o.total > 100 }` | Has one that… |
+| `COUNT { (c)-[:KNOWS]-() } > 5` | How many |
+
+## Shape the result | chart look
+
+### Group and collect | chart
+
+```cypher
+MATCH (k:Category)<-[:IN]-(p)
+RETURN k.name, count(p) AS n,
+       collect(p.name) AS products
+```
+
+What isn't aggregated is what you group by.
+
+### Steps | layers
+
+```cypher
+MATCH (c:Customer)-[:PLACED]->(o)
+WITH c, count(o) AS n
+WHERE n > 1
+MATCH (c)-[:LIVES_IN]->(t)
+RETURN c.name, n, t.name
+```
+
+### If it's there | split
+
+```cypher
+MATCH (c:Customer)
+OPTIONAL MATCH (c)-[:LIVES_IN]->(t)
+RETURN c.name, coalesce(t.name, 'unknown')
+```
+
+### For each one | queue
+
+```cypher
+MATCH (c:Customer)
+CALL (c) {
+  MATCH (c)-[:PLACED]->(o)
+  RETURN o ORDER BY o.orderedOn DESC LIMIT 3
+}
+RETURN c.name, o.id
+```
+
+### Lists | array
+
+| | |
+|---|---|
+| `[x IN l WHERE x > 2 \| x * 10]` | Filter and change |
+| `UNWIND l AS x` | One row for each |
+| `size(l)`, `l[0]`, `l[-1]`, `l[1..3]` | Length, first, last, part |
+| `range(1, 5)` | 1 to 5 |
+| `reduce(s = 0, x IN l \| s + x)` | Sum |
+
+## Paths | path extra
+
+### Any number of steps | wide path
+
+<Shot viz="graphdb/farther" step={3} />
+
+Always give an upper limit. Within one `MATCH`, no arrow is used twice.
+
+### Shortest | path
+
+```cypher
+MATCH p = SHORTEST 1
+  (a:Customer {id: 1})-[:KNOWS]-+
+  (b:Customer {id: 6})
+RETURN [n IN nodes(p) | n.name], length(p)
+```
+
+`ALL SHORTEST` for all of the same length.
+
+### Conditions on every step | gate
+
+```cypher
+MATCH (:Customer {id: 1})
+  (()-[k:KNOWS WHERE k.since > 2020]-()){1,4}
+  (x)
+RETURN DISTINCT x.name
+```
+
+## Write | flag clash
+
+### Create, change, delete | flag
+
+| | |
+|---|---|
+| `CREATE (:City {name: 'Goa'})` | Always a new one |
+| `SET c.vip = true` | One property |
+| `SET c += {vip: true}` | Some, keep the rest |
+| `SET c = {name: 'A'}` | **Replaces all** |
+| `REMOVE c.vip` | Take away |
+| `DETACH DELETE c` | With all its arrows |
+
+### Many rows | queue
+
+```cypher
+UNWIND $rows AS row
+MERGE (c:Customer {id: row.id})
+SET c += row
+```
+```cypher
+LOAD CSV WITH HEADERS
+FROM 'file:///c.csv' AS row
+CALL (row) {
+  MERGE (c:Customer {id: toInteger(row.id)})
+  SET c.name = row.name
+} IN TRANSACTIONS OF 5000 ROWS
+```
+
+### Find or create | wide flag
+
+<Shot viz="graphdb/mergeTrap" step={3} args={["three small ones"]} />
+
+```cypher
+MERGE (c:Customer {id: $id})
+  ON CREATE SET c.created = datetime()
+  SET c.name = $name
+MERGE (t:City {name: $city})
+MERGE (c)-[:LIVES_IN]->(t)
+```
+
+## Indexes and speed | key done
+
+### Constraints and indexes | key
+
+```cypher
+CREATE CONSTRAINT customer_id IF NOT EXISTS
+FOR (c:Customer) REQUIRE c.id IS UNIQUE
+```
+```cypher
+CREATE INDEX order_date IF NOT EXISTS
+FOR (o:Order) ON (o.orderedOn)
+```
+```cypher
+CREATE FULLTEXT INDEX names IF NOT EXISTS
+FOR (p:Product) ON EACH [p.name, p.text]
+```
+```cypher
+SHOW INDEXES
+```
+
+### See the plan | chart
+
+Put `EXPLAIN` or `PROFILE` in front.
+
+| | |
+|---|---|
+| `NodeUniqueIndexSeek` | Best start |
+| `NodeByLabelScan` | Reads all of a label. Index missing? |
+| `AllNodesScan` | Label forgotten |
+| `CartesianProduct` | Two patterns that don't touch |
+| `Eager` | Holds all rows in memory |
+
+### The index finds the start | wide key
+
+<Shot viz="graphdb/anchor" step={2} args={["yes"]} />
+
+## Run it | wave range
+
+### Start | gate
+
+```bash
+docker run -d --name neo4j -p 7474:7474 -p 7687:7687 -e NEO4J_AUTH=neo4j/change-me-now -v neo4j:/data neo4j:2026.11.0
+```
+```bash
+cypher-shell -a neo4j://localhost:7687 -u neo4j
+```
+
+### What's going on? | wave
+
+| | |
+|---|---|
+| `SHOW DATABASES` | State of each |
+| `SHOW TRANSACTIONS` | Running queries |
+| `TERMINATE TRANSACTION 'neo4j-transaction-12'` | Stop one |
+| `CALL db.schema.visualization()` | What's in the graph |
+| `SHOW SETTINGS YIELD name, value` | Settings |
+
+### Backup | bucket
+
+```bash
+neo4j-admin database dump neo4j --to-path=/backup
+```
+```bash
+neo4j-admin database load neo4j --from-path=/backup --overwrite-destination=true
+```
+
+Stop the database first. Enterprise can do it while running: `neo4j-admin database backup`.
+
+### Memory | ruler
+
+| | |
+|---|---|
+| `server.memory.pagecache.size` | The whole graph, if possible |
+| `server.memory.heap.max_size` | 4–31 GB |
+| `db.transaction.timeout` | `60s` |

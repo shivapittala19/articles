@@ -11,6 +11,9 @@ groups:
   - title: Relational databases
     summary: Tables, rows and SQL. Pick the one you use, or read PostgreSQL first.
     parts: [11-postgresql, 12-mysql, 13-mariadb, 14-sqlite, 15-oracle, 16-sql-server]
+  - title: Graph databases
+    summary: When the connections matter more than the things.
+    parts: [21-graph-databases, 22-neo4j]
 parts:
   01-fundamentals:
     title: Fundamentals
@@ -30,24 +33,40 @@ parts:
   11-postgresql:
     title: PostgreSQL
     code: Pg
+    tone: range
     summary: The open-source database that does nearly everything, and says exactly what it's doing.
   12-mysql:
     title: MySQL
     code: My
+    tone: look
     summary: The database behind much of the web. InnoDB, replication, and its own ideas about SQL.
   13-mariadb:
     title: MariaDB
     code: Ma
+    tone: extra
     summary: MySQL's sibling, which went its own way.
   14-sqlite:
     title: SQLite
     code: Lt
+    tone: range
     summary: A whole database in one file, without a server.
   15-oracle:
     title: Oracle Database
     code: Or
+    tone: clash
     summary: The database of banks and airlines, and the language PL/SQL.
   16-sql-server:
     title: SQL Server
     code: MS
+    tone: clash
     summary: Microsoft's database, and the language T-SQL.
+  21-graph-databases:
+    title: Thinking in graphs
+    icon: net
+    summary: What a graph database is, how to model one, the algorithms, and what people build with them.
+    see: [dsa/graph-traversal, dsa/shortest-paths, dsa/union-find]
+  22-neo4j:
+    title: Neo4j
+    code: Ne
+    tone: done
+    summary: The best-known graph database and its language Cypher, from the first pattern to a cluster.

@@ -1,0 +1,223 @@
+---
+title: "MySQL"
+summary: "The client, InnoDB, MySQL's own SQL, locks, replication and backup."
+updated: 2026-12-30
+group: databases
+order: 3
+code: My
+tone: look
+docs: ["Official manual", "https://dev.mysql.com/doc/refman/en/"]
+course: ["The full course", "/learn/databases/mysql"]
+---
+## Connect | gate range
+
+### Start and connect | gate
+
+```bash
+mysql -h db.example.com -u app -p shop
+```
+```bash
+docker run -d --name my -p 3306:3306 -e MYSQL_ROOT_PASSWORD=change-me -v my:/var/lib/mysql mysql:9.7
+```
+
+### Look around | sheet
+
+| | |
+|---|---|
+| `SHOW DATABASES;` | Databases |
+| `USE shop;` | Change to one |
+| `SHOW TABLES;` | Tables |
+| `DESCRIBE orders;` | Columns |
+| `SHOW CREATE TABLE orders\G` | Everything about it |
+| `SHOW INDEX FROM orders;` | Indexes |
+| `SHOW WARNINGS;` | What went quietly wrong |
+| `STATUS` | Version, connection, character set |
+
+### Rights | user
+
+```sql
+CREATE USER 'app'@'10.0.%'
+  IDENTIFIED BY 'change-me';
+GRANT SELECT, INSERT, UPDATE, DELETE
+  ON shop.* TO 'app'@'10.0.%';
+```
+```sql
+SHOW GRANTS FOR 'app'@'10.0.%';
+```
+
+### A user is a name and a place | wide user
+
+<Shot viz="servers/account" step={2} />
+
+## MySQL's own SQL | array look
+
+### Insert or update | flag
+
+```sql
+INSERT INTO stock (id, n) VALUES (7, 5) AS new
+ON DUPLICATE KEY UPDATE n = stock.n + new.n;
+```
+
+`REPLACE` deletes the old row and writes a new one. Usually not what you want.
+
+### Tables | sheet
+
+```sql
+CREATE TABLE tickets (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  extra JSON,
+  created_at DATETIME(6) NOT NULL
+    DEFAULT CURRENT_TIMESTAMP(6),
+  KEY (created_at)
+) DEFAULT CHARSET=utf8mb4;
+```
+
+### JSON | brain
+
+| | |
+|---|---|
+| `extra->>'$.browser'` | As text |
+| `JSON_SET(extra, '$.vip', true)` | Change |
+| `7 MEMBER OF (extra->'$.tags')` | In the list? |
+| `JSON_TABLE(extra, '$[*]' COLUMNS (…))` | To rows |
+
+### Dates and texts | wave
+
+| | |
+|---|---|
+| `NOW() - INTERVAL 7 DAY` | A week ago |
+| `DATE_FORMAT(d, '%Y-%m')` | Month |
+| `TIMESTAMPDIFF(DAY, a, b)` | Days between |
+| `CONCAT_WS(', ', city, country)` | Put together, skip NULL |
+| `GROUP_CONCAT(name ORDER BY name)` | List of a group |
+
+### Surprises | bell
+
+- `'abc' = 0` is **true**. Compare text with text.
+- `utf8` is the old, short one. Use `utf8mb4`.
+- Text is compared without regard to capitals.
+- `CREATE`, `ALTER` and `DROP` commit your open transaction.
+- There's no `FULL JOIN`.
+
+## InnoDB and indexes | key extra
+
+### The table is an index | wide tree
+
+<Shot viz="engine/clustered" step={2} />
+
+| | |
+|---|---|
+| `ALTER TABLE t ADD INDEX (customer_id, created_at)` | `=` first, then range |
+| `ALTER TABLE t ADD INDEX (email(20))` | Only the first 20 letters |
+| `ALTER TABLE t ADD INDEX ((LOWER(email)))` | On an expression |
+| `ALTER TABLE t ALTER INDEX i INVISIBLE` | Try living without it |
+
+### See the plan | chart
+
+```sql
+EXPLAIN ANALYZE SELECT * FROM orders
+WHERE customer_id = 42;
+```
+
+In `EXPLAIN`: `type: ALL` reads everything, `Using index` is the best, `Using filesort` sorts by hand.
+
+### Change a big table | layers
+
+```sql
+ALTER TABLE orders ADD COLUMN note TEXT,
+  ALGORITHM=INSTANT;
+```
+
+If it isn't possible, you get an error, not an hour of standstill. Then use `gh-ost` or `pt-online-schema-change`.
+
+## Locks | lock clash
+
+### Levels | shield
+
+| | |
+|---|---|
+| `REPEATABLE READ` | The default. Locks gaps too |
+| `READ COMMITTED` | Fewer locks and deadlocks |
+
+```sql
+SET SESSION TRANSACTION
+ISOLATION LEVEL READ COMMITTED;
+```
+
+### Who waits for whom? | user
+
+```sql
+SELECT waiting_pid, waiting_query, blocking_pid
+FROM sys.innodb_lock_waits;
+```
+```sql
+KILL 4711;
+```
+```sql
+SHOW ENGINE INNODB STATUS\G
+```
+
+The last deadlock is described in it.
+
+### A queue | queue
+
+```sql
+SELECT id FROM jobs WHERE state = 'open'
+ORDER BY id LIMIT 1
+FOR UPDATE SKIP LOCKED;
+```
+
+### Gap locks | wide lock
+
+<Shot viz="engine/gapLock" step={3} />
+
+## Run it | wave done
+
+### What's going on? | wave
+
+| | |
+|---|---|
+| `SHOW FULL PROCESSLIST;` | All connections |
+| `SELECT * FROM sys.statement_analysis LIMIT 10;` | Expensive queries |
+| `SELECT * FROM sys.schema_unused_indexes;` | Useless indexes |
+| `SELECT * FROM sys.schema_tables_with_full_table_scans;` | Missing indexes |
+| `SHOW REPLICA STATUS\G` | Replication |
+
+### Backup | bucket
+
+```bash
+mysqldump --single-transaction --routines --triggers --source-data=2 shop > shop.sql
+```
+```bash
+mysql shop_new < shop.sql
+```
+```bash
+mysqlbinlog --exclude-gtids='…:7' binlog.000042 | mysql
+```
+
+### First settings | ruler
+
+| | |
+|---|---|
+| `innodb_buffer_pool_size` | 60–70% of the memory |
+| `innodb_redo_log_capacity` | An hour of writing |
+| `innodb_flush_log_at_trx_commit` | `1`, or you may lose a second |
+| `sync_binlog` | `1` |
+| `max_connections` | 200, with a pool in front |
+| `slow_query_log`, `long_query_time` | On, `0.5` |
+
+### Error numbers | bell
+
+| | |
+|---|---|
+| `1045` | Access denied: name, place or password |
+| `1062` | Duplicate key |
+| `1205` | Waited too long for a lock |
+| `1213` | Deadlock. Try again |
+| `1452` | Foreign key: the parent is missing |
+| `2006` | Server has gone away |
+
+### Replay all but the mistake | wide bucket
+
+<Shot viz="servers/skipOne" step={4} />

@@ -48,7 +48,8 @@ const on = (to: string) => (path === to || path.startsWith(`${to}/`) ? "page" : 
       <a class="brand name" href="/">{site.title}</a>
       <nav aria-label="Courses">
         {tracks.map((t) => <a href={t.url} data-menu={t.id} aria-controls="menu" aria-expanded="false" aria-current={on(t.url)}><Pic icon={t.icon} tone={t.tone} />{t.short}</a>)}
-        {more.slice(0, 1).map((m) => <a href={m.href} aria-current={on(m.href)}><Pic icon={m.icon} />{m.label}</a>)}
+        <a href="/cheatsheets" data-menu="cheatsheets" aria-controls="menu" aria-expanded="false" aria-current={on("/cheatsheets")}><Pic icon="sheet" />Cheatsheets</a>
+        {more.map((m) => <a href={m.href} aria-current={on(m.href)}><Pic icon={m.icon} />{m.label}</a>)}
       </nav>
       <div class="tools">
         <button type="button" class="find" data-search aria-label="Search"><Icon name="search" /><span>Search</span><kbd>/</kbd></button>
@@ -59,7 +60,8 @@ const on = (to: string) => (path === to || path.startsWith(`${to}/`) ? "page" : 
     <div id="menu" class="menu" hidden></div>
     <nav class="strip" aria-label="Jump to">
       {tracks.map((t) => <a href={t.url} aria-current={on(t.url)}><Pic icon={t.icon} tone={t.tone} />{t.short}</a>)}
-      {products.map((p) => <a href={p.url} aria-current={on(p.url)}><Pic code={p.code} />{p.name}</a>)}
+      <a href="/cheatsheets" aria-current={on("/cheatsheets")}><Pic icon="sheet" />Cheatsheets</a>
+      {products.map((p) => <a href={p.url} aria-current={on(p.url)}><Pic code={p.code} tone={p.tone} />{p.name}</a>)}
     </nav>
     <slot name="under" />
     <main id="main"><slot /></main>

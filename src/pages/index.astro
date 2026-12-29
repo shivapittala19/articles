@@ -4,9 +4,9 @@ import Viz from "@/components/Viz.astro";
 import Icon from "@/components/Icon.astro";
 import Pic from "@/components/Pic.astro";
 import Row from "@/components/Row.astro";
-import { day, findLessons, getPosts, getSheets, getTracks, platforms } from "@/content";
+import { day, findLessons, getPosts, getSheetGroups, getTracks, platforms } from "@/content";
 import { site } from "@/site";
-const tracks = await getTracks(), sheets = await getSheets();
+const tracks = await getTracks(), groups = await getSheetGroups();
 const tries = await findLessons(["system-design/cache-patterns", "dsa/binary-search", "databases/b-trees", "cloud/serverless"], "dsa", "The start page");
 const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(await getPosts("problems")).map((p) => ({ p, to: "problems" }))].sort((a, b) => +b.p.data.date - +a.p.data.date).slice(0, 5);
 ---
@@ -33,22 +33,20 @@ const posts = [...(await getPosts("blog")).map((p) => ({ p, to: "blog" })), ...(
         <div class="topics">
           {t.id === "cloud" && <>
             <h3>Learn one platform</h3>
-            <ul class="big">{platforms.map((p) => <li><a href={p.url}><Pic code={p.code} tone={t.tone} /><span><strong>{p.name}</strong><span>{p.known.slice(0, 4).join(", ")}</span></span></a></li>)}</ul>
+            <ul class="big">{platforms.map((p) => <li><a href={p.url}><Pic code={p.code} tone={p.tone} /><span><strong>{p.name}</strong><span>{p.known.slice(0, 4).join(", ")}</span></span></a></li>)}</ul>
             <h3>Or go by topic</h3>
           </>}
           {(t.groups.length ? t.groups : [{ title: "", parts: t.parts }]).map((g) => <>
             {g.title && <h3>{g.title}</h3>}
-            <ul>{g.parts.map((p) => <li><a href={p.url}><Pic icon={p.icon} code={p.code} tone={p.code ? t.tone : undefined} /><span><strong>{p.title}</strong></span></a></li>)}</ul>
+            <ul>{g.parts.map((p) => <li><a href={p.url}><Pic icon={p.icon} code={p.code} tone={p.tone ?? (p.code ? t.tone : undefined)} /><span><strong>{p.title}</strong></span></a></li>)}</ul>
           </>)}
         </div>
       </section>
     ))}
-    {sheets.length > 0 && (
-      <section class="course">
-        <header><Pic icon="sheet" /><h2><a href="/cheatsheets">Cheatsheets</a></h2><p>One page each, for when you know it and only need to look something up.</p></header>
-        <div class="topics"><ul>{sheets.map((s) => <li><a href={`/cheatsheets/${s.id}`}><Pic icon="sheet" /><span><strong>{s.data.title}</strong></span></a></li>)}</ul></div>
-      </section>
-    )}
+    <section class="course" id="cheatsheets">
+      <header><Pic icon="sheet" /><h2><a href="/cheatsheets">Cheatsheets</a></h2><p>Everything on one page, for when you know it and only need to look it up.</p><p class="go"><a class="btn" href="/cheatsheets">See all cheatsheets</a></p></header>
+      <div class="topics">{groups.map((g) => <><h3>{g.title}</h3><ul>{g.sheets.map((s) => <li><a href={`/cheatsheets/${s.id}`}><Pic icon={s.data.icon} code={s.data.code} tone={s.data.tone ?? g.tone} /><span><strong>{s.data.title}</strong></span></a></li>)}</ul></>)}</div>
+    </section>
     {posts.length > 0 && <section class="block"><h2>Latest writing</h2><ul class="entries">{posts.map(({ p, to }) => <Row href={`/${to}/${p.id}`} title={p.data.title} summary={p.data.summary} meta={day(p.data.date)} />)}</ul></section>}
   </div>
 </Base>

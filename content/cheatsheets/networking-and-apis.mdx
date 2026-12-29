@@ -1,0 +1,143 @@
+---
+title: "Networking and APIs"
+summary: "How a request travels, status codes, a good REST API, real time, and which protocol for what."
+updated: 2026-12-30
+group: system-design
+order: 2
+icon: globe
+tone: range
+course: ["The lessons", "/learn/system-design#network"]
+---
+## The way of a request | globe range
+
+### What happens in 145 milliseconds | wide path
+
+<Shot viz="design/journey" step={6} />
+
+| Step | Costs |
+|---|---|
+| DNS: name to address | One trip, then remembered |
+| TCP: say hello | One trip |
+| TLS 1.3: agree on a key | One trip |
+| The request itself | One trip and your code |
+
+### Layer 4 or layer 7? | split
+
+| | |
+|---|---|
+| Layer 4 | Sees addresses and ports. Quick, for any protocol |
+| Layer 7 | Reads HTTP: by path, host, cookie |
+
+### HTTP versions | layers
+
+| | |
+|---|---|
+| 1.1 | One answer after the other |
+| 2 | Many at once over one connection |
+| 3 | Over QUIC. A lost packet stops only its own stream |
+
+## Status codes | flag look
+
+### Fine | flag
+
+| | |
+|---|---|
+| `200` | OK |
+| `201` | Created. Send `Location` |
+| `202` | Accepted, will be done later |
+| `204` | Done, nothing to say |
+| `304` | You have the newest already |
+
+### Your mistake | bell
+
+| | |
+|---|---|
+| `400` | I don't understand this |
+| `401` | Who are you? |
+| `403` | I know you. You may not |
+| `404` | Isn't there |
+| `409` | Collides with the present state |
+| `422` | Understood, but the content is wrong |
+| `429` | Too often. Send `Retry-After` |
+
+### Our mistake | wave
+
+| | |
+|---|---|
+| `500` | Something broke |
+| `502` | The server behind gave nonsense |
+| `503` | Too busy at the moment |
+| `504` | The server behind didn't answer in time |
+
+## REST | sheet done
+
+### Things and actions | sheet
+
+| | | Twice? |
+|---|---|---|
+| `GET /orders/7` | Read | Safe |
+| `POST /orders` | Create | **Not safe**, use a key |
+| `PUT /orders/7` | Replace | Safe |
+| `PATCH /orders/7` | Change a part | It depends |
+| `DELETE /orders/7` | Remove | Safe |
+
+### An error that helps | bell
+
+```json
+{
+  "type": "https://example.com/errors/sold-out",
+  "title": "The lamp is sold out",
+  "status": 409,
+  "detail": "0 left, you asked for 2"
+}
+```
+
+### Pages | book
+
+```text
+GET /orders?limit=20&after=eyJpZCI6MTIwfQ
+```
+
+A cursor, not a page number. Then nothing is skipped when rows change.
+
+### Change without breaking | shield
+
+- Adding a field is fine. Removing or renaming isn't.
+- Old and new side by side, measure who still uses the old one, then remove.
+
+### Never pay twice | wide shield
+
+<Shot viz="design/onlyOnce" step={4} args={["a key"]} />
+
+```text
+POST /payments
+Idempotency-Key: a81f…
+```
+
+## Which protocol? | split extra
+
+### Between programs | server
+
+| | |
+|---|---|
+| REST | Public, simple, can be cached |
+| GraphQL | Many different screens, one trip |
+| gRPC | Between your own services: quick, strict |
+| Webhook | "Tell me when it happens" |
+
+### To the browser, live | wide wave
+
+<Shot viz="design/live" step={2} args={["SSE"]} />
+
+| | |
+|---|---|
+| Ask every few seconds | Up to some seconds of delay are fine |
+| SSE | Server to browser: prices, progress, messages |
+| WebSocket | Both directions: chat, games |
+
+### A webhook, received well | gate
+
+1. Check the signature over the **raw** body
+2. Save the event with its number
+3. Answer `200` within a second or two
+4. Work on it afterwards, and skip numbers you've seen

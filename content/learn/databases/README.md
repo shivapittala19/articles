@@ -4,7 +4,6 @@ From your first table to running a database for thousands of people. How databas
 
 Read it at [handbook.shivapittala.com/learn/databases](https://handbook.shivapittala.com/learn/databases). This file is made by `npm run readmes`.
 
-66 lessons so far.
 
 ## How databases work
 

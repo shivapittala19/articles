@@ -1,0 +1,10 @@
+---
+/** A card in a cheatsheet. Written as "### Name", or "### Name | wide" to use the whole width. */
+import { icon as draw } from "@/viz/draw.ts";
+interface Props { title: string; icon?: string; wide?: boolean }
+const { title, icon, wide } = Astro.props;
+---
+<section class:list={["s-card", { wide }]}>
+  <h3>{icon && <span aria-hidden="true" set:html={draw(icon)} />}{title}</h3>
+  <slot />
+</section>

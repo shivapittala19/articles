@@ -1,10 +1,19 @@
 ---
-title: Big O
-summary: What every common operation and algorithm costs, and how large an input each can handle.
-updated: 2026-12-28
-tags: [dsa]
+title: "Big O"
+summary: "What every common operation and algorithm costs, and how large an input each can handle."
+updated: 2026-12-30
+group: algorithms
+order: 1
+icon: chart
+course: ["Where the numbers come from", "/learn/dsa/complexity"]
 ---
-## From input size to target
+## From the size to the method | ruler look
+
+### How fast it grows | wide chart
+
+<Shot viz="foundations/growth" step={3} />
+
+### Look at the largest n first | wide ruler
 
 | Largest n | You can afford | Typical methods |
 |---|---|---|
@@ -16,7 +25,9 @@ tags: [dsa]
 | 10 million | O(n) | One pass, two pointers, sieve |
 | 10¹⁸ | O(log n) | Halving, fast power |
 
-## Data structures
+## Structures | array range
+
+### Data structures | wide array
 
 Average cost, with the worst case in brackets where it differs.
 
@@ -31,7 +42,7 @@ Average cost, with the worst case in brackets where it differs.
 | Heap | – | O(n) | O(log n) | O(log n) at the top |
 | Trie, word of length L | – | O(L) | O(L) | O(L) |
 
-## Range structures
+### Range structures | wide ruler
 
 | Structure | Build | Query | Update |
 |---|---|---|---|
@@ -40,7 +51,9 @@ Average cost, with the worst case in brackets where it differs.
 | Fenwick tree | O(n) | O(log n) | O(log n) |
 | Segment tree | O(n) | O(log n) | O(log n) |
 
-## Sorting
+## Algorithms | sort extra
+
+### Sorting | wide sort
 
 | Algorithm | Average | Worst | Space | Stable |
 |---|---|---|---|---|
@@ -50,7 +63,7 @@ Average cost, with the worst case in brackets where it differs.
 | Heap | O(n log n) | O(n log n) | O(1) | No |
 | Counting, values up to k | O(n + k) | O(n + k) | O(n + k) | Yes |
 
-## Graphs
+### Graphs | wide net
 
 V is the number of nodes and E is the number of edges.
 
@@ -66,5 +79,3 @@ V is the number of nodes and E is the number of edges.
 | Minimum spanning tree | Prim with a heap | O(E log V) |
 | Join groups, check connection | Union-find | about O(1) each |
 | Bridges, strong components | Tarjan, Kosaraju | O(V + E) |
-
-Want the reasons behind the numbers? Start with [time and space complexity](/learn/dsa/complexity).

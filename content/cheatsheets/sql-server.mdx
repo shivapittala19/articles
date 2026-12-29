@@ -1,0 +1,200 @@
+---
+title: "SQL Server"
+summary: "sqlcmd, T-SQL, the famous setting against waiting, plans and backups."
+updated: 2026-12-30
+group: databases
+order: 7
+code: MS
+tone: clash
+docs: ["Official documentation", "https://learn.microsoft.com/en-us/sql/sql-server/"]
+course: ["The lessons", "/learn/databases/sql-server"]
+---
+Written from the official documentation. I can't run SQL Server here, so test before you rely on it.
+
+## Connect | gate range
+
+### Start and connect | gate
+
+```bash
+docker run -d --name ms -p 1433:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD='Change-me-1' mcr.microsoft.com/mssql/server:2025-latest
+```
+```bash
+sqlcmd -S localhost -U sa -C -d shop
+```
+
+In `sqlcmd`, a line with `GO` sends everything before it.
+
+### Look around | sheet
+
+| | |
+|---|---|
+| `SELECT name FROM sys.databases;` | Databases |
+| `SELECT name FROM sys.tables;` | Tables |
+| `EXEC sp_help 'dbo.orders';` | One table |
+| `EXEC sp_helptext 'dbo.place_order';` | Text of a procedure |
+| `SELECT @@VERSION;` | Version |
+
+### Login and user | user
+
+```sql
+CREATE LOGIN app WITH PASSWORD = 'Change-me-1';
+USE shop;
+CREATE USER app FOR LOGIN app;
+ALTER ROLE db_datareader ADD MEMBER app;
+ALTER ROLE db_datawriter ADD MEMBER app;
+```
+
+## T-SQL | fn look
+
+### Everyday | array
+
+| | |
+|---|---|
+| `SELECT TOP (10) *` | The first ten |
+| `OFFSET 20 ROWS FETCH NEXT 10 ROWS ONLY` | Pages, after `ORDER BY` |
+| `a + b`, `CONCAT(a, b)` | Put together |
+| `ISNULL(x, 0)`, `COALESCE(x, y)` | Instead of NULL |
+| `STRING_AGG(name, ', ')` | List of a group |
+| `SYSUTCDATETIME()` | Now |
+| `DATEADD(day, -7, d)` | A week earlier |
+| `DATETRUNC(month, d)` | First of the month |
+
+### Return what changed | flag
+
+```sql
+UPDATE products SET price = price * 1.1
+OUTPUT deleted.price, inserted.price
+WHERE id = 5;
+```
+
+### A procedure done right | layers
+
+```sql
+CREATE OR ALTER PROCEDURE dbo.pay @id int AS
+BEGIN
+  SET NOCOUNT ON; SET XACT_ABORT ON;
+  BEGIN TRY
+    BEGIN TRAN;
+    UPDATE orders SET status = 'paid' WHERE id = @id;
+    IF @@ROWCOUNT = 0 THROW 50001, 'No such order', 1;
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
+END
+```
+
+### One trigger, many rows | wide bell
+
+<Shot viz="tables/triggerSet" step={2} args={["joins inserted and deleted"]} />
+
+```sql
+CREATE TRIGGER t ON products AFTER UPDATE AS
+INSERT INTO price_log (id, old, new)
+SELECT d.id, d.price, i.price
+FROM deleted d JOIN inserted i ON i.id = d.id;
+```
+
+## Locks | lock clash
+
+### Against waiting | wide lock
+
+<Shot viz="engine/rcsi" step={2} args={["ON"]} />
+
+```sql
+ALTER DATABASE shop SET READ_COMMITTED_SNAPSHOT ON
+WITH ROLLBACK IMMEDIATE;
+```
+
+Instead of `NOLOCK`, which reads things that were never true.
+
+### Who blocks whom? | user
+
+```sql
+SELECT session_id, blocking_session_id,
+  wait_type, wait_time, command
+FROM sys.dm_exec_requests
+WHERE blocking_session_id <> 0;
+```
+```sql
+KILL 57;
+```
+
+### Insert or update | flag
+
+```sql
+BEGIN TRAN;
+UPDATE stock WITH (UPDLOCK, SERIALIZABLE)
+SET n = n + 5 WHERE id = 7;
+IF @@ROWCOUNT = 0
+  INSERT INTO stock (id, n) VALUES (7, 5);
+COMMIT;
+```
+
+## Indexes and plans | key extra
+
+### Create | key
+
+```sql
+CREATE INDEX ix ON orders (customer_id, ordered_on)
+INCLUDE (total) WITH (ONLINE = ON);
+```
+```sql
+CREATE INDEX ix_open ON orders (ordered_on)
+WHERE status = 'open';
+```
+```sql
+CREATE CLUSTERED COLUMNSTORE INDEX cc ON sales;
+```
+
+### Measure | chart
+
+```sql
+SET STATISTICS IO, TIME ON;
+```
+
+Look at `logical reads`. In the plan: thick arrows, `Key Lookup`, warnings.
+
+### Query Store | brain
+
+```sql
+ALTER DATABASE shop SET QUERY_STORE = ON;
+```
+```sql
+EXEC sp_query_store_force_plan
+  @query_id = 42, @plan_id = 7;
+```
+
+## Backup | bucket done
+
+### Which files do I need? | wide wave
+
+<Shot viz="servers/logChain" step={4} />
+
+```sql
+BACKUP DATABASE shop TO DISK = '/b/full.bak' WITH CHECKSUM, COMPRESSION;
+BACKUP DATABASE shop TO DISK = '/b/diff.bak' WITH DIFFERENTIAL;
+BACKUP LOG shop TO DISK = '/b/log1.trn';
+```
+```sql
+RESTORE DATABASE shop FROM DISK = '/b/full.bak' WITH NORECOVERY;
+RESTORE DATABASE shop FROM DISK = '/b/diff.bak' WITH NORECOVERY;
+RESTORE LOG shop FROM DISK = '/b/log1.trn'
+  WITH STOPAT = '2026-12-30T16:41:59', RECOVERY;
+```
+
+### Check | shield
+
+```sql
+DBCC CHECKDB (shop) WITH NO_INFOMSGS;
+```
+
+### The log file grows | bell
+
+```sql
+SELECT name, log_reuse_wait_desc FROM sys.databases;
+```
+
+`LOG_BACKUP` means: nobody backs up the log. Do that, or change to the `SIMPLE` model.

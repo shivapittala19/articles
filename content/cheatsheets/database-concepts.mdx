@@ -1,0 +1,131 @@
+---
+title: "Indexes, transactions and design"
+summary: "What every relational database has in common: keys, normal forms, indexes, isolation levels and locks."
+updated: 2026-12-30
+group: databases
+order: 10
+icon: brain
+tone: done
+course: ["Fundamentals, step by step", "/learn/databases/what-is-a-database"]
+---
+## Design | ruler range
+
+### Normal forms | wide layers
+
+<Shot viz="tables/normalize" step={6} />
+
+| | |
+|---|---|
+| First | One value in each cell |
+| Second | Every column depends on the **whole** key |
+| Third | …and on nothing but the key |
+| Leave it on purpose | A stored sum, if you measured that you need it |
+
+### How many? | chain
+
+| | |
+|---|---|
+| One to many | The key of the one stands in the many |
+| Many to many | A table in the middle |
+| One to one | The same table, usually |
+
+### Which key? | key
+
+- A number or a UUID v7 that means nothing
+- `UNIQUE` on whatever must be unique in life
+- An index on every foreign key
+
+### Types | ruler
+
+| | |
+|---|---|
+| Money | Decimal, never float |
+| Moment | With time zone, in UTC |
+| Birthday | Date |
+| Yes or no | Boolean, not 'Y' |
+
+## Indexes | key extra
+
+### The order of columns | wide key
+
+<Shot viz="engine/composite" step={1} args={["customer = 2 and day > 5"]} />
+
+| The index `(customer, day)` helps with | |
+|---|---|
+| `customer = 2` | Yes |
+| `customer = 2 AND day > 5` | Yes, best |
+| `customer = 2 ORDER BY day` | Yes, no sorting |
+| `day = 5` | No |
+
+### Why isn't it used? | bell
+
+- A function around the column: `lower(email) = …`
+- Another type: a number compared with text
+- `LIKE '%abc'`
+- Most rows fit anyway, so reading all is cheaper
+- Old statistics: `ANALYZE`
+
+### What it costs | chart
+
+Every index makes each write slower and takes space. Drop those that nobody uses.
+
+## Transactions | shield clash
+
+### ACID | shield
+
+| | Without it |
+|---|---|
+| **A**tomic | Half a transfer |
+| **C**onsistent | A balance below zero |
+| **I**solated | A sum in the middle of a change |
+| **D**urable | "Saved", and gone after a power cut |
+
+### Isolation levels | lock
+
+| | Still possible |
+|---|---|
+| Read uncommitted | Reading what's never saved |
+| Read committed | Two reads, two answers |
+| Repeatable read | Write skew |
+| Serializable | Nothing. Be ready to retry |
+
+### Against lost updates | flag
+
+```sql
+UPDATE t SET n = n - 1
+WHERE id = 7 AND n > 0;
+```
+```sql
+UPDATE t SET …, version = 5
+WHERE id = 7 AND version = 4;
+```
+```sql
+SELECT … FOR UPDATE;
+```
+
+### Deadlock | wide lock
+
+<Shot viz="engine/deadlock" step={3} />
+
+Always lock in the **same order**, keep transactions short, and repeat the one that was cancelled.
+
+## Growing | server done
+
+### In this order | flag
+
+1. The right query and the right index
+2. A pool of connections
+3. A cache
+4. A bigger machine
+5. Replicas for reading
+6. Partitions
+7. Shards, last of all
+
+### What's lost when the primary dies? | wide server
+
+<Shot viz="servers/replica" step={4} />
+
+| | |
+|---|---|
+| Asynchronous | Quick, may lose the last moments |
+| Synchronous | Safe, each commit waits. Have two replicas |

@@ -1,13 +1,36 @@
 ---
 import Base from "@/layouts/Base.astro";
-import Row from "@/components/Row.astro";
-import { getSheets } from "@/content";
-const sheets = await getSheets();
-const S = "Short references to keep open while you work. Each one prints cleanly.";
+import Icon from "@/components/Icon.astro";
+import Pic from "@/components/Pic.astro";
+import { getSheetGroups } from "@/content";
+const groups = await getSheetGroups();
+const S = "Everything on one page, when you know it and only need to look it up. Click a command to copy it.";
 ---
 <Base title="Cheatsheets" description={S}>
-  <div class="wrap narrow">
-    <header class="page-head"><h1>Cheatsheets</h1><p class="summary">{S}</p></header>
-    <ul class="entries">{sheets.map((s) => <Row href={`/cheatsheets/${s.id}`} title={s.data.title} summary={s.data.summary} />)}</ul>
+  <div class="wrap sheets">
+    <header>
+      <h1>Cheatsheets</h1>
+      <p class="summary">{S}</p>
+      <label class="ask"><Icon name="search" /><input type="search" placeholder="Find a cheatsheet" aria-label="Find a cheatsheet" autocomplete="off" /></label>
+    </header>
+    {groups.map((g) => (
+      <section id={g.id} class:list={["sheet-group", `t-${g.tone}`]}>
+        <h2><Pic icon={g.icon} tone={g.tone} />{g.title}</h2>
+        <ul>{g.sheets.map((s) => <li class={`t-${s.data.tone ?? g.tone}`} data-find={`${s.data.title} ${s.data.summary} ${g.title}`.toLowerCase()}><a href={`/cheatsheets/${s.id}`}><Pic code={s.data.code} icon={s.data.icon} tone={s.data.tone ?? g.tone} /><strong>{s.data.title}</strong><span>{s.data.summary}</span></a></li>)}</ul>
+      </section>
+    ))}
+    <p class="none" hidden>No cheatsheet has that word. Try a shorter one, or search the lessons with <kbd>/</kbd>.</p>
   </div>
 </Base>
+<script>
+  const input = document.querySelector<HTMLInputElement>(".sheets input")!, items = [...document.querySelectorAll<HTMLElement>("[data-find]")];
+  const run = () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    for (const li of items) li.hidden = !words.every((w) => li.dataset.find!.includes(w));
+    for (const s of document.querySelectorAll<HTMLElement>(".sheet-group")) s.hidden = !s.querySelector("[data-find]:not([hidden])");
+    document.querySelector<HTMLElement>(".none")!.hidden = items.some((li) => !li.hidden);
+  };
+  input.addEventListener("input", run);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") items.find((li) => !li.hidden)?.querySelector("a")?.click(); });
+  run();
+</script>

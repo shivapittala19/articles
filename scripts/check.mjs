@@ -50,7 +50,11 @@ for (const p of pages) {
     else if (fenced && l.startsWith("<Viz")) fail(`${p}: ${l} is inside a block of code`);
   }
   if (p.startsWith("learn/") && !text.includes("<Viz ")) fail(`${p}: has no animation. Every lesson explains its main idea in steps`);
-  for (const [, v] of text.matchAll(/(?:<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
+  if (p.startsWith("cheatsheets/")) {
+    if (!text.includes("<Shot ")) fail(`${p}: has no picture. Every cheatsheet shows at least one`);
+    if (!/^## .+ \| /m.test(text) || !/^### /m.test(text)) fail(`${p}: needs sections ("## Name | icon tone") and cards ("### Name | icon")`);
+  }
+  for (const [, v] of text.matchAll(/(?:<Shot viz="|<Viz name="|viz: )([\w/]+)/g)) if (!names.has(v)) fail(`${p}: uses the animation ${v}, which doesn't exist`);
 }
 console.log(`${names.size} animations, ${diagrams} diagrams and ${pages.length} pages checked, ${bad} problem${bad === 1 ? "" : "s"}`);
 process.exit(bad ? 1 : 0);

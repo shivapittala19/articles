@@ -1,10 +1,15 @@
 ---
-title: System design on one page
-summary: The order of steps, the numbers to know, and which tool for which problem.
-updated: 2026-12-28
-tags: [system design]
+title: "System design on one page"
+summary: "The order of an interview, the numbers to calculate with, and which tool answers which problem."
+updated: 2026-12-30
+group: system-design
+order: 1
+icon: layers
+course: ["The full course", "/learn/system-design"]
 ---
-## The order in an interview
+## The interview | flag look
+
+### What to do, and what to say | wide flag
 
 | Do | Say out loud |
 |---|---|
@@ -15,7 +20,13 @@ tags: [system design]
 | The hard part, 15 min | The one thing that makes this system special |
 | What breaks, 5 min | Database, cache, queue, a slow neighbour, a crowd |
 
-## Numbers to calculate with
+### How a design grows | wide layers
+
+<Shot viz="design/growth" step={6} />
+
+## Numbers | ruler range
+
+### To calculate with | ruler
 
 | | |
 |---|---|
@@ -32,6 +43,8 @@ tags: [system design]
 
 Rough values. Measure your own before you buy anything.
 
+### How long may it be down? | bell
+
 | Available | Down in a month | Down in a year |
 |---|---|---|
 | 99% | 7.3 hours | 3.7 days |
@@ -39,7 +52,13 @@ Rough values. Measure your own before you buy anything.
 | 99.99% | 4.4 minutes | 53 minutes |
 | 99.999% | 26 seconds | 5 minutes |
 
-## Which problem, which tool?
+### From people to machines | chart
+
+<Shot viz="design/napkin" step={4} />
+
+## Which tool? | split extra
+
+### By problem | wide split
 
 | Problem | First try | Then |
 |---|---|---|
@@ -56,7 +75,7 @@ Rough values. Measure your own before you buy anything.
 | More arrives than you can do | [Limit the queue, refuse early](/learn/system-design/backpressure) | Waiting room |
 | Tell the browser something | Ask every few seconds | [SSE, then WebSocket](/learn/system-design/realtime) |
 
-## Which database?
+### Which database? | db
 
 | You need | Take |
 |---|---|
@@ -68,7 +87,7 @@ Rough values. Measure your own before you buy anything.
 | Milliseconds, may be lost | [Redis](/learn/system-design/redis-inside) |
 | Files | [Object storage](/learn/system-design/object-storage-inside) |
 
-## Queue or stream?
+### Queue or stream? | queue
 
 | | Queue (RabbitMQ, SQS) | Stream (Kafka) |
 |---|---|---|
@@ -77,14 +96,16 @@ Rough values. Measure your own before you buy anything.
 | Order | hardly | within a partition |
 | Good for | mails, pictures, retries | events, analysis, copies of data |
 
-## Always the same trade-offs
+## How to think | brain done
+
+### The same trade-offs, every time | split
 
 - **Fast or fresh.** Every copy may be out of date.
 - **Right or available.** If the line is cut, you can only have one. Money: right. Likes: available.
 - **Work when writing or when reading.** Do it where it's rarer.
 - **Simple now or ready for later.** Simple, until a number says otherwise.
 
-## Questions that always lead somewhere
+### Questions that always lead somewhere | brain
 
 1. What if this comes twice?
 2. What if this never comes?

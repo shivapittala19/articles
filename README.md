@@ -86,6 +86,19 @@ They mean the same thing in every picture.
 
 They're built from each course's `track.yaml`, so a new part shows up everywhere by itself. A course has a `short` name, an `icon` and a `tone` (colour). A part has an `icon`, or a `code` of two or three letters if it's about one product, such as `Pg`. The names of the icons are in `src/viz/draw.ts`. All links live in one file, `/menu`, which the header loads when a menu is opened. The pages for AWS, Azure and Google Cloud collect their service names from the `<Services>` tables in the lessons.
 
+### Write a cheatsheet
+
+One file in `content/cheatsheets`. Its top says where it belongs (`group`, `order`), what its tile looks like (`code` or `icon`, `tone`), and where to read more (`docs`, `course`). The rest is plain Markdown, and the page turns it into boxes:
+
+```md
+## Indexes | key extra                a section, with an icon and a colour
+### Create | flag                     a card
+### Which kind? | wide key            a card over the whole width
+<Shot viz="engine/kinds" step={2} />  a moment of an animation, standing still, with a link to its lesson
+```
+
+A table without titles (`| | |`) shows commands on the left. A click copies them. `npm run check` wants a picture on every sheet.
+
 ### Add an animation
 
 An animation is a small function in `src/viz/algos` that runs the algorithm and takes a "shot" at each step. Copy a short one, such as `binary` in `search.ts`, and change it. `src/viz/types.ts` lists everything you can draw: rows, grids, graphs, stacks, chips, time spans and systems (boxes joined by arrows).

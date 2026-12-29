@@ -1,0 +1,100 @@
+---
+title: "Caching"
+summary: "Where to cache, which pattern, what to do when the original changes, and the three ways a cache fails."
+updated: 2026-12-30
+group: system-design
+order: 3
+icon: cache
+tone: look
+course: ["The lessons", "/learn/system-design#caching"]
+---
+## Where and how | cache look
+
+### From near to far | wide layers
+
+<Shot viz="network/edge" step={3} />
+
+| Place | Time | Good for |
+|---|---|---|
+| Browser | 0 ms | Pictures, scripts |
+| CDN | 10–30 ms | The same for everybody |
+| Memory of the app | under 0.001 ms | Small, hot things |
+| Redis | 0.5 ms | Shared by all servers |
+| Database's own memory | 1 ms | You have it already |
+
+### Patterns | split
+
+| | |
+|---|---|
+| Cache-aside | App asks the cache, then the database, then stores. **The usual one** |
+| Read-through | The cache fetches by itself |
+| Write-through | Write both at once. Always fresh, slower writes |
+| Write-behind | Database later. Quick, and may lose data |
+| Write-around | Only the database. For things rarely read |
+
+### Is it worth it? | brain
+
+Read much more often than changed, expensive to compute, and slightly old is fine. If one is missing, think twice.
+
+## When the original changes | wave extra
+
+### Four ways | flag
+
+| | |
+|---|---|
+| Time limit | Simple. Always set one, also with the others |
+| Delete after a change | The usual one |
+| A version in the key | `product:7:v12`. Never wrong, old ones die by themselves |
+| Events from the database | For many caches at once |
+
+### The old value that comes back | wide bell
+
+<Shot viz="design/staleRace" step={5} />
+
+### What to throw out | gate
+
+| | |
+|---|---|
+| LRU | Not used for longest |
+| LFU | Used least often. Better for lasting favourites |
+| TTL | Ends soonest |
+
+## When it goes wrong | bell clash
+
+### Stampede | wide wave
+
+<Shot viz="flows/stampede" step={3} />
+
+| Failure | What happens | Cure |
+|---|---|---|
+| Stampede | A hot key ends, everyone computes it | Only one computes, the rest wait or get the old value |
+| Penetration | People ask for things that don't exist | Remember "nothing" for a short time, Bloom filter |
+| Avalanche | Many keys end at once, or the cache dies | Spread the time limits, limit the load on the database |
+| Hot key | One key overloads one node | A copy in each app's memory |
+
+## HTTP | globe range
+
+### Headers | sheet
+
+| | |
+|---|---|
+| `Cache-Control: public, max-age=31536000, immutable` | Files with a hash in their name |
+| `Cache-Control: no-cache` | Keep it, but ask each time |
+| `Cache-Control: no-store` | Never keep it |
+| `Cache-Control: private, max-age=60` | Only in the browser |
+| `s-maxage=300` | Another time for the CDN |
+| `stale-while-revalidate=60` | Show the old one, fetch the new one |
+| `ETag` and `If-None-Match` | "Has it changed?" → `304` |
+| `Vary: Accept-Encoding` | A copy for each variant |
+
+### Measure | chart
+
+- **Hit rate** = hits / all. From 90 to 95% halves the load on the database.
+- Time for hits **and** for misses.
+- What happens at a hit rate of 0? Can the database survive a restart of the cache?
+
+### Many cache servers | wide net
+
+<Shot viz="agree/ring" step={9} args={["ring, many points"]} />
+
+With `hash % n`, one more server moves nearly every key. On a ring, only its share moves.
